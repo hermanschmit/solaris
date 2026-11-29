@@ -46,7 +46,18 @@ def main():
         default=[],
         help="Specific head-mix spec(s) (e.g. 'A-B-B-B-AB' or 'B=B,K=B'). Runs the 6 diagnostic hybrids if omitted.",
     )
-    parser.add_argument("--games", type=int, default=40)
+    parser.add_argument(
+        "--games",
+        type=int,
+        default=40,
+        help="Number of galaxy seeds (plays 2x mirror games per seed when --swap-seats is enabled).",
+    )
+    parser.add_argument(
+        "--swap-seats",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Play each seed twice with learner/opponent seats swapped to cancel spawn bias (default: enabled).",
+    )
     parser.add_argument("--first-seed", type=int, default=920_000)
     parser.add_argument("--workers", type=int, default=12)
     parser.add_argument("--seats", type=int, default=3)
@@ -68,8 +79,13 @@ def main():
             for m, desc in DEFAULT_DIAGNOSTIC_MIXES
         ]
 
+    games_desc = (
+        f"{args.games} seed pairs = {2 * args.games} mirror games"
+        if args.swap_seats
+        else f"{args.games} unpaired games"
+    )
     print(
-        f"Head-Mix Tournament ({args.games} games, seeds {seeds[0]}..{seeds[-1]}, workers={args.workers})\n"
+        f"Head-Mix Tournament ({games_desc}, seeds {seeds[0]}..{seeds[-1]}, workers={args.workers})\n"
         f"  Model A : {args.ckpt_a}\n"
         f"  Model B : {args.ckpt_b}\n"
         f"  Opponent: {opponent}\n",
@@ -91,6 +107,7 @@ def main():
             use_search=args.search,
             search_plans=args.search_plans,
             search_worlds=args.search_worlds,
+            swap_seats=args.swap_seats,
         )
         row = {
             "mix": code,
@@ -117,18 +134,19 @@ def main():
     print("\n=== Head-Mix Leaderboard (Sorted by Win% then Place Adv.) ===")
     print(
         f"{'Mix (S-B-K-M-F)':<16} {'MeanPl':>7} {'TeamWin%':>9} {'Top3%':>7} "
-        f"{'OppPl':>7} {'OppWin%':>9} {'PlAdv':>8}  Description"
+        f"{'OppPl':>7} {'OppWin%':>9} {'PlAdv':>8} {'±SE':>7}  Description"
     )
-    print("-" * 100)
+    print("-" * 108)
     for r in rows:
         team_win = 100.0 * r["admiral_win_rate"] * args.seats
         opp_win = 100.0 * r.get("opponent_win_rate", 0.0) * args.seats
         top3 = 100.0 * r["admiral_top3_rate"]
         opp_pl = r.get("opponent_mean_place", float("nan"))
         adv = r.get("place_advantage", float("nan"))
+        se = r.get("place_advantage_se", float("nan"))
         print(
             f"{r['mix']:<16} {r['admiral_mean_place']:>7.2f} {team_win:>8.1f}% {top3:>6.1f}% "
-            f"{opp_pl:>7.2f} {opp_win:>8.1f}% {adv:>+8.2f}  {r['description']}"
+            f"{opp_pl:>7.2f} {opp_win:>8.1f}% {adv:>+8.2f} {se:>7.2f}  {r['description']}"
         )
 
 

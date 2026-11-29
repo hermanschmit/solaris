@@ -459,6 +459,7 @@ def play_eval_game(
     record: str | Path | None = None,
     checkpoint_b: str | Path | None = None,
     head_mix: str | dict | None = None,
+    swap_seats: bool = False,
 ) -> dict[int, int]:
     """Evaluate `Admiral` on `seed`'s evaluation seats against built-in AI,
     personas, or a head-to-head `opponent` checkpoint (`Commander` OR `Admiral`!).
@@ -470,20 +471,27 @@ def play_eval_game(
       two `AdmiralNet` checkpoints (`S-B-K-M-F`).
     - `opponent` plays `seats` rival seats; rival placements are returned under
       negative keys `-1 - seat` (matching `commander_rollout.play_eval`).
+    - `swap_seats=True` swaps the `agents` and `rivals` seat assignments on the
+      identical galaxy & persona layout for paired mirror evaluation.
     """
     torch.set_num_threads(1)
     torch.manual_seed(int(seed))
-    agents = cr.eval_seats(int(seed), seats)
+    base_agents = cr.eval_seats(int(seed), seats)
     rng = np.random.default_rng(int(seed) + 7_919)
-    others = [s for s in rng.permutation(presets.PLAYERS).tolist() if s not in agents]
-    rivals = sorted(others[:seats]) if opponent else []
+    others = [s for s in rng.permutation(presets.PLAYERS).tolist() if s not in base_agents]
+    base_rivals = sorted(others[:seats]) if opponent else []
 
     ai_configs = {}
     if personas:
         for s, (_, cfg) in pa.assign(
-            rng, [s for s in others if s not in rivals], personas
+            rng, [s for s in others if s not in base_rivals], personas
         ).items():
             ai_configs[s] = cfg
+
+    if swap_seats and opponent:
+        agents, rivals = base_rivals, base_agents
+    else:
+        agents, rivals = base_agents, base_rivals
 
     own_env = env is None
     if env is None:
@@ -523,6 +531,7 @@ def play_eval_game(
                 "commanderSeats": commander_seats,
                 "agentSeats": list(agents) if checkpoint is not None else [],
                 "rivalSeats": list(rivals),
+                "swapSeats": bool(swap_seats),
                 "checkpoint": str(checkpoint) if checkpoint is not None else "builtin",
                 "checkpointB": str(checkpoint_b) if checkpoint_b is not None else None,
                 "headMix": str(head_mix) if head_mix is not None else None,
@@ -686,7 +695,24 @@ def _async_rollout_worker(args):
 
 
 def _eval_worker(args):
-    if len(args) == 13:
+    if len(args) == 14:
+        (
+            seed,
+            seats,
+            checkpoint,
+            max_ticks,
+            personas,
+            opponent,
+            use_search,
+            search_plans,
+            search_worlds,
+            cycle_only,
+            record_path,
+            checkpoint_b,
+            head_mix,
+            swap_seats,
+        ) = args
+    elif len(args) == 13:
         (
             seed,
             seats,
@@ -702,6 +728,7 @@ def _eval_worker(args):
             checkpoint_b,
             head_mix,
         ) = args
+        swap_seats = False
     else:
         (
             seed,
@@ -718,20 +745,26 @@ def _eval_worker(args):
         ) = args
         checkpoint_b = None
         head_mix = None
-    return seed, play_eval_game(
-        seed=seed,
-        seats=seats,
-        checkpoint=checkpoint,
-        max_ticks=max_ticks,
-        personas=personas,
-        opponent=opponent,
-        use_search=use_search,
-        search_plans=search_plans,
-        search_worlds=search_worlds,
-        cycle_only=cycle_only,
-        record=record_path,
-        checkpoint_b=checkpoint_b,
-        head_mix=head_mix,
+        swap_seats = False
+    return (
+        int(seed),
+        bool(swap_seats),
+        play_eval_game(
+            seed=seed,
+            seats=seats,
+            checkpoint=checkpoint,
+            max_ticks=max_ticks,
+            personas=personas,
+            opponent=opponent,
+            use_search=use_search,
+            search_plans=search_plans,
+            search_worlds=search_worlds,
+            cycle_only=cycle_only,
+            record=record_path,
+            checkpoint_b=checkpoint_b,
+            head_mix=head_mix,
+            swap_seats=swap_seats,
+        ),
     )
 
 
@@ -750,52 +783,83 @@ def evaluate_suite(
     record_dir: str | Path | None = None,
     checkpoint_b: str | Path | None = None,
     head_mix: str | dict | None = None,
+    swap_seats: bool = False,
 ) -> dict:
     persona_pool = PERSONA_POOLS[personas_name] if personas_name else None
     rec_root = Path(record_dir) if record_dir else None
     if rec_root is not None:
         rec_root.mkdir(parents=True, exist_ok=True)
-    jobs = [
-        (
-            int(s),
-            seats,
-            checkpoint,
-            max_ticks,
-            persona_pool,
-            opponent,
-            use_search,
-            search_plans,
-            search_worlds,
-            cycle_only,
-            str(rec_root / f"g{int(s)}.sbd") if rec_root is not None else None,
-            checkpoint_b,
-            head_mix,
-        )
-        for s in seeds
-    ]
+
+    do_swap = bool(swap_seats and opponent is not None)
+    orientations = (False, True) if do_swap else (False,)
+
+    jobs = []
+    for s in seeds:
+        for sw in orientations:
+            rec_path = None
+            if rec_root is not None:
+                suffix = "_swap" if sw else ""
+                rec_path = str(rec_root / f"g{int(s)}{suffix}.sbd")
+            jobs.append(
+                (
+                    int(s),
+                    seats,
+                    checkpoint,
+                    max_ticks,
+                    persona_pool,
+                    opponent,
+                    use_search,
+                    search_plans,
+                    search_worlds,
+                    cycle_only,
+                    rec_path,
+                    checkpoint_b,
+                    head_mix,
+                    sw,
+                )
+            )
+
     adm_places = []
     opp_places = []
+    per_seed_adm: dict[int, list[int]] = {int(s): [] for s in seeds}
+    per_seed_opp: dict[int, list[int]] = {int(s): [] for s in seeds}
+
     if workers <= 1:
         results = [_eval_worker(j) for j in jobs]
     else:
         with Pool(min(workers, len(jobs))) as pool:
             results = list(pool.imap_unordered(_eval_worker, jobs))
 
-    for _, res in sorted(results, key=lambda x: x[0]):
+    for s_id, _, res in sorted(results, key=lambda x: (x[0], x[1])):
         for k, p in res.items():
             if k >= 0:
                 adm_places.append(p)
+                per_seed_adm[s_id].append(p)
             else:
                 opp_places.append(p)
+                per_seed_opp[s_id].append(p)
 
     summary = {
-        "games": len(seeds),
+        "games": len(results),
         "admiral_seats_total": len(adm_places),
         "admiral_mean_place": float(np.mean(adm_places)),
         "admiral_win_rate": float(np.mean([p == 1 for p in adm_places])),
         "admiral_top3_rate": float(np.mean([p <= 3 for p in adm_places])),
     }
+    if do_swap:
+        summary["seed_pairs"] = len(seeds)
+        summary["swap_seats"] = True
     if opp_places:
+        seed_deltas = [
+            float(np.mean(per_seed_opp[int(s)]) - np.mean(per_seed_adm[int(s)]))
+            for s in seeds
+            if per_seed_adm[int(s)] and per_seed_opp[int(s)]
+        ]
+        place_adv_se = (
+            float(np.std(seed_deltas, ddof=1) / np.sqrt(len(seed_deltas)))
+            if len(seed_deltas) >= 2
+            else 0.0
+        )
         summary.update(
             {
                 "opponent_mean_place": float(np.mean(opp_places)),
@@ -804,6 +868,7 @@ def evaluate_suite(
                 "place_advantage": float(
                     np.mean(opp_places) - np.mean(adm_places)
                 ),
+                "place_advantage_se": place_adv_se,
             }
         )
     if rec_root is not None:
@@ -841,6 +906,11 @@ def main():
     parser.add_argument("--first-seed", type=int, default=900_000)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--max-ticks", type=int, default=3000)
+    parser.add_argument(
+        "--swap-seats",
+        action="store_true",
+        help="Play each seed twice with learner and opponent seats swapped to cancel spawn bias.",
+    )
     parser.add_argument("--search", action="store_true", help="Enable 1-cycle lookahead planner.")
     parser.add_argument("--search-plans", type=int, default=4)
     parser.add_argument("--search-worlds", type=int, default=2)
@@ -867,6 +937,7 @@ def main():
         search_plans=args.search_plans,
         search_worlds=args.search_worlds,
         record_dir=args.record_dir,
+        swap_seats=args.swap_seats,
     )
     print(summary)
 
