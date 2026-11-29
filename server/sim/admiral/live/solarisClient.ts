@@ -53,6 +53,7 @@ export interface SolarisSocketCallbacks {
     onGameMessageSent?: (payload: any) => void;
     onGameStarted?: (payload: any) => void;
     onAuthExpired?: () => void;
+    onAuthRenewed?: () => void;
 }
 
 /**
@@ -76,6 +77,8 @@ export class SolarisLiveClient {
     private lastRequestAt = 0;
     private queue: Promise<any> = Promise.resolve();
     private socket: Socket | null = null;
+    private socketGameId: string | null = null;
+    private socketPlayerId: string | null = null;
     private callbacks: SolarisSocketCallbacks = {};
 
     constructor(options: {
@@ -183,55 +186,93 @@ export class SolarisLiveClient {
             await this.login();
         }
 
-        return this.enqueue(async () => {
-            const headers: Record<string, string> = {};
-            if (this.cookieHeader) {
-                headers["Cookie"] = this.cookieHeader;
-            }
-            if (body !== undefined) {
-                headers["Content-Type"] = "application/json";
-            }
-            if (idempotencyKey) {
-                headers["Idempotency-Key"] = idempotencyKey;
-            }
+        try {
+            return await this.enqueue(async () => {
+                const headers: Record<string, string> = {};
+                if (this.cookieHeader) {
+                    headers["Cookie"] = this.cookieHeader;
+                }
+                if (body !== undefined) {
+                    headers["Content-Type"] = "application/json";
+                }
+                if (idempotencyKey) {
+                    headers["Idempotency-Key"] = idempotencyKey;
+                }
 
-            const res = await fetch(`${this.apiUrl}${path}`, {
-                method,
-                headers,
-                body: body !== undefined ? JSON.stringify(body) : undefined,
-            });
-            const text = await res.text();
-
-            if (res.status === 429 && attempt < 3) {
-                // Respect rate-limit backoff and retry safely (idempotent on PUTs).
-                await this.sleep(1100 * (attempt + 1));
-                this.lastRequestAt = Date.now();
-                const retryRes = await fetch(`${this.apiUrl}${path}`, {
+                const res = await fetch(`${this.apiUrl}${path}`, {
                     method,
                     headers,
                     body: body !== undefined ? JSON.stringify(body) : undefined,
                 });
-                const retryText = await retryRes.text();
-                if (!retryRes.ok) {
-                    throw new SolarisHttpError(
-                        method,
-                        path,
-                        retryRes.status,
-                        retryText,
-                    );
-                }
-                return this.parseResponseText<T>(retryText);
-            }
+                const text = await res.text();
 
-            if (res.status === 401) {
+                if (res.status === 429 && attempt < 3) {
+                    // Respect rate-limit backoff and retry safely (idempotent on PUTs).
+                    await this.sleep(1100 * (attempt + 1));
+                    this.lastRequestAt = Date.now();
+                    const retryRes = await fetch(`${this.apiUrl}${path}`, {
+                        method,
+                        headers,
+                        body:
+                            body !== undefined
+                                ? JSON.stringify(body)
+                                : undefined,
+                    });
+                    const retryText = await retryRes.text();
+                    if (!retryRes.ok) {
+                        throw new SolarisHttpError(
+                            method,
+                            path,
+                            retryRes.status,
+                            retryText,
+                        );
+                    }
+                    return this.parseResponseText<T>(retryText);
+                }
+
+                if (!res.ok) {
+                    throw new SolarisHttpError(method, path, res.status, text);
+                }
+                return this.parseResponseText<T>(text);
+            });
+        } catch (err) {
+            if (err instanceof SolarisHttpError && err.status === 401) {
+                if (
+                    attempt === 0 &&
+                    this.email &&
+                    this.password &&
+                    path !== "/api/auth/login"
+                ) {
+                    try {
+                        this.cookieHeader = null;
+                        await this.login();
+                        if (
+                            this.socket &&
+                            this.socketGameId &&
+                            this.socketPlayerId
+                        ) {
+                            void this.connectSocket(
+                                this.socketGameId,
+                                this.socketPlayerId,
+                            );
+                        }
+                        this.callbacks.onAuthRenewed?.();
+                        return await this.request<T>(
+                            method,
+                            path,
+                            body,
+                            idempotencyKey,
+                            attempt + 1,
+                        );
+                    } catch {
+                        this.callbacks.onAuthExpired?.();
+                        throw err;
+                    }
+                }
                 this.callbacks.onAuthExpired?.();
             }
-
-            if (!res.ok) {
-                throw new SolarisHttpError(method, path, res.status, text);
-            }
-            return this.parseResponseText<T>(text);
-        });
+            throw err;
+        }
     }
 
     // ---- Read-Only Synchronization Endpoints ----
@@ -402,10 +443,12 @@ export class SolarisLiveClient {
     // ---- Real-Time Socket.IO Subscription ----
 
     connectSocket(gameId: string, playerId: string): Promise<void> {
-        this.disconnectSocket();
+        this.closeSocketOnly();
         if (!this.cookieHeader) {
             throw new Error("Must authenticate before connecting Socket.IO.");
         }
+        this.socketGameId = gameId;
+        this.socketPlayerId = playerId;
 
         return new Promise((resolve) => {
             let settled = false;
@@ -457,11 +500,17 @@ export class SolarisLiveClient {
         });
     }
 
-    disconnectSocket() {
+    private closeSocketOnly() {
         if (this.socket) {
             this.socket.removeAllListeners();
             this.socket.disconnect();
             this.socket = null;
         }
+    }
+
+    disconnectSocket() {
+        this.socketGameId = null;
+        this.socketPlayerId = null;
+        this.closeSocketOnly();
     }
 }

@@ -154,6 +154,8 @@ async function main() {
         allowEmergencyDefenseReserveDip: args["no-emergency-dip"] !== true,
         tickOffsetMs: Number(args["tick-offset-ms"] ?? 3000),
         pollIntervalMs: Number(args["poll-ms"] ?? 3000),
+        lobbyPollIntervalMs: Number(args["lobby-poll-ms"] ?? 30_000),
+        waitForGameStart: !args.once || Boolean(args["wait-for-start"]),
         deadlineSafetyMs: Number(args["deadline-safety-ms"] ?? 5000),
         statePath,
         checkpointPath: args.checkpoint ? String(args.checkpoint) : undefined,
@@ -193,8 +195,13 @@ async function main() {
 
     const info = await daemon.initialize();
     const gameLabel = info.gameName ? `'${info.gameName}'` : `game ${gameId}`;
+    const startMs = info.startDate ? new Date(info.startDate).getTime() : NaN;
+    const startNote =
+        Number.isFinite(startMs) && startMs > Date.now()
+            ? ` (starts in ${Math.ceil((startMs - Date.now()) / 60_000)}m at ${info.startDate})`
+            : "";
     console.log(
-        `Initialized LiveAdmiralDaemon as '${info.alias}' on ${gameLabel} at tick ${info.tick} [mode=${mode}, rps=${cfg.maxRequestsPerSecond}, reserve=${cfg.cashReserveCredits}cr, specReserve=${cfg.specialistReserveTokens}].`,
+        `Initialized LiveAdmiralDaemon as '${info.alias}' on ${gameLabel} at tick ${info.tick}${startNote} [mode=${mode}, rps=${cfg.maxRequestsPerSecond}, reserve=${cfg.cashReserveCredits}cr, specReserve=${cfg.specialistReserveTokens}].`,
     );
 
     if (args.once) {
