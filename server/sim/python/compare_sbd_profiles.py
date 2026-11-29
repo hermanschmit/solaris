@@ -202,7 +202,25 @@ def _star_mean_nat_res(header_stars: list[dict]) -> np.ndarray:
     return out
 
 
-def snapshot_metrics(g: bd.Game, t_idx: int, p: int) -> dict[str, Any]:
+def _seat_has_private_data(g: bd.Game, p: int) -> bool:
+    """Return True if seat `p` includes private treasury/researchingNow fields
+    (Solaris ViewpointKind.Finished omits credits, creditsSpecialists,
+    researchingNow, and research progress for seats other than the requester)."""
+    if "hasPrivatePlayerData" in g.header and p < len(g.header["hasPrivatePlayerData"]):
+        return bool(g.header["hasPrivatePlayerData"][p])
+    r_now_col = g.pf["researchingNow"]
+    cr_col = g.pf["credits"]
+    sp_col = g.pf["creditsSpecialists"]
+    return bool(
+        np.any(g.players[:, p, r_now_col] >= 0)
+        or np.any(g.players[:, p, cr_col] != 0)
+        or np.any(g.players[:, p, sp_col] != 0)
+    )
+
+
+def snapshot_metrics(
+    g: bd.Game, t_idx: int, p: int, has_private: bool = True
+) -> dict[str, Any]:
     """Extract macro empire state for player `p` at snapshot index `t_idx`."""
     own = g.owner[t_idx] == p
     stars = int(own.sum())
@@ -228,8 +246,10 @@ def snapshot_metrics(g: bd.Game, t_idx: int, p: int) -> dict[str, Any]:
     warp_gates = int(g.warp[t_idx, own].sum())
     active_star_specs = int((g.specialist[t_idx, own] > 0).sum())
 
-    credits = int(g.players[t_idx, p, g.pf["credits"]])
-    spec_tokens = int(g.players[t_idx, p, g.pf["creditsSpecialists"]])
+    credits = int(g.players[t_idx, p, g.pf["credits"]]) if has_private else None
+    spec_tokens = (
+        int(g.players[t_idx, p, g.pf["creditsSpecialists"]]) if has_private else None
+    )
     levels = {
         tech: int(g.levels[t_idx, p, ti]) for ti, tech in enumerate(g.techs)
     }
@@ -276,6 +296,9 @@ def extract_seat_trajectory(
     """Extract full cycle, research/trade, upgrade-timing, and specialist profile for seat `p`."""
     cycle_len = max(1, int(g.cycle))
     nat_res = _star_mean_nat_res(g.header["stars"])
+    has_private = _seat_has_private_data(g, p)
+    r_now_col = g.pf["researchingNow"]
+    has_rnow = bool(np.any(g.players[:, p, r_now_col] >= 0))
     is_live_human = (
         role == "human"
         and (
@@ -300,12 +323,11 @@ def extract_seat_trajectory(
         idx = int(np.searchsorted(g.ticks, target, side="right") - 1)
         idx = max(0, min(idx, g.T - 1))
         if abs(int(g.ticks[idx]) - target) <= tol:
-            by_cycle[str(c)] = snapshot_metrics(g, idx, p)
+            by_cycle[str(c)] = snapshot_metrics(g, idx, p, has_private=has_private)
 
-    by_cycle["final"] = snapshot_metrics(g, g.T - 1, p)
+    by_cycle["final"] = snapshot_metrics(g, g.T - 1, p, has_private=has_private)
 
-    # 2. Research queue allocation (`researchingNow` ticks) + Tech Level-Gain Attribution
-    r_now_col = g.pf["researchingNow"]
+    # 2. Research queue allocation (`researchingNow` ticks, or organic science-pts on spectated seats)
     defeated_col = g.pf["defeated"]
     exp_idx = g.techs.index("experimentation") if "experimentation" in g.techs else -1
 
@@ -317,12 +339,10 @@ def extract_seat_trajectory(
         "experimentation": Counter(),
         "traded": Counter(),
     }
+    # Cumulative science bank used when `researchingNow`/`progress` are masked (spectated games)
+    sci_bank = 0.0
 
     # 3. Infra upgrade timing & target star natural resource quality
-    # Timing buckets relative to production cycle payout:
-    #   early_post_payout: first 4 ticks right after cycle payout (mod in {0, 1, 2, 3})
-    #   late_pre_payout:   last 3 ticks right before cycle payout (mod in {cycle-3, cycle-2, cycle-1})
-    #   mid_cycle:         all intermediate ticks
     upgrade_timing = {
         k: {"early": 0, "mid": 0, "late": 0}
         for k in ("economy", "industry", "science", "warp_gate")
@@ -343,8 +363,7 @@ def extract_seat_trajectory(
                 int(row[g.cf["owner"]]),
                 int(row[g.cf["specialist"]]),
             )
-        # Count initial tick's researchingNow if alive
-        if int(g.players[0, p, defeated_col]) == 0:
+        if has_rnow and int(g.players[0, p, defeated_col]) == 0:
             rn0 = int(g.players[0, p, r_now_col])
             if 0 <= rn0 < len(g.techs):
                 research_ticks_by_phase[_phase_name(float(g.ticks[0]) / cycle_len)][
@@ -358,15 +377,13 @@ def extract_seat_trajectory(
         cyc_float = curr_tick / cycle_len
         phase = _phase_name(cyc_float)
 
-        if int(g.players[t, p, defeated_col]) == 0:
+        if has_rnow and int(g.players[t, p, defeated_col]) == 0:
             rn = int(g.players[t, p, r_now_col])
             if 0 <= rn < len(g.techs):
                 research_ticks_by_phase[phase][g.techs[rn]] += dt
 
         # --- Infra upgrades & Star Specialist hires on continuously owned stars ---
         same_own = (g.owner[t - 1] == p) & (g.owner[t] == p)
-        # Live humans submit actions while clock is at `prev_tick` (saved at `curr_tick`),
-        # whereas simulator `_playAI` executes inside `curr_tick` after `_endOfGalacticCycleCheck`.
         act_tick = prev_tick if is_live_human else curr_tick
         mod = act_tick % cycle_len
         if mod <= 3:
@@ -439,8 +456,6 @@ def extract_seat_trajectory(
                         }
                     )
             else:
-                # Newly built carrier owned by `p` that already has a specialist on tick `t`:
-                # exclude Cryo Chamber auto-Generals so manual hires aren't inflated.
                 src_star = int(row[g.cf["source"]])
                 is_cryo = (
                     c_spec == CARRIER_SPEC_GENERAL
@@ -464,12 +479,7 @@ def extract_seat_trajectory(
                     )
         prev_carriers = curr_carriers
 
-        # --- Technology Level-Gain Attribution (Organic vs. Experimentation vs. Trade) ---
-        lvl_diff = g.levels[t, p] - g.levels[t - 1, p]
-        jumped = np.flatnonzero(lvl_diff > 0)
-        if not len(jumped):
-            continue
-
+        # --- Effective science generated on step (t-1 -> t) ---
         own_prev = g.owner[t - 1] == p
         own_curr = g.owner[t] == p
         sci_prev = float(
@@ -485,21 +495,81 @@ def extract_seat_trajectory(
             ).sum()
         )
         eff_sci = max(sci_prev, sci_curr) * dt
-        prev_rnow = int(g.players[t - 1, p, r_now_col])
+        sci_bank += eff_sci
 
-        def _min_req_for(lvl_val: int) -> float:
-            lv = max(1, lvl_val)
-            return float(min(50 * lv, int(50 * (1.25 ** (lv - 1)))))
+        # --- Technology Level-Gain Attribution (Organic vs. Experimentation vs. Trade) ---
+        lvl_diff = g.levels[t, p] - g.levels[t - 1, p]
+        jumped = np.flatnonzero(lvl_diff > 0)
+        if not len(jumped):
+            continue
 
-        # Number of production boundaries crossed in (prev_tick, curr_tick]
         n_prod_crossed = (curr_tick // cycle_len) - (prev_tick // cycle_len)
         exp_lvl = int(g.levels[t - 1, p, exp_idx]) if exp_idx >= 0 else 0
-        # Account for both standard (50 * exp_lvl) and experimental (+ totalScience) presets
         exp_pts = (
             float((50 * exp_lvl + max(sci_prev, sci_curr)) * max(1, n_prod_crossed))
             if (n_prod_crossed > 0 and exp_lvl > 0)
             else 0.0
         )
+
+        if not has_rnow:
+            # Spectated / non-self seat (`researchingNow` & `progress` omitted by Solaris API):
+            # Use cumulative Science & Experimentation Conservation Budget (standard cost = 100 * L).
+            active_slots_left = max(1, dt)
+            exp_slots_left = n_prod_crossed if exp_lvl > 0 else 0
+            # Cheapest jumps first so organic single-level completions claim sci_bank before big trade jumps
+            ordered_masked = sorted(
+                [int(k) for k in jumped],
+                key=lambda k: (int(lvl_diff[k]), int(g.levels[t - 1, p, k])),
+            )
+            for k in ordered_masked:
+                delta = int(lvl_diff[k])
+                tech_name = g.techs[k]
+                prev_lvl = max(1, int(g.levels[t - 1, p, k]))
+                std_cost = 100.0 * prev_lvl
+                organic_lvls = 0
+                exp_lvls = 0
+
+                if active_slots_left > 0 and sci_bank >= 0.85 * std_cost:
+                    # On dt==1, conductResearch completes >1 level only if eff_sci alone spans next level
+                    max_org = 1
+                    rem_bank = sci_bank - std_cost
+                    while (
+                        max_org < delta
+                        and rem_bank >= 100.0 * (prev_lvl + max_org)
+                        and (dt > 1 or eff_sci >= 100.0 * (prev_lvl + max_org))
+                    ):
+                        rem_bank -= 100.0 * (prev_lvl + max_org)
+                        max_org += 1
+                    organic_lvls = min(delta, max_org)
+                    spent = sum(100.0 * (prev_lvl + j) for j in range(organic_lvls))
+                    sci_bank = max(0.0, sci_bank - spent)
+                    active_slots_left -= 1
+                    research_ticks_by_phase[phase][tech_name] += int(round(spent))
+
+                rem = delta - organic_lvls
+                if rem > 0 and exp_slots_left > 0:
+                    exp_std_pts = 50.0 * exp_lvl * max(1, n_prod_crossed)
+                    cur_cost = 100.0 * (prev_lvl + organic_lvls)
+                    if exp_std_pts + sci_bank >= 0.85 * cur_cost:
+                        exp_lvls = 1
+                        shortfall = max(0.0, cur_cost - exp_std_pts)
+                        sci_bank = max(0.0, sci_bank - shortfall)
+                        exp_slots_left -= 1
+
+                traded_lvls = delta - organic_lvls - exp_lvls
+                if organic_lvls > 0:
+                    tech_gains["organic"][tech_name] += organic_lvls
+                if exp_lvls > 0:
+                    tech_gains["experimentation"][tech_name] += exp_lvls
+                if traded_lvls > 0:
+                    tech_gains["traded"][tech_name] += traded_lvls
+            continue
+
+        prev_rnow = int(g.players[t - 1, p, r_now_col])
+
+        def _min_req_for(lvl_val: int) -> float:
+            lv = max(1, lvl_val)
+            return float(min(50 * lv, int(50 * (1.25 ** (lv - 1)))))
 
         curr_rnow = int(g.players[t, p, r_now_col])
         prev_rnow_stayed_active = (
@@ -513,7 +583,6 @@ def extract_seat_trajectory(
             )
         )
 
-        # Identify at most one active-research tech on a single-tick step (or all plausible if strided)
         active_candidates: list[int] = []
         if prev_rnow in jumped and (
             float(g.progress[t - 1, p, prev_rnow]) + eff_sci
@@ -532,7 +601,6 @@ def extract_seat_trajectory(
 
         exp_slots_left = n_prod_crossed if exp_lvl > 0 else 0
 
-        # Process active research candidates first, then non-zero remainder candidates for experimentation
         ordered_jumped = sorted(
             [int(k) for k in jumped],
             key=lambda k: (
@@ -680,7 +748,8 @@ def aggregate_cohort(
             continue
         agg: dict[str, Any] = {"n": len(rows)}
         for fld in scalar_fields:
-            agg[fld] = float(np.mean([r[fld] for r in rows]))
+            vals = [r[fld] for r in rows if r[fld] is not None]
+            agg[fld] = float(np.mean(vals)) if vals else None
         tot_eis = agg["economy"] + agg["industry"] + agg["science"]
         agg["e_share"] = agg["economy"] / tot_eis if tot_eis > 0 else 0.0
         agg["i_share"] = agg["industry"] / tot_eis if tot_eis > 0 else 0.0
@@ -909,11 +978,12 @@ def print_report(cohorts: list[dict[str, Any]], cycles: tuple[int, ...]) -> None
         for idx, (c, row) in enumerate(rows_here):
             eis = f"{row['economy']:4.0f}/{row['industry']:4.0f}/{row['science']:3.0f}"
             mix = f"{row['e_share']*100:2.0f}/{row['i_share']*100:2.0f}/{row['s_share']*100:2.0f}%"
+            cr_str = f"{row['credits']:8.0f}" if row["credits"] is not None else "     n/a"
             lbl = c_disp if idx == 0 else ""
             print(
                 f"  {lbl:<7} {c['label']:<12} {row['n']:>4d} {row['stars']:>6.1f} "
                 f"{row['ships']:>7.0f} {eis:>15} {mix:>14} "
-                f"{row['ships_per_ind']:>8.1f} {row['warp_share']:>6.1%} {row['credits']:>8.0f}"
+                f"{row['ships_per_ind']:>8.1f} {row['warp_share']:>6.1%} {cr_str}"
             )
         print("  " + "." * 94)
 
@@ -959,7 +1029,7 @@ def print_report(cohorts: list[dict[str, Any]], cycles: tuple[int, ...]) -> None
             lbl = c_disp if idx == 0 else ""
             print(f"  {lbl:<7} {c['label']:<12} {lv_str}")
 
-    print("\n  Active Research Queue Share (`researchingNow` % of ticks by game phase):")
+    print("\n  Active Research Share (`researchingNow` % of ticks, or organic sci-pts on spectated seats):")
     print(f"  {'Phase':<7} {'Cohort':<12} {hdr_techs}")
     print("  " + "-" * (21 + 7 * len(techs)))
     for ph, lo, hi in PHASES:
@@ -1001,11 +1071,13 @@ def print_report(cohorts: list[dict[str, Any]], cycles: tuple[int, ...]) -> None
     print("  " + "-" * 88)
     for c in active:
         sp = c["specialists"]
-        tok_c5 = c["cycle_summary"].get("5", {}).get("spec_tokens", 0.0)
-        tok_fin = c["cycle_summary"].get("final", {}).get("spec_tokens", 0.0)
+        tok_c5 = c["cycle_summary"].get("5", {}).get("spec_tokens")
+        tok_fin = c["cycle_summary"].get("final", {}).get("spec_tokens")
         scov = c["cycle_summary"].get("final", {}).get("star_spec_coverage", 0.0)
         ccov = c["cycle_summary"].get("final", {}).get("carrier_spec_coverage", 0.0)
-        tok_str = f"{tok_c5:4.1f}/{tok_fin:4.1f}"
+        c5_s = f"{tok_c5:4.1f}" if tok_c5 is not None else " n/a"
+        fin_s = f"{tok_fin:4.1f}" if tok_fin is not None else " n/a"
+        tok_str = f"{c5_s}/{fin_s}"
         print(
             f"  {c['label']:<12} {sp['star_hires_per_seat']:>9.2f} "
             f"{sp['carrier_hires_per_seat']:>9.2f} {sp['star_hire_share']:>6.0%} "
@@ -1078,7 +1150,11 @@ def write_csv_summary(path: Path, cohorts: list[dict[str, Any]], cycles: tuple[i
                     "cohort": c["label"],
                     "cycle": ck,
                     "n": row["n"],
-                    **{k: round(row[k], 4) for k in fieldnames[4:] if not k.startswith("level_")},
+                    **{
+                        k: (round(row[k], 4) if row[k] is not None else "")
+                        for k in fieldnames[4:]
+                        if not k.startswith("level_")
+                    },
                     **{f"level_{t}": round(row["levels"].get(t, 0.0), 4) for t in techs},
                 }
                 writer.writerow(out_row)
