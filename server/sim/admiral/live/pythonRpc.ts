@@ -105,6 +105,8 @@ export class PythonAdmiralBridge {
         header: any;
         seat: number;
         checkpoint?: string;
+        checkpointB?: string;
+        headMix?: string;
         trackerState?: PersistedBeliefTrackerState | null;
     }) {
         return this.call("init", params);

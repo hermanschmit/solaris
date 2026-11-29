@@ -1274,6 +1274,75 @@ describe("Live Diplomatic Admiral stack", () => {
                 expect(leafScores.scores.length).toBe(1);
                 expect(Number.isFinite(leafScores.scores[0])).toBeTrue();
 
+                // Verify decision-space head-mixing (`checkpointB` + `headMix: "A-B-B-B-AB"`) across
+                // `init`, `decide`, `proposeSearch`, and `scoreLeaves`:
+                const ckptPathB = path.join(tmpDir, "test_ema_b.pt");
+                execFileSync("python3", [
+                    "-c",
+                    [
+                        "import sys, torch",
+                        `sys.path.insert(0, ${JSON.stringify(path.join(__dirname, "..", "python"))})`,
+                        `sys.path.insert(0, ${JSON.stringify(path.join(__dirname, "..", "..", "python"))})`,
+                        "from admiral_net import AdmiralNet",
+                        "torch.manual_seed(999)",
+                        "m = AdmiralNet(8, d=64, n_layers=2)",
+                        "for p in m.parameters(): p.data.normal_(0.0, 0.25)",
+                        `torch.save({'config': {'n_techs': 8, 'd': 64, 'n_layers': 2, 'n_heads': 4}, 'model': m.state_dict()}, ${JSON.stringify(ckptPathB)})`,
+                    ].join("\n"),
+                ]);
+
+                const mixInit = await bridge.init({
+                    header: hyd.staticHeader,
+                    seat: hyd.mySeatIndex,
+                    checkpoint: ckptPath,
+                    checkpointB: ckptPathB,
+                    headMix: "A-B-B-B-AB",
+                });
+                expect(mixInit.headMix).toBe("A-B-B-B-AB");
+
+                const mixDec = await bridge.decide({
+                    obs: hyd.observation,
+                    diplomaticTiers: tiers,
+                    neutralBorderPosture: "defend",
+                });
+                expect(mixDec.resLogits.length).toBe(9);
+                // Since `macro=B`, `resLogits` must differ from zero-init Model A's `decOut.resLogits`:
+                expect(mixDec.resLogits).not.toEqual(decOut.resLogits);
+
+                const mixSearch = await bridge.proposeSearch({
+                    obs: hyd.observation,
+                    diplomaticTiers: tiers,
+                    neutralBorderPosture: "defend",
+                    nPlans: 3,
+                    nWorlds: 2,
+                    seed: 7,
+                });
+                expect(mixSearch.plans.length).toBe(3);
+                expect(mixSearch.worlds.length).toBe(2);
+
+                const mixLeafScores = await bridge.scoreLeaves({
+                    leaves: [
+                        {
+                            frame: hyd.observation.frame,
+                            ownFacts: hyd.observation.ownFacts,
+                            players: hyd.observation.frame.stats.map(
+                                (st: number[], idx: number) => ({
+                                    stars: st[0],
+                                    ships: st[1],
+                                    defeated: Boolean(
+                                        hyd.observation.frame.defeated[idx],
+                                    ),
+                                }),
+                            ),
+                            ticksToEnd: null,
+                        },
+                    ],
+                    diplomaticTiers: tiers,
+                    neutralBorderPosture: "defend",
+                });
+                expect(mixLeafScores.scores.length).toBe(1);
+                expect(Number.isFinite(mixLeafScores.scores[0])).toBeTrue();
+
                 // Verify BOTH SQLite (`.db`) and JSON (`.json`) persistence round-trip!
                 for (const ext of ["db", "json"]) {
                     const storePath = path.join(tmpDir, `state_test.${ext}`);

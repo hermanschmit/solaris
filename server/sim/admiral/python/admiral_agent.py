@@ -151,9 +151,152 @@ def decode_admiral_decision(
     return decision
 
 
+HEAD_MIX_KEYS = ("spatial", "budget", "knobs", "macro", "fog")
+_SHORT_KEY_MAP = {
+    "s": "spatial",
+    "spatial": "spatial",
+    "b": "budget",
+    "budget": "budget",
+    "k": "knobs",
+    "knobs": "knobs",
+    "m": "macro",
+    "macro": "macro",
+    "f": "fog",
+    "fog": "fog",
+    "belief": "fog",
+}
+
+
+def parse_head_mix(spec: str | dict | None) -> dict[str, str]:
+    """Parse a 5-gene head-mix specification for `(Model A, Model B)`.
+
+    Supported formats:
+    - Positional 5-part shorthand `S-B-K-M-F`: e.g. `"A-B-B-B-AB"` or `"A-A-B-A-AB"`
+    - Key-value pairs (unspecified genes default to `A`, except `fog` -> `AB`):
+      e.g. `"spatial=A,budget=B,knobs=B,macro=B,fog=AB"` or `"B=B,K=B"`
+    Allowed values:
+    - `spatial`, `macro`: `"A"` or `"B"`
+    - `budget`, `knobs`, `fog`: `"A"`, `"B"`, or `"AB"` (50/50 average)
+    """
+    out = {
+        "spatial": "A",
+        "budget": "A",
+        "knobs": "A",
+        "macro": "A",
+        "fog": "AB",
+    }
+    if spec is None:
+        return out
+    if isinstance(spec, dict):
+        items = list(spec.items())
+    else:
+        raw = str(spec).strip()
+        if not raw:
+            return out
+        if "=" not in raw and "-" in raw:
+            parts = [p.strip().upper() for p in raw.split("-") if p.strip()]
+            if len(parts) != 5:
+                raise ValueError(
+                    f"Positional head-mix '{spec}' must have 5 parts S-B-K-M-F (e.g. 'A-B-B-B-AB')."
+                )
+            items = list(zip(HEAD_MIX_KEYS, parts))
+        else:
+            items = []
+            for tok in raw.split(","):
+                tok = tok.strip()
+                if not tok:
+                    continue
+                if "=" not in tok:
+                    raise ValueError(
+                        f"Invalid head-mix token '{tok}' in '{spec}' (expected key=A|B|AB or S-B-K-M-F)."
+                    )
+                k, v = tok.split("=", 1)
+                items.append((k.strip(), v.strip()))
+
+    for k_raw, v_raw in items:
+        key = _SHORT_KEY_MAP.get(str(k_raw).lower())
+        if key is None:
+            raise ValueError(f"Unknown head-mix gene '{k_raw}' (expected spatial/budget/knobs/macro/fog).")
+        val = str(v_raw).upper()
+        allowed = ("A", "B") if key in ("spatial", "macro") else ("A", "B", "AB")
+        if val not in allowed:
+            raise ValueError(f"Invalid value '{v_raw}' for gene '{key}' (allowed: {allowed}).")
+        out[key] = val
+    return out
+
+
+def format_head_mix(mix: dict[str, str]) -> str:
+    return "-".join(mix[k] for k in HEAD_MIX_KEYS)
+
+
+def mix_admiral_outputs(
+    act_a: dict[str, np.ndarray],
+    belief_a: np.ndarray | None,
+    act_b: dict[str, np.ndarray],
+    belief_b: np.ndarray | None,
+    mix: dict[str, str],
+    res_logits_a: np.ndarray | None = None,
+    res_logits_b: np.ndarray | None = None,
+) -> tuple[dict[str, np.ndarray], np.ndarray | None, np.ndarray | None]:
+    """Combine raw action dicts, belief logits, and optional research logits
+    from Model A and Model B according to `mix`."""
+    act_out: dict[str, np.ndarray] = {}
+
+    # 1. Spatial (`posture`, `target_player`, `frontier`)
+    sp_src = act_b if mix["spatial"] == "B" else act_a
+    for k in ("posture", "target_player", "frontier"):
+        if k in sp_src:
+            act_out[k] = sp_src[k]
+
+    # 2. Budget (`budget`)
+    b_mode = mix["budget"]
+    if b_mode == "B":
+        act_out["budget"] = act_b["budget"]
+    elif b_mode == "AB":
+        b_avg = 0.5 * np.asarray(act_a["budget"], dtype=np.float64) + 0.5 * np.asarray(
+            act_b["budget"], dtype=np.float64
+        )
+        b_sum = float(b_avg.sum())
+        act_out["budget"] = (b_avg / b_sum if b_sum > 0 else b_avg).astype(np.float32)
+    else:
+        act_out["budget"] = act_a["budget"]
+
+    # 3. Knobs (`knobs`)
+    k_mode = mix["knobs"]
+    if k_mode == "B":
+        act_out["knobs"] = act_b["knobs"]
+    elif k_mode == "AB":
+        act_out["knobs"] = (
+            0.5 * np.asarray(act_a["knobs"], dtype=np.float32)
+            + 0.5 * np.asarray(act_b["knobs"], dtype=np.float32)
+        )
+    else:
+        act_out["knobs"] = act_a["knobs"]
+
+    # 4. Macro (`research`, `spec`, `spec_star`)
+    m_src = act_b if mix["macro"] == "B" else act_a
+    for k in ("research", "spec", "spec_star"):
+        if k in m_src:
+            act_out[k] = m_src[k]
+
+    res_logits_out = res_logits_b if mix["macro"] == "B" else res_logits_a
+
+    # 5. Fog / Belief (`belief_logits`)
+    f_mode = mix["fog"]
+    if f_mode == "B":
+        belief_out = belief_b
+    elif f_mode == "AB" and belief_a is not None and belief_b is not None:
+        belief_out = 0.5 * belief_a + 0.5 * belief_b
+    else:
+        belief_out = belief_a
+
+    return act_out, belief_out, res_logits_out
+
+
 class AdmiralAgent:
     """Stateful per-game wrapper managing `BeliefTracker`s across seats and
-    producing `AdmiralDecision`s (+ optional rollout training records)."""
+    producing `AdmiralDecision`s (+ optional rollout training records or
+    decision-space head mixing with a secondary `model_b`)."""
 
     def __init__(
         self,
@@ -163,14 +306,20 @@ class AdmiralAgent:
         temperature: float = 1.0,
         send_beliefs: bool = True,
         device: str | torch.device = "cpu",
+        model_b: AdmiralNet | None = None,
+        head_mix: str | dict | None = None,
     ):
-        self.model = model.to(device)
+        self.device = torch.device(device)
+        self.model = model.to(self.device)
         self.model.eval()
+        self.model_b = model_b.to(self.device) if model_b is not None else None
+        if self.model_b is not None:
+            self.model_b.eval()
+        self.head_mix = parse_head_mix(head_mix) if self.model_b is not None else None
         self.static = static
         self.sample = bool(sample)
         self.temperature = float(temperature)
         self.send_beliefs = bool(send_beliefs)
-        self.device = torch.device(device)
         self.trackers: dict[int, BeliefTracker] = {}
 
     def tracker_for(self, seat: int) -> BeliefTracker:
@@ -209,6 +358,21 @@ class AdmiralAgent:
             res["policy_out"]["belief_logits"][0].detach().cpu().numpy()
         )
 
+        if self.model_b is not None and self.head_mix is not None:
+            res_b = self.model_b.act_or_evaluate(
+                batch, sample=self.sample, temperature=self.temperature
+            )
+            act_b = {
+                k: v[0].detach().cpu().numpy()
+                for k, v in res_b["actions"].items()
+            }
+            belief_b = (
+                res_b["policy_out"]["belief_logits"][0].detach().cpu().numpy()
+            )
+            act_np, belief_np, _ = mix_admiral_outputs(
+                act_np, belief_np, act_b, belief_b, self.head_mix
+            )
+
         decision = decode_admiral_decision(
             self.static,
             frame,
@@ -238,15 +402,7 @@ class AdmiralAgent:
 
 
 class AdmiralSearchPlanner:
-    """1-Cycle Fog-Legal Belief-Determinized Lookahead Planner.
-
-    At cycle boundaries, generates `n_plans` candidate `AdmiralDecision`s
-    (Plan 0 = greedy policy mode; Plans `1..n_plans-1` = diverse policy samples),
-    samples `n_worlds` conservation-exact `BeliefWorld`s from `BeliefTracker`,
-    simulates every `(plan, world)` pair forward for 1 production cycle via
-    `env.lookahead_admiral`, and selects the plan with highest expected
-    `fog_value` + empire-share gain across the `n_worlds` determinizations.
-    """
+    """1-Cycle Fog-Legal Belief-Determinized Lookahead Planner."""
 
     def __init__(
         self,
@@ -269,8 +425,6 @@ class AdmiralSearchPlanner:
         cycle = max(1, int(static.cycle))
         tick = int(obs["tick"])
 
-        # Only spend search compute at cycle boundaries (when macro upgrades &
-        # strategy shifts happen); mid-cycle reactive wake-ups use fast policy inference.
         if tick % cycle != 1:
             return self.agent.decide(obs, seat, record_step=False)[0]
 
@@ -289,29 +443,57 @@ class AdmiralSearchPlanner:
         )
         batch_1 = _to_torch_batch([np_in], self.agent.device)
 
-        # Candidate 0: greedy policy mode
         greedy_res = self.agent.model.act_or_evaluate(batch_1, sample=False)
         belief_np = (
             greedy_res["policy_out"]["belief_logits"][0].detach().cpu().numpy()
         )
-        candidates_act = [
-            {k: v[0].detach().cpu().numpy() for k, v in greedy_res["actions"].items()}
-        ]
+        act_0 = {
+            k: v[0].detach().cpu().numpy() for k, v in greedy_res["actions"].items()
+        }
 
-        # Candidates 1..M-1: batched diverse samples from the policy
+        has_b = self.agent.model_b is not None and self.agent.head_mix is not None
+        if has_b:
+            greedy_b = self.agent.model_b.act_or_evaluate(batch_1, sample=False)
+            belief_b = (
+                greedy_b["policy_out"]["belief_logits"][0].detach().cpu().numpy()
+            )
+            act_0_b = {
+                k: v[0].detach().cpu().numpy()
+                for k, v in greedy_b["actions"].items()
+            }
+            act_0, belief_np, _ = mix_admiral_outputs(
+                act_0, belief_np, act_0_b, belief_b, self.agent.head_mix
+            )
+
+        candidates_act = [act_0]
+
         n_extra = self.n_plans - 1
         if n_extra > 0:
             batch_m = _to_torch_batch([np_in] * n_extra, self.agent.device)
             samp_res = self.agent.model.act_or_evaluate(
                 batch_m, sample=True, temperature=self.sample_temperature
             )
-            for m in range(n_extra):
-                candidates_act.append(
-                    {
-                        k: v[m].detach().cpu().numpy()
-                        for k, v in samp_res["actions"].items()
-                    }
+            samp_b = (
+                self.agent.model_b.act_or_evaluate(
+                    batch_m, sample=True, temperature=self.sample_temperature
                 )
+                if has_b
+                else None
+            )
+            for m in range(n_extra):
+                cand_a = {
+                    k: v[m].detach().cpu().numpy()
+                    for k, v in samp_res["actions"].items()
+                }
+                if has_b and samp_b is not None:
+                    cand_b = {
+                        k: v[m].detach().cpu().numpy()
+                        for k, v in samp_b["actions"].items()
+                    }
+                    cand_a, _, _ = mix_admiral_outputs(
+                        cand_a, None, cand_b, None, self.agent.head_mix
+                    )
+                candidates_act.append(cand_a)
 
         plans = [
             decode_admiral_decision(
@@ -344,7 +526,6 @@ class AdmiralSearchPlanner:
             seat, plans, worlds, ticks=horizon, seed=int(seed) + tick
         )
 
-        # Batch-evaluate all M * K leaf observations with `fog_value`
         leaf_inputs = []
         leaf_share = []
         for m in range(len(plans)):
@@ -381,6 +562,9 @@ class AdmiralSearchPlanner:
         leaf_batch = _to_torch_batch(leaf_inputs, self.agent.device)
         leaf_out = self.agent.model.forward_policy(leaf_batch)
         fog_vals = leaf_out["fog_value"].detach().cpu().numpy()
+        if has_b:
+            leaf_out_b = self.agent.model_b.forward_policy(leaf_batch)
+            fog_vals = 0.5 * fog_vals + 0.5 * leaf_out_b["fog_value"].detach().cpu().numpy()
         combined = fog_vals + 0.25 * np.asarray(leaf_share, dtype=np.float32)
         scores = combined.reshape(len(plans), len(worlds)).mean(axis=1)
 

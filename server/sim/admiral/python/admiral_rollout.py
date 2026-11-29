@@ -457,6 +457,8 @@ def play_eval_game(
     cycle_only: bool = True,
     env: AdmiralEnv | None = None,
     record: str | Path | None = None,
+    checkpoint_b: str | Path | None = None,
+    head_mix: str | dict | None = None,
 ) -> dict[int, int]:
     """Evaluate `Admiral` on `seed`'s evaluation seats against built-in AI,
     personas, or a head-to-head `opponent` checkpoint (`Commander` OR `Admiral`!).
@@ -464,6 +466,8 @@ def play_eval_game(
     - `checkpoint=None` runs pure built-in AI in all seats (full-view bar).
     - `checkpoint="untrained"` runs an untrained zero-init `AdmiralNet` +
       `TacticalExecutor` under fog.
+    - `checkpoint_b` + `head_mix` optionally blends action/belief heads across
+      two `AdmiralNet` checkpoints (`S-B-K-M-F`).
     - `opponent` plays `seats` rival seats; rival placements are returned under
       negative keys `-1 - seat` (matching `commander_rollout.play_eval`).
     """
@@ -520,6 +524,8 @@ def play_eval_game(
                 "agentSeats": list(agents) if checkpoint is not None else [],
                 "rivalSeats": list(rivals),
                 "checkpoint": str(checkpoint) if checkpoint is not None else "builtin",
+                "checkpointB": str(checkpoint_b) if checkpoint_b is not None else None,
+                "headMix": str(head_mix) if head_mix is not None else None,
                 "opponent": str(opponent) if opponent else None,
                 "useSearch": bool(use_search),
             },
@@ -536,7 +542,15 @@ def play_eval_game(
                 m = load_admiral_model(n_techs, None)
             else:
                 _, m = load_any_checkpoint_cached(checkpoint, n_techs)
-            main_agent = AdmiralAgent(m, static, sample=False)
+            m_b = None
+            if checkpoint_b is not None:
+                if checkpoint_b == "untrained":
+                    m_b = load_admiral_model(n_techs, None)
+                else:
+                    _, m_b = load_any_checkpoint_cached(checkpoint_b, n_techs)
+            main_agent = AdmiralAgent(
+                m, static, sample=False, model_b=m_b, head_mix=head_mix
+            )
             if use_search:
                 planner = AdmiralSearchPlanner(
                     main_agent, n_plans=search_plans, n_worlds=search_worlds
@@ -672,19 +686,38 @@ def _async_rollout_worker(args):
 
 
 def _eval_worker(args):
-    (
-        seed,
-        seats,
-        checkpoint,
-        max_ticks,
-        personas,
-        opponent,
-        use_search,
-        search_plans,
-        search_worlds,
-        cycle_only,
-        record_path,
-    ) = args
+    if len(args) == 13:
+        (
+            seed,
+            seats,
+            checkpoint,
+            max_ticks,
+            personas,
+            opponent,
+            use_search,
+            search_plans,
+            search_worlds,
+            cycle_only,
+            record_path,
+            checkpoint_b,
+            head_mix,
+        ) = args
+    else:
+        (
+            seed,
+            seats,
+            checkpoint,
+            max_ticks,
+            personas,
+            opponent,
+            use_search,
+            search_plans,
+            search_worlds,
+            cycle_only,
+            record_path,
+        ) = args
+        checkpoint_b = None
+        head_mix = None
     return seed, play_eval_game(
         seed=seed,
         seats=seats,
@@ -697,6 +730,8 @@ def _eval_worker(args):
         search_worlds=search_worlds,
         cycle_only=cycle_only,
         record=record_path,
+        checkpoint_b=checkpoint_b,
+        head_mix=head_mix,
     )
 
 
@@ -713,6 +748,8 @@ def evaluate_suite(
     search_worlds: int = 2,
     cycle_only: bool = True,
     record_dir: str | Path | None = None,
+    checkpoint_b: str | Path | None = None,
+    head_mix: str | dict | None = None,
 ) -> dict:
     persona_pool = PERSONA_POOLS[personas_name] if personas_name else None
     rec_root = Path(record_dir) if record_dir else None
@@ -731,6 +768,8 @@ def evaluate_suite(
             search_worlds,
             cycle_only,
             str(rec_root / f"g{int(s)}.sbd") if rec_root is not None else None,
+            checkpoint_b,
+            head_mix,
         )
         for s in seeds
     ]
@@ -779,7 +818,17 @@ def main():
     parser.add_argument(
         "--checkpoint",
         default="untrained",
-        help="Path to Admiral .pt checkpoint, 'untrained', or 'builtin' (default: untrained).",
+        help="Path to Model A Admiral .pt checkpoint, 'untrained', or 'builtin' (default: untrained).",
+    )
+    parser.add_argument(
+        "--checkpoint-b",
+        default=None,
+        help="Optional Model B Admiral .pt checkpoint for decision-space head mixing.",
+    )
+    parser.add_argument(
+        "--head-mix",
+        default=None,
+        help="5-gene head-mix spec S-B-K-M-F (e.g. 'A-B-B-B-AB' or 'B=B,K=B').",
     )
     parser.add_argument(
         "--opponent",
@@ -807,6 +856,8 @@ def main():
     summary = evaluate_suite(
         seeds=seeds,
         checkpoint=ckpt,
+        checkpoint_b=args.checkpoint_b,
+        head_mix=args.head_mix,
         opponent=args.opponent,
         personas_name=args.personas,
         workers=args.workers,
