@@ -359,6 +359,67 @@ class CompareSbdProfilesTest(unittest.TestCase):
         self.assertEqual(bi_seats, [0, 2, 3, 5, 6, 7, 8, 9])
         self.assertTrue(bi_tagged)
 
+    def test_spectated_non_participated_human_game(self):
+        """Non-participated Solaris Time Machine exports omit credits,
+        creditsSpecialists, researchingNow (-1), and progress (0) on all seats.
+        Verify science-conservation budget attributes organic research vs trades."""
+        T, P, S = 15, 2, 2
+        ticks = np.arange(1, T + 1, dtype=np.int32)
+        stars = np.zeros((T, S, 7), dtype=np.int32)
+        stars[:, :, 5] = -1
+        stars[:, 0, 0] = 0
+        stars[:, 1, 0] = 1
+        stars[:, 0, 1] = 40
+        stars[:, 0, 2] = 5
+        stars[:, 0, 3] = 5
+        stars[:, 0, 4] = 10  # 10 science/tick -> 100 pts by tick 11 (10 steps)
+
+        vis = np.ones((T, P, S), dtype=np.uint8)
+        players = np.zeros((T, P, 5 + len(TECHS)), dtype=np.int32)
+        progress = np.zeros((T, P, len(TECHS)), dtype=np.float32)
+        players[:, :, 2] = -1  # researchingNow masked
+        players[:, :, 3] = -1  # researchingNext masked
+        players[:, :, 5:] = 1
+
+        terra_idx = TECHS.index("terraforming")
+        weap_idx = TECHS.index("weapons")
+
+        # Tick 11 (idx 10, after 10 steps * 10 sci = 100 sci): terraforming 1 -> 2 (organic!)
+        players[10:, 0, 5 + terra_idx] = 2
+        # Tick 13 (idx 12, only 20 sci accumulated since tick 11): weapons 1 -> 3 (traded +2!)
+        players[12:, 0, 5 + weap_idx] = 3
+
+        carriers_per_tick = [np.zeros((0, 10), dtype=np.float32) for _ in range(T)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sbd_path = Path(tmp) / "g_spectated.sbd"
+            write_synthetic_sbd(
+                sbd_path,
+                header_extra={
+                    "source": "live_finished_game",
+                    "isAIControlled": [False, False],
+                    "hasPrivatePlayerData": [False, False],
+                    "winner": 0,
+                },
+                ticks=ticks,
+                stars=stars,
+                visibility=vis,
+                carriers_per_tick=carriers_per_tick,
+                players=players,
+                progress=progress,
+            )
+            args = csp.parse_args(["--human", str(sbd_path), "--cycles", "1"])
+            reports = csp.run_comparison(args)
+            rep = reports[0]
+            self.assertEqual(rep["seats_profiled"], 1)
+            self.assertAlmostEqual(rep["tech_gain_totals_per_seat"]["organic"], 1.0)
+            self.assertAlmostEqual(rep["tech_gain_totals_per_seat"]["traded"], 2.0)
+            self.assertAlmostEqual(
+                rep["research_share_by_phase"]["early"]["terraforming"], 1.0
+            )
+            self.assertIsNone(rep["cycle_summary"]["final"]["credits"])
+            self.assertIsNone(rep["cycle_summary"]["final"]["spec_tokens"])
+
 
 if __name__ == "__main__":
     unittest.main()

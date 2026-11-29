@@ -312,6 +312,41 @@ export class SolarisLiveClient {
         return this.request("GET", `/api/game/specialists/bans`);
     }
 
+    async getGameInfo(gameId: string): Promise<any> {
+        return this.request(
+            "GET",
+            `/api/game/${encodeURIComponent(gameId)}/info`,
+        );
+    }
+
+    async listRecentlyCompletedGames(): Promise<any[]> {
+        return this.request("GET", `/api/game/list/completed`);
+    }
+
+    async listMyCompletedGames(): Promise<any[]> {
+        return this.request("GET", `/api/game/list/completed/user`);
+    }
+
+    async listInProgressGames(): Promise<any[]> {
+        return this.request("GET", `/api/game/list/inprogress`);
+    }
+
+    async listLeaderboard(
+        limit = 50,
+        sortingKey = "rank",
+        skip = 0,
+    ): Promise<{ totalPlayers: number; leaderboard: any[] }> {
+        const qs = `?limit=${limit}&sortingKey=${encodeURIComponent(sortingKey)}&skip=${skip}`;
+        return this.request("GET", `/api/user/leaderboard${qs}`);
+    }
+
+    async getUserAchievements(userId: string): Promise<any> {
+        return this.request(
+            "GET",
+            `/api/user/achievements/${encodeURIComponent(userId)}`,
+        );
+    }
+
     // ---- Tactical & Research Write Endpoints (with Idempotency-Key) ----
 
     async updateResearchNow(
