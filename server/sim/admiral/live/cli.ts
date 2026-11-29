@@ -98,7 +98,9 @@ async function main() {
                 "  --game <id>                 Solaris game ID (required)",
                 "  --api <url>                 API base URL (default: $SOLARIS_API or https://api.solaris.games)",
                 "  --mode <mode>               paused | advisor | approval | autonomous (default: advisor)",
-                "  --checkpoint <path>         AdmiralNet checkpoint (.pt); uses iter-0 priors if omitted",
+                "  --checkpoint <path>         Model A AdmiralNet checkpoint (.pt); uses iter-0 priors if omitted",
+                "  --checkpoint-b <path>       Optional Model B AdmiralNet checkpoint (.pt) for head mixing",
+                "  --head-mix <spec>           5-gene head-mix spec S-B-K-M-F (e.g. 'A-B-B-B-AB', default: A-A-A-A-AB)",
                 "  --state <path>              SQLite (.db) or JSON (.json) persistence file",
                 "  --cash-reserve <n>          Protected credit reserve for manual GUI trades (default: 100)",
                 "  --specialist-reserve <n>    Protected specialist tokens for human/battle-swing use (default: 0)",
@@ -159,6 +161,10 @@ async function main() {
         deadlineSafetyMs: Number(args["deadline-safety-ms"] ?? 5000),
         statePath,
         checkpointPath: args.checkpoint ? String(args.checkpoint) : undefined,
+        checkpointPathB: args["checkpoint-b"]
+            ? String(args["checkpoint-b"])
+            : undefined,
+        headMix: args["head-mix"] ? String(args["head-mix"]) : undefined,
         useSearchPlanner: Boolean(args.search),
         backfillMaxTicks: Number(args["backfill-ticks"] ?? 24),
         enableSockets: !args.once,
@@ -200,8 +206,11 @@ async function main() {
         Number.isFinite(startMs) && startMs > Date.now()
             ? ` (starts in ${Math.ceil((startMs - Date.now()) / 60_000)}m at ${info.startDate})`
             : "";
+    const mixNote = cfg.checkpointPathB
+        ? `, headMix=${cfg.headMix ?? "A-A-A-A-AB"}`
+        : "";
     console.log(
-        `Initialized LiveAdmiralDaemon as '${info.alias}' on ${gameLabel} at tick ${info.tick}${startNote} [mode=${mode}, rps=${cfg.maxRequestsPerSecond}, reserve=${cfg.cashReserveCredits}cr, specReserve=${cfg.specialistReserveTokens}].`,
+        `Initialized LiveAdmiralDaemon as '${info.alias}' on ${gameLabel} at tick ${info.tick}${startNote} [mode=${mode}, rps=${cfg.maxRequestsPerSecond}, reserve=${cfg.cashReserveCredits}cr, specReserve=${cfg.specialistReserveTokens}${mixNote}].`,
     );
 
     if (args.once) {

@@ -248,6 +248,8 @@ export interface LiveDaemonConfig {
     deadlineSafetyMs: number;
     statePath: string;
     checkpointPath?: string;
+    checkpointPathB?: string;
+    headMix?: string;
     useSearchPlanner?: boolean;
     searchPlans?: number;
     searchWorlds?: number;

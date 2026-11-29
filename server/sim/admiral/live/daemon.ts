@@ -383,6 +383,8 @@ export class LiveAdmiralDaemon {
             header: hydrated.staticHeader,
             seat: this.mySeatIndex,
             checkpoint: this.config.checkpointPath,
+            checkpointB: this.config.checkpointPathB,
+            headMix: this.config.headMix,
             trackerState: this.persisted.beliefTracker,
         });
         this.pythonInitialized = true;

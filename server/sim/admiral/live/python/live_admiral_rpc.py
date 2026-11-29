@@ -37,7 +37,13 @@ for p in (str(_ADMIRAL_PY), str(_UPSTREAM_PY)):
         sys.path.insert(0, p)
 
 import belief_data as bd  # noqa: E402
-from admiral_agent import _to_torch_batch, decode_admiral_decision  # noqa: E402
+from admiral_agent import (  # noqa: E402
+    _to_torch_batch,
+    decode_admiral_decision,
+    format_head_mix,
+    mix_admiral_outputs,
+    parse_head_mix,
+)
 from admiral_net import (  # noqa: E402
     MAX_SPECIALIST_ID,
     AdmiralNet,
@@ -294,6 +300,9 @@ class LiveRpcServer:
         self.seat: int = 0
         self.model: AdmiralNet | None = None
         self.checkpoint_loaded: str | None = "__unloaded__"
+        self.model_b: AdmiralNet | None = None
+        self.checkpoint_b_loaded: str | None = "__unloaded__"
+        self.head_mix: dict[str, str] | None = None
         self.tracker: BeliefTracker | None = None
         self.device = torch.device("cpu")
 
@@ -301,14 +310,31 @@ class LiveRpcServer:
         header = args["header"]
         self.seat = int(args["seat"])
         ckpt = args.get("checkpoint") or None
+        ckpt_b = args.get("checkpointB") or None
         self.static = bd.Static(header)
         n_techs = len(self.static.techs)
 
         if self.model is None or ckpt != self.checkpoint_loaded or self.model.n_techs != n_techs:
-            self.model = _load_compatible_checkpoint(n_techs, ckpt).to(
-                self.device
-            )
+            self.model = _load_compatible_checkpoint(
+                n_techs, None if ckpt == "untrained" else ckpt
+            ).to(self.device)
             self.checkpoint_loaded = ckpt
+
+        if ckpt_b:
+            if (
+                self.model_b is None
+                or ckpt_b != self.checkpoint_b_loaded
+                or self.model_b.n_techs != n_techs
+            ):
+                self.model_b = _load_compatible_checkpoint(
+                    n_techs, None if ckpt_b == "untrained" else ckpt_b
+                ).to(self.device)
+                self.checkpoint_b_loaded = ckpt_b
+            self.head_mix = parse_head_mix(args.get("headMix"))
+        else:
+            self.model_b = None
+            self.checkpoint_b_loaded = None
+            self.head_mix = None
 
         self.tracker = BeliefTracker(self.static, self.seat)
         if args.get("trackerState"):
@@ -319,6 +345,8 @@ class LiveRpcServer:
             "players": self.static.P,
             "techs": self.static.techs,
             "checkpoint": ckpt,
+            "checkpointB": ckpt_b,
+            "headMix": format_head_mix(self.head_mix) if self.head_mix else None,
         }
 
     def cmd_restore_tracker(self, args: dict) -> dict:
@@ -382,10 +410,39 @@ class LiveRpcServer:
         belief_np = (
             res["policy_out"]["belief_logits"][0].detach().cpu().numpy()
         )
-        res_logits = (
-            res["policy_out"]["res_logits"][0].detach().cpu().numpy().tolist()
+        res_logits_np = (
+            res["policy_out"]["res_logits"][0].detach().cpu().numpy()
         )
         fog_value = float(res["policy_out"]["fog_value"][0].item())
+
+        if self.model_b is not None and self.head_mix is not None:
+            res_b = self.model_b.act_or_evaluate(
+                batch, sample=False, temperature=1.0
+            )
+            act_b = {
+                k: v[0].detach().cpu().numpy()
+                for k, v in res_b["actions"].items()
+            }
+            belief_b = (
+                res_b["policy_out"]["belief_logits"][0].detach().cpu().numpy()
+            )
+            res_logits_b = (
+                res_b["policy_out"]["res_logits"][0].detach().cpu().numpy()
+            )
+            act_np, belief_np, res_logits_np = mix_admiral_outputs(
+                act_np,
+                belief_np,
+                act_b,
+                belief_b,
+                self.head_mix,
+                res_logits_np,
+                res_logits_b,
+            )
+            fog_value = 0.5 * fog_value + 0.5 * float(
+                res_b["policy_out"]["fog_value"][0].item()
+            )
+
+        res_logits = res_logits_np.tolist()
 
         decision = decode_admiral_decision(
             self.static,
@@ -453,33 +510,70 @@ class LiveRpcServer:
         belief_np = (
             greedy_res["policy_out"]["belief_logits"][0].detach().cpu().numpy()
         )
-        res_logits = (
-            greedy_res["policy_out"]["res_logits"][0]
-            .detach()
-            .cpu()
-            .numpy()
-            .tolist()
+        res_logits_np = (
+            greedy_res["policy_out"]["res_logits"][0].detach().cpu().numpy()
         )
+        act_0 = {
+            k: v[0].detach().cpu().numpy()
+            for k, v in greedy_res["actions"].items()
+        }
 
-        candidates_act = [
-            {
+        has_b = self.model_b is not None and self.head_mix is not None
+        if has_b:
+            greedy_b = self.model_b.act_or_evaluate(batch_1, sample=False)
+            belief_b = (
+                greedy_b["policy_out"]["belief_logits"][0]
+                .detach()
+                .cpu()
+                .numpy()
+            )
+            res_logits_b = (
+                greedy_b["policy_out"]["res_logits"][0].detach().cpu().numpy()
+            )
+            act_0_b = {
                 k: v[0].detach().cpu().numpy()
-                for k, v in greedy_res["actions"].items()
+                for k, v in greedy_b["actions"].items()
             }
-        ]
+            act_0, belief_np, res_logits_np = mix_admiral_outputs(
+                act_0,
+                belief_np,
+                act_0_b,
+                belief_b,
+                self.head_mix,
+                res_logits_np,
+                res_logits_b,
+            )
+
+        res_logits = res_logits_np.tolist()
+        candidates_act = [act_0]
+
         n_extra = n_plans - 1
         if n_extra > 0:
             batch_m = _to_torch_batch([np_in] * n_extra, self.device)
             samp_res = self.model.act_or_evaluate(
                 batch_m, sample=True, temperature=temp
             )
-            for m in range(n_extra):
-                candidates_act.append(
-                    {
-                        k: v[m].detach().cpu().numpy()
-                        for k, v in samp_res["actions"].items()
-                    }
+            samp_b = (
+                self.model_b.act_or_evaluate(
+                    batch_m, sample=True, temperature=temp
                 )
+                if has_b
+                else None
+            )
+            for m in range(n_extra):
+                cand_a = {
+                    k: v[m].detach().cpu().numpy()
+                    for k, v in samp_res["actions"].items()
+                }
+                if has_b and samp_b is not None:
+                    cand_b = {
+                        k: v[m].detach().cpu().numpy()
+                        for k, v in samp_b["actions"].items()
+                    }
+                    cand_a, _, _ = mix_admiral_outputs(
+                        cand_a, None, cand_b, None, self.head_mix
+                    )
+                candidates_act.append(cand_a)
 
         plans = [
             sanitize_decision(
@@ -564,6 +658,9 @@ class LiveRpcServer:
         batch = _to_torch_batch(leaf_inputs, self.device)
         out = self.model.forward_policy(batch)
         fog_vals = out["fog_value"].detach().cpu().numpy()
+        if self.model_b is not None and self.head_mix is not None:
+            out_b = self.model_b.forward_policy(batch)
+            fog_vals = 0.5 * fog_vals + 0.5 * out_b["fog_value"].detach().cpu().numpy()
         combined = fog_vals + 0.25 * np.asarray(leaf_shares, dtype=np.float32)
         return {"scores": [float(x) for x in combined.tolist()]}
 
