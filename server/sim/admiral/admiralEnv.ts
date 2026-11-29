@@ -187,6 +187,11 @@ export class AdmiralEnv extends AgentEnv {
         return super.reset({
             ...options,
             agents: combined,
+            recordInfo: {
+                admiralSeats,
+                commanderSeats,
+                ...options.recordInfo,
+            },
         });
     }
 

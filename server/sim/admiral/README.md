@@ -72,3 +72,22 @@ python3 sim/admiral/python/admiral_rollout.py \
     --search --search-plans 4 --search-worlds 2 \
     --games 24 --workers 8
 ```
+
+### 5. Empirical `.sbd` Profile Comparison (Human vs. Admiral vs. Commander)
+```bash
+# 1) Record tagged head-to-head Admiral vs Commander .sbd games:
+python3 sim/admiral/python/admiral_rollout.py \
+    --checkpoint data/admiral3/ema_490.pt \
+    --opponent data/league1/ema_1117.pt \
+    --games 20 --workers 8 \
+    --record-dir data/eval_sbd
+
+# 2) Compare Human finished-game .sbd exports vs Admiral & Commander (winner + all seats):
+python3 sim/python/compare_sbd_profiles.py \
+    --human data/human_sbd \
+    --eval data/eval_sbd \
+    --focus both \
+    --json data/profile_comparison.json \
+    --csv data/profile_cycles.csv
+```
+

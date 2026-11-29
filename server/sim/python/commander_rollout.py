@@ -127,17 +127,28 @@ def play(seed, seats=presets.SEATS, belief=None, checkpoint=None, max_ticks=3000
     else:
         env_ctx = SolarisEnv()
 
+    record_info = {
+        "generator": "commander",
+        "seed": int(seed),
+        "commanderSeats": commander_seats,
+        "admiralSeats": admiral_seats,
+        "learnerSeats": list(agents),
+        "checkpoint": str(checkpoint) if checkpoint else "untrained",
+    }
+
     with env_ctx as env:
         if admiral_seats:
             result = env.reset(admiral_seats=admiral_seats,
                                commander_seats=commander_seats,
                                settings=presets.NAME, seed=seed,
                                max_ticks=max_ticks, fog=True, record=record,
+                               record_info=record_info,
                                ai_configs=presets.builtin_configs(all_played, ai_configs),
                                cycle_only=cm.HOLD_ORDERS)
         else:
             result = env.reset(agents=commander_seats, settings=presets.NAME, seed=seed,
                                max_ticks=max_ticks, fog=True, record=record,
+                               record_info=record_info,
                                ai_configs=presets.builtin_configs(all_played, ai_configs),
                                cycle_only=cm.HOLD_ORDERS)
         static = bd.Static(env.header())
@@ -243,7 +254,7 @@ def eval_seats(seed, seats=presets.SEATS):
 
 
 def play_eval(seed, seats=presets.SEATS, checkpoint=None, max_ticks=3000, sample=False,
-              personas=None, opponent=None):
+              personas=None, opponent=None, record=None):
     """Play a seed's evaluation seats with the commander's most likely
     decisions (or as `sample` says, see CommanderAgent), under fog, and
     return their placements. Without a checkpoint, the built-in AI plays
@@ -277,17 +288,32 @@ def play_eval(seed, seats=presets.SEATS, checkpoint=None, max_ticks=3000, sample
     else:
         env_ctx = SolarisEnv()
 
+    record_info = {
+        "generator": "commander_eval",
+        "seed": int(seed),
+        "commanderSeats": commander_seats,
+        "admiralSeats": admiral_seats,
+        "agentSeats": list(agents) if checkpoint else [],
+        "rivalSeats": list(rivals),
+        "checkpoint": str(checkpoint) if checkpoint else "builtin",
+        "opponent": str(opponent) if opponent else None,
+    }
+
     with env_ctx as env:
         if admiral_seats:
             result = env.reset(admiral_seats=admiral_seats,
                                commander_seats=commander_seats,
                                settings=presets.NAME, seed=seed,
                                max_ticks=max_ticks, fog=True,
+                               record=str(record) if record else None,
+                               record_info=record_info,
                                ai_configs=presets.builtin_configs(all_played, ai_configs),
                                cycle_only=cm.HOLD_ORDERS)
         else:
             result = env.reset(agents=commander_seats, settings=presets.NAME, seed=seed,
                                max_ticks=max_ticks, fog=True,
+                               record=str(record) if record else None,
+                               record_info=record_info,
                                ai_configs=presets.builtin_configs(all_played, ai_configs),
                                cycle_only=cm.HOLD_ORDERS)
         if checkpoint:
