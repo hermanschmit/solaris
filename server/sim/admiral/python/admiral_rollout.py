@@ -229,7 +229,21 @@ def play_admiral_game(
             max_ticks=int(max_ticks),
             fog=True,
             record=record,
-            record_info={"generator": "admiral", "seed": int(seed)},
+            record_info={
+                "generator": "admiral",
+                "seed": int(seed),
+                "admiralSeats": admiral_all,
+                "commanderSeats": commander_all,
+                "learnerSeats": list(learner_seats),
+                "checkpoint": str(checkpoint) if checkpoint else "untrained",
+                "seatCheckpoints": {
+                    **{
+                        str(s): str(checkpoint) if checkpoint else "untrained"
+                        for s in learner_seats
+                    },
+                    **{str(s): p_str for s, p_str in opp_paths.items()},
+                },
+            },
             ai_configs=presets.builtin_configs(all_agent_seats, ai_configs),
             cycle_only=bool(cycle_only),
         )
@@ -442,6 +456,7 @@ def play_eval_game(
     search_worlds: int = 2,
     cycle_only: bool = True,
     env: AdmiralEnv | None = None,
+    record: str | Path | None = None,
 ) -> dict[int, int]:
     """Evaluate `Admiral` on `seed`'s evaluation seats against built-in AI,
     personas, or a head-to-head `opponent` checkpoint (`Commander` OR `Admiral`!).
@@ -496,6 +511,18 @@ def play_eval_game(
             seed=int(seed),
             max_ticks=int(max_ticks),
             fog=True,
+            record=str(record) if record else None,
+            record_info={
+                "generator": "admiral_eval",
+                "seed": int(seed),
+                "admiralSeats": admiral_seats,
+                "commanderSeats": commander_seats,
+                "agentSeats": list(agents) if checkpoint is not None else [],
+                "rivalSeats": list(rivals),
+                "checkpoint": str(checkpoint) if checkpoint is not None else "builtin",
+                "opponent": str(opponent) if opponent else None,
+                "useSearch": bool(use_search),
+            },
             ai_configs=presets.builtin_configs(all_played, ai_configs),
             cycle_only=bool(cycle_only),
         )
@@ -656,6 +683,7 @@ def _eval_worker(args):
         search_plans,
         search_worlds,
         cycle_only,
+        record_path,
     ) = args
     return seed, play_eval_game(
         seed=seed,
@@ -668,6 +696,7 @@ def _eval_worker(args):
         search_plans=search_plans,
         search_worlds=search_worlds,
         cycle_only=cycle_only,
+        record=record_path,
     )
 
 
@@ -683,8 +712,12 @@ def evaluate_suite(
     search_plans: int = 4,
     search_worlds: int = 2,
     cycle_only: bool = True,
+    record_dir: str | Path | None = None,
 ) -> dict:
     persona_pool = PERSONA_POOLS[personas_name] if personas_name else None
+    rec_root = Path(record_dir) if record_dir else None
+    if rec_root is not None:
+        rec_root.mkdir(parents=True, exist_ok=True)
     jobs = [
         (
             int(s),
@@ -697,6 +730,7 @@ def evaluate_suite(
             search_plans,
             search_worlds,
             cycle_only,
+            str(rec_root / f"g{int(s)}.sbd") if rec_root is not None else None,
         )
         for s in seeds
     ]
@@ -733,6 +767,8 @@ def evaluate_suite(
                 ),
             }
         )
+    if rec_root is not None:
+        summary["record_dir"] = str(rec_root)
     return summary
 
 
@@ -751,6 +787,7 @@ def main():
         help="Optional opponent .pt checkpoint (Commander e.g. data/league1/ema_*.pt OR Admiral).",
     )
     parser.add_argument("--personas", default=None, choices=list(PERSONA_POOLS.keys()))
+    parser.add_argument("--seats", type=int, default=presets.SEATS)
     parser.add_argument("--games", type=int, default=12)
     parser.add_argument("--first-seed", type=int, default=900_000)
     parser.add_argument("--workers", type=int, default=4)
@@ -758,6 +795,11 @@ def main():
     parser.add_argument("--search", action="store_true", help="Enable 1-cycle lookahead planner.")
     parser.add_argument("--search-plans", type=int, default=4)
     parser.add_argument("--search-worlds", type=int, default=2)
+    parser.add_argument(
+        "--record-dir",
+        default=None,
+        help="Optional directory to write tagged SBD1 g<seed>.sbd recordings for empirical profiling.",
+    )
     args = parser.parse_args()
 
     ckpt = None if args.checkpoint == "builtin" else args.checkpoint
@@ -768,10 +810,12 @@ def main():
         opponent=args.opponent,
         personas_name=args.personas,
         workers=args.workers,
+        seats=args.seats,
         max_ticks=args.max_ticks,
         use_search=args.search,
         search_plans=args.search_plans,
         search_worlds=args.search_worlds,
+        record_dir=args.record_dir,
     )
     print(summary)
 
