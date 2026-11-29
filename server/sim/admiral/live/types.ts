@@ -119,7 +119,9 @@ export type LiveAlertCode =
     | "EMERGENCY_RESERVE_DIP"
     | "EMERGENCY_SPECIALIST_DIP"
     | "CREDITS_RECEIVED"
-    | "CHAT_MESSAGE_NOTIFICATION";
+    | "CHAT_MESSAGE_NOTIFICATION"
+    | "WAITING_FOR_PLAYERS"
+    | "AUTH_RENEWED";
 
 export interface LiveAlert {
     timestamp: string;
@@ -241,6 +243,8 @@ export interface LiveDaemonConfig {
     allowEmergencyDefenseReserveDip: boolean;
     tickOffsetMs: number;
     pollIntervalMs: number;
+    lobbyPollIntervalMs?: number;
+    waitForGameStart?: boolean;
     deadlineSafetyMs: number;
     statePath: string;
     checkpointPath?: string;

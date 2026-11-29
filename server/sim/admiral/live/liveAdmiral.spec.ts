@@ -7,11 +7,14 @@ import mongoose from "mongoose";
 import { SeatMemory } from "../../fog";
 import { HIDDEN, VISIBLE, VISIBLE_NO_SHIPS } from "../../beliefData";
 import {
+    LiveAdmiralDaemon,
     LiveAlert,
     LiveStateStore,
     PythonAdmiralBridge,
+    SolarisLiveClient,
     buildDiplomaticPolicy,
     buildPeaceCancellationActions,
+    computeNextTickDate,
     computeResearchMasks,
     coordinateResearch,
     createEmptyHumanState,
@@ -1528,6 +1531,211 @@ describe("Live Diplomatic Admiral stack", () => {
                 ),
             );
             expect(launchedAttacks.length).toBeGreaterThanOrEqual(1);
+        });
+    });
+
+    describe("Pre-start lobby wait, tick sleep schedule & 401 auto-relogin", () => {
+        it("computes next tick timestamp from DB startDate countdown and real-time lastTickDate + speed", () => {
+            const now = Date.parse("2026-11-29T00:00:00.000Z");
+
+            // 1. Pre-start countdown (e.g. 4h or arbitrary DB startDate in future)
+            const futureStart = "2026-11-29T04:00:00.000Z";
+            const preStartNext = computeNextTickDate(
+                {
+                    tick: 0,
+                    startDate: futureStart,
+                    lastTickDate: futureStart,
+                },
+                { gameType: "realTime", speed: 3600 },
+                now,
+            );
+            expect(preStartNext?.toISOString()).toBe(futureStart);
+
+            // 2. Active real-time game: lastTickDate + speed * 1000
+            const started = "2026-11-28T20:00:00.000Z";
+            const lastTick = "2026-11-28T23:15:00.000Z";
+            const activeNext = computeNextTickDate(
+                {
+                    tick: 4,
+                    startDate: started,
+                    lastTickDate: lastTick,
+                },
+                { gameType: "realTime", speed: 3600 },
+                now,
+            );
+            expect(activeNext?.toISOString()).toBe("2026-11-29T00:15:00.000Z");
+
+            // 3. Active turn-based game: returns null so turn-ready advances aren't overslept
+            const tbNext = computeNextTickDate(
+                {
+                    tick: 4,
+                    startDate: started,
+                    lastTickDate: lastTick,
+                },
+                { gameType: "turnBased", speed: 3600 },
+                now,
+            );
+            expect(tbNext).toBeNull();
+        });
+
+        it("automatically re-authenticates on 401 without deadlocking the request queue", async () => {
+            const http = require("http");
+            let loginCalls = 0;
+            let stateCalls = 0;
+
+            const server = http.createServer((req: any, res: any) => {
+                if (req.url === "/api/auth/login" && req.method === "POST") {
+                    loginCalls++;
+                    res.setHeader(
+                        "Set-Cookie",
+                        `connect.sid=session_${loginCalls}; Path=/; HttpOnly`,
+                    );
+                    res.writeHead(200, { "Content-Type": "application/json" });
+                    res.end(JSON.stringify({ _id: "u1", username: "Alpha" }));
+                    return;
+                }
+                if (req.url === "/api/game/g1/state" && req.method === "GET") {
+                    stateCalls++;
+                    const cookie = String(req.headers.cookie ?? "");
+                    if (cookie !== "connect.sid=session_2") {
+                        res.writeHead(401, {
+                            "Content-Type": "application/json",
+                        });
+                        res.end(JSON.stringify({ errors: ["Unauthorized"] }));
+                        return;
+                    }
+                    res.writeHead(200, { "Content-Type": "application/json" });
+                    res.end(JSON.stringify({ state: { tick: 7 } }));
+                    return;
+                }
+                res.writeHead(404);
+                res.end();
+            });
+
+            await new Promise<void>((resolve) =>
+                server.listen(0, "127.0.0.1", resolve),
+            );
+            const port = (server.address() as any).port;
+            let renewed = 0;
+            let expired = 0;
+
+            try {
+                const client = new SolarisLiveClient({
+                    apiUrl: `http://127.0.0.1:${port}`,
+                    email: "alpha@test.local",
+                    password: "secret",
+                    maxRequestsPerSecond: 20,
+                });
+                client.setCallbacks({
+                    onAuthRenewed: () => renewed++,
+                    onAuthExpired: () => expired++,
+                });
+
+                await client.login(); // gets session_1
+                const resp = await client.getState("g1"); // 401 -> re-logins for session_2 -> retries!
+                expect(resp.state.tick).toBe(7);
+                expect(loginCalls).toBe(2);
+                expect(stateCalls).toBe(2);
+                expect(renewed).toBe(1);
+                expect(expired).toBe(0);
+            } finally {
+                await new Promise<void>((resolve) => server.close(resolve));
+            }
+        });
+
+        it("waits politely for lobby fill (state.startDate != null) before calling getGalaxy", async () => {
+            const tmpDir = fs.mkdtempSync(
+                path.join(os.tmpdir(), "admiral_lobby_wait_"),
+            );
+            const alerts: LiveAlert[] = [];
+            const daemon = new LiveAdmiralDaemon({
+                apiUrl: "http://127.0.0.1:9",
+                gameId: "g_lobby",
+                cookie: "connect.sid=fake",
+                mode: "advisor",
+                cashReserveCredits: 100,
+                neutralBorderPosture: "defend",
+                maxRequestsPerSecond: 20,
+                carrierGraceTicks: 2,
+                allowEmergencyDefenseReserveDip: true,
+                tickOffsetMs: 100,
+                pollIntervalMs: 250,
+                lobbyPollIntervalMs: 250,
+                waitForGameStart: true,
+                deadlineSafetyMs: 1000,
+                statePath: path.join(tmpDir, "state.json"),
+                enableSockets: false,
+                onAlert: (a) => alerts.push(a),
+            });
+
+            try {
+                let statePolls = 0;
+                let galaxyCalledBeforeStart = false;
+                let lobbyFilled = false;
+
+                const { engine } = createShadowEngine();
+                engine.seed(5);
+                const fullGame = await engine.createGame(
+                    engine.loadSettings("standard"),
+                );
+                const rawGalaxy = JSON.parse(JSON.stringify(fullGame));
+                rawGalaxy.galaxy.players[0].hasPerspective = true;
+                rawGalaxy.state.tick = 0;
+                rawGalaxy.state.startDate = new Date(
+                    Date.now() + 4 * 3600_000,
+                ).toISOString();
+
+                (daemon.client as any).login = async () => ({
+                    _id: "u1",
+                    username: "Alpha",
+                });
+                (daemon.client as any).getMonthlySpecialistBans = async () => ({
+                    star: [],
+                    carrier: [],
+                });
+                (daemon.client as any).getState = async () => {
+                    statePolls++;
+                    if (statePolls < 3) {
+                        return {
+                            state: {
+                                tick: 0,
+                                players: 4,
+                                startDate: null,
+                                paused: true,
+                            },
+                        };
+                    }
+                    lobbyFilled = true;
+                    return {
+                        state: {
+                            tick: 0,
+                            players: 10,
+                            startDate: rawGalaxy.state.startDate,
+                            paused: false,
+                        },
+                    };
+                };
+                (daemon.client as any).getGalaxy = async () => {
+                    if (!lobbyFilled) {
+                        galaxyCalledBeforeStart = true;
+                    }
+                    return rawGalaxy;
+                };
+                (daemon.python as any).init = async () => {};
+
+                const info = await daemon.initialize();
+                expect(statePolls).toBe(3);
+                expect(galaxyCalledBeforeStart).toBeFalse();
+                expect(
+                    alerts.filter((a) => a.code === "WAITING_FOR_PLAYERS")
+                        .length,
+                ).toBe(1);
+                expect(info.tick).toBe(0);
+                expect(info.startDate).toBe(rawGalaxy.state.startDate);
+            } finally {
+                daemon.stop();
+                fs.rmSync(tmpDir, { recursive: true, force: true });
+            }
         });
     });
 });

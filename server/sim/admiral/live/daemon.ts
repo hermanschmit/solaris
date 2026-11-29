@@ -60,6 +60,49 @@ export interface CycleExecutionReport {
  * - Instant mid-tick tech reception handling + human GUI research pins + cash reserve
  * - Human-pinned carrier protection + coalesced sequential REST dispatch
  */
+/**
+ * Computes the next expected tick timestamp from Solaris's `state` (`startDate`,
+ * `lastTickDate`, or explicit `nextTickDate`) and `settings.gameTime` (`speed` in seconds).
+ *
+ * - During any pre-game `startDelay` countdown (`Date.parse(state.startDate) > nowMs`),
+ *   no tick can occur before `startDate` (`gameTick.ts:469`), so returns `startDate`.
+ * - During active real-time play (`gameType === "realTime"`), returns
+ *   `lastTickDate + speed * 1000` (falling back to `startDate + speed * 1000`).
+ * - Returns `null` for active turn-based games (since turns can advance immediately
+ *   whenever all players mark ready).
+ */
+export function computeNextTickDate(
+    state: any,
+    gameTime?: { gameType?: string; speed?: number } | null,
+    nowMs = Date.now(),
+): Date | null {
+    if (state?.nextTickDate) {
+        const explicitMs = new Date(state.nextTickDate).getTime();
+        if (Number.isFinite(explicitMs)) {
+            return new Date(explicitMs);
+        }
+    }
+
+    const startMs = state?.startDate
+        ? new Date(state.startDate).getTime()
+        : NaN;
+    if (Number.isFinite(startMs) && startMs > nowMs) {
+        return new Date(startMs);
+    }
+
+    if (gameTime?.gameType === "realTime" && Number(gameTime.speed) > 0) {
+        const lastMs = state?.lastTickDate
+            ? new Date(state.lastTickDate).getTime()
+            : NaN;
+        const baseMs = Number.isFinite(lastMs) ? lastMs : startMs;
+        if (Number.isFinite(baseMs)) {
+            return new Date(baseMs + Number(gameTime.speed) * 1000);
+        }
+    }
+
+    return null;
+}
+
 export class LiveAdmiralDaemon {
     readonly config: LiveDaemonConfig;
     readonly client: SolarisLiveClient;
@@ -73,6 +116,9 @@ export class LiveAdmiralDaemon {
     private mySeatIndex = -1;
     private pythonInitialized = false;
     private running = false;
+    private stopped = false;
+    private sleepWake: (() => void) | null = null;
+    private cachedGameTime: { gameType?: string; speed?: number } | null = null;
     private activeCycleLock: Promise<any> = Promise.resolve();
     private pendingSocketTechs: {
         technology: string;
@@ -104,6 +150,23 @@ export class LiveAdmiralDaemon {
         return this.myPlayerId;
     }
 
+    private sleepInterruptible(ms: number): Promise<void> {
+        const clamped = Math.max(0, ms);
+        if (clamped === 0 || this.stopped) return Promise.resolve();
+        return new Promise((resolve) => {
+            const timer = setTimeout(() => {
+                if (this.sleepWake === wake) this.sleepWake = null;
+                resolve();
+            }, clamped);
+            const wake = () => {
+                clearTimeout(timer);
+                this.sleepWake = null;
+                resolve();
+            };
+            this.sleepWake = wake;
+        });
+    }
+
     private updatePlayerAliases(galaxy: any) {
         for (const p of galaxy?.galaxy?.players ?? []) {
             if (p?._id != null && p?.alias) {
@@ -133,6 +196,58 @@ export class LiveAdmiralDaemon {
     }
 
     /**
+     * Waits politely while a game lobby is still filling (`!state.startDate`).
+     * Official Solaris Standard games use `"darkGalaxy": "start"`, which hides
+     * non-scanned stars from `/galaxy` until `startDate` is assigned; waiting
+     * here ensures `SeatMemory` and `AdmiralNet` always initialize with the
+     * full galaxy star count `S`.
+     */
+    private async waitForStartDateIfNeeded(): Promise<void> {
+        const lobbyPollMs = Math.max(
+            250,
+            this.config.lobbyPollIntervalMs ?? 30_000,
+        );
+        let announcedWait = false;
+
+        while (!this.stopped) {
+            let stateResp: any;
+            try {
+                stateResp = await this.client.getState(this.config.gameId);
+            } catch (err) {
+                if (this.config.waitForGameStart === false) throw err;
+                await this.sleepInterruptible(Math.min(lobbyPollMs, 5_000));
+                continue;
+            }
+
+            const state = stateResp?.state;
+            // If a mock/stub does not return a `state` object or already has `startDate`/`endDate`, proceed.
+            if (!state || state.startDate || state.endDate || state.tick > 0) {
+                return;
+            }
+
+            if (this.config.waitForGameStart === false) {
+                throw new Error(
+                    `Game ${this.config.gameId} has not started yet (waiting for players to fill lobby; state.startDate is null). Run without --once so the daemon waits for game start.`,
+                );
+            }
+
+            if (!announcedWait) {
+                announcedWait = true;
+                const joined = Number(state.players ?? 0);
+                this.emitAlert({
+                    timestamp: new Date().toISOString(),
+                    tick: 0,
+                    severity: "info",
+                    code: "WAITING_FOR_PLAYERS",
+                    message: `Game lobby is waiting for players (${joined} joined; startDate not yet assigned) — polling every ${Math.round(lobbyPollMs / 1000)}s until lobby fills.`,
+                });
+            }
+
+            await this.sleepInterruptible(lobbyPollMs);
+        }
+    }
+
+    /**
      * Authenticates, discovers our player seat in `gameId`, loads persisted state,
      * optionally warms up `SeatMemory` & `BeliefTracker` via Time Machine, and
      * subscribes to real-time Socket.IO events.
@@ -141,62 +256,23 @@ export class LiveAdmiralDaemon {
         playerId: string;
         alias: string;
         gameName?: string;
+        startDate?: string | null;
         tick: number;
     }> {
         await this.client.login();
 
-        try {
-            const bans = await this.client.getMonthlySpecialistBans();
-            this.monthlyBannedStarSpecs = (bans?.star ?? []).map((s) => s.id);
-            this.monthlyBannedCarrierSpecs = (bans?.carrier ?? []).map(
-                (s) => s.id,
-            );
-        } catch {
-            this.monthlyBannedStarSpecs = [];
-            this.monthlyBannedCarrierSpecs = [];
-        }
-
-        const galaxy = await this.client.getGalaxy(this.config.gameId);
-        this.updatePlayerAliases(galaxy);
-        const players: any[] = galaxy?.galaxy?.players ?? [];
-        const meIdx = players.findIndex(
-            (p) => p.hasPerspective === true || p.userId != null,
-        );
-        if (meIdx < 0) {
-            throw new Error(
-                `Authenticated user is not seated as a player in game ${this.config.gameId}.`,
-            );
-        }
-        const me = players[meIdx];
-        const playerId = String(me._id);
-        this.myPlayerId = playerId;
-        this.mySeatIndex = meIdx;
-
-        const S = galaxy.galaxy.stars.length;
-        this.persisted = this.store.load(this.config.gameId, playerId);
-        this.seatMemory = deserializeSeatMemory(this.persisted.seatMemory, S);
-
-        const hydrated = hydrateShadowFromGalaxy({
-            engine: this.shadow.engine,
-            galaxyPayload: galaxy,
-            seatMemory: this.seatMemory,
-            monthlyBannedStarSpecs: this.monthlyBannedStarSpecs,
-            monthlyBannedCarrierSpecs: this.monthlyBannedCarrierSpecs,
-        });
-
-        await this.python.init({
-            header: hydrated.staticHeader,
-            seat: this.mySeatIndex,
-            checkpoint: this.config.checkpointPath,
-            trackerState: this.persisted.beliefTracker,
-        });
-        this.pythonInitialized = true;
-
-        // Mid-game attach Time-Machine backfill (`GET /api/game/:gameId/galaxy?tick=T`):
-        await this.backfillFromTimeMachineIfNeeded(galaxy);
-
-        // Wire real-time Socket.IO callbacks:
+        // Wire callbacks early so auth-renewal / expiry alerts work during lobby wait too:
         this.client.setCallbacks({
+            onAuthRenewed: () => {
+                this.emitAlert({
+                    timestamp: new Date().toISOString(),
+                    tick: this.persisted?.lastProcessedTick ?? 0,
+                    severity: "info",
+                    code: "AUTH_RENEWED",
+                    message:
+                        "Solaris session expired (401) and was automatically renewed.",
+                });
+            },
             onAuthExpired: () => {
                 this.emitAlert({
                     timestamp: new Date().toISOString(),
@@ -256,6 +332,64 @@ export class LiveAdmiralDaemon {
             },
         });
 
+        try {
+            const bans = await this.client.getMonthlySpecialistBans();
+            this.monthlyBannedStarSpecs = (bans?.star ?? []).map((s) => s.id);
+            this.monthlyBannedCarrierSpecs = (bans?.carrier ?? []).map(
+                (s) => s.id,
+            );
+        } catch {
+            this.monthlyBannedStarSpecs = [];
+            this.monthlyBannedCarrierSpecs = [];
+        }
+
+        await this.waitForStartDateIfNeeded();
+        if (this.stopped) {
+            throw new Error(
+                "LiveAdmiralDaemon stopped before initialization completed.",
+            );
+        }
+
+        const galaxy = await this.client.getGalaxy(this.config.gameId);
+        this.cachedGameTime = galaxy?.settings?.gameTime ?? null;
+        this.updatePlayerAliases(galaxy);
+        const players: any[] = galaxy?.galaxy?.players ?? [];
+        const meIdx = players.findIndex(
+            (p) => p.hasPerspective === true || p.userId != null,
+        );
+        if (meIdx < 0) {
+            throw new Error(
+                `Authenticated user is not seated as a player in game ${this.config.gameId}.`,
+            );
+        }
+        const me = players[meIdx];
+        const playerId = String(me._id);
+        this.myPlayerId = playerId;
+        this.mySeatIndex = meIdx;
+
+        const S = galaxy.galaxy.stars.length;
+        this.persisted = this.store.load(this.config.gameId, playerId);
+        this.seatMemory = deserializeSeatMemory(this.persisted.seatMemory, S);
+
+        const hydrated = hydrateShadowFromGalaxy({
+            engine: this.shadow.engine,
+            galaxyPayload: galaxy,
+            seatMemory: this.seatMemory,
+            monthlyBannedStarSpecs: this.monthlyBannedStarSpecs,
+            monthlyBannedCarrierSpecs: this.monthlyBannedCarrierSpecs,
+        });
+
+        await this.python.init({
+            header: hydrated.staticHeader,
+            seat: this.mySeatIndex,
+            checkpoint: this.config.checkpointPath,
+            trackerState: this.persisted.beliefTracker,
+        });
+        this.pythonInitialized = true;
+
+        // Mid-game attach Time-Machine backfill (`GET /api/game/:gameId/galaxy?tick=T`):
+        await this.backfillFromTimeMachineIfNeeded(galaxy);
+
         if (this.config.enableSockets !== false) {
             await this.client.connectSocket(this.config.gameId, playerId);
         }
@@ -266,6 +400,9 @@ export class LiveAdmiralDaemon {
             gameName: galaxy?.settings?.general?.name
                 ? String(galaxy.settings.general.name)
                 : undefined,
+            startDate: galaxy?.state?.startDate
+                ? new Date(galaxy.state.startDate).toISOString()
+                : null,
             tick: Number(galaxy.state.tick ?? 0),
         };
     }
@@ -408,7 +545,10 @@ export class LiveAdmiralDaemon {
                     tick,
                     actions: cancelActions,
                     batchScope: `dip-${Date.now()}`,
-                    nextTickDate: galaxy.state.nextTickDate,
+                    nextTickDate: computeNextTickDate(
+                        galaxy.state,
+                        galaxy.settings?.gameTime ?? this.cachedGameTime,
+                    ),
                     maxRequestsPerSecond: this.config.maxRequestsPerSecond,
                     deadlineSafetyMs: 0,
                     dispatchedKeys: dispatchedSet,
@@ -550,7 +690,10 @@ export class LiveAdmiralDaemon {
                     tick,
                     actions: resCoord.actions,
                     batchScope: `tech-${Date.now()}`,
-                    nextTickDate: galaxy.state.nextTickDate,
+                    nextTickDate: computeNextTickDate(
+                        galaxy.state,
+                        galaxy.settings?.gameTime ?? this.cachedGameTime,
+                    ),
                     maxRequestsPerSecond: this.config.maxRequestsPerSecond,
                     deadlineSafetyMs: 0,
                     dispatchedKeys: dispatchedSet,
@@ -603,6 +746,7 @@ export class LiveAdmiralDaemon {
                     .catch(() => ({ notes: undefined })),
             ]);
 
+        this.cachedGameTime = galaxy?.settings?.gameTime ?? this.cachedGameTime;
         this.updatePlayerAliases(galaxy);
         const tick = Number(galaxy.state.tick ?? 0);
         const cycleAlerts: LiveAlert[] = [];
@@ -890,7 +1034,10 @@ export class LiveAdmiralDaemon {
                 tick,
                 actions: recorded.actions,
                 batchScope: trigger,
-                nextTickDate: galaxy.state.nextTickDate,
+                nextTickDate: computeNextTickDate(
+                    galaxy.state,
+                    galaxy.settings?.gameTime ?? this.cachedGameTime,
+                ),
                 maxRequestsPerSecond: this.config.maxRequestsPerSecond,
                 deadlineSafetyMs: this.config.deadlineSafetyMs,
                 dispatchedKeys: dispatchedSet,
@@ -1117,8 +1264,9 @@ export class LiveAdmiralDaemon {
     }
 
     /**
-     * Starts the continuous real-time tick polling loop (sleeping until
-     * `nextTickDate + tickOffsetMs`, then polling `/state` every `pollIntervalMs`).
+     * Starts the continuous real-time tick polling loop (sleeping in <= 60s
+     * interruptible chunks until `computeNextTickDate(...) + tickOffsetMs`,
+     * then polling `/state` every `pollIntervalMs` around the tick boundary).
      */
     async start(): Promise<void> {
         if (!this.pythonInitialized) {
@@ -1126,7 +1274,7 @@ export class LiveAdmiralDaemon {
         }
         this.running = true;
 
-        while (this.running) {
+        while (this.running && !this.stopped) {
             try {
                 const stateResp = await this.client.getState(
                     this.config.gameId,
@@ -1146,21 +1294,25 @@ export class LiveAdmiralDaemon {
                     await this.runOnce("tick");
                 }
 
-                // Compute sleep duration until `nextTickDate + tickOffsetMs`.
+                // Compute polite sleep duration until next expected tick + `tickOffsetMs`
+                // (respecting any DB `startDate` countdown as well as `lastTickDate + speed`).
                 let waitMs = this.config.pollIntervalMs;
-                if (state.nextTickDate) {
+                const nextTick = computeNextTickDate(
+                    state,
+                    this.cachedGameTime,
+                );
+                if (nextTick) {
                     const targetMs =
-                        new Date(state.nextTickDate).getTime() +
-                        this.config.tickOffsetMs;
+                        nextTick.getTime() + this.config.tickOffsetMs;
                     const delta = targetMs - Date.now();
                     if (delta > this.config.pollIntervalMs) {
                         waitMs = Math.min(delta, 60_000);
                     }
                 }
-                await new Promise((r) => setTimeout(r, Math.max(250, waitMs)));
+                await this.sleepInterruptible(Math.max(250, waitMs));
             } catch {
-                await new Promise((r) =>
-                    setTimeout(r, Math.max(1000, this.config.pollIntervalMs)),
+                await this.sleepInterruptible(
+                    Math.max(1000, this.config.pollIntervalMs),
                 );
             }
         }
@@ -1168,6 +1320,8 @@ export class LiveAdmiralDaemon {
 
     stop() {
         this.running = false;
+        this.stopped = true;
+        this.sleepWake?.();
         this.client.disconnectSocket();
         this.python.close();
         this.store.close();
