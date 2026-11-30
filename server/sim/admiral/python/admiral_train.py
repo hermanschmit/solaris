@@ -920,13 +920,22 @@ def train(args):
             n_techs, ema_path if ema_path.exists() else latest, d=args.d_model, n_layers=args.n_layers
         )
     else:
-        model = AdmiralNet(n_techs, d=args.d_model, n_layers=args.n_layers)
-        if args.pretrain:
-            loaded_keys = load_pretrained_backbone(model, args.pretrain)
+        if getattr(args, "init_ckpt", None):
+            model = load_admiral_model(
+                n_techs, args.init_ckpt, d=args.d_model, n_layers=args.n_layers
+            )
             print(
-                f"Loaded {len(loaded_keys)} pre-trained backbone/critic/belief tensors from {args.pretrain}",
+                f"Initialized full policy/critic/belief weights from {args.init_ckpt}",
                 flush=True,
             )
+        else:
+            model = AdmiralNet(n_techs, d=args.d_model, n_layers=args.n_layers)
+            if args.pretrain:
+                loaded_keys = load_pretrained_backbone(model, args.pretrain)
+                print(
+                    f"Loaded {len(loaded_keys)} pre-trained backbone/critic/belief tensors from {args.pretrain}",
+                    flush=True,
+                )
         model = model.to(device)
         optimizer = make_admiral_optimizer(
             model, lr_trunk=args.lr_trunk, lr_heads=args.lr
@@ -1295,6 +1304,11 @@ def main():
         "--pretrain",
         default=None,
         help="Optional pre-trained Admiral belief/critic .pt checkpoint (from admiral_pretrain.py) when starting iter 0.",
+    )
+    p.add_argument(
+        "--init-ckpt",
+        default=None,
+        help="Optional full AdmiralNet .pt checkpoint (e.g. from admiral_distill.py or ema_*.pt) to warm-start all policy/critic/belief weights at iter 0.",
     )
     p.add_argument("--epochs", type=int, default=3)
     p.add_argument("--batch-size", type=int, default=64)
