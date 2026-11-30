@@ -89,5 +89,12 @@ python3 sim/python/compare_sbd_profiles.py \
     --focus both \
     --json data/profile_comparison.json \
     --csv data/profile_cycles.csv
-```
 
+# 3) Analyze Tick-0 galaxy & spawn topology correlates of victory/placement:
+python3 sim/python/analyze_sbd_topology.py \
+    --human data/human_sbd \
+    --eval data/eval_sbd \
+    --include-builtin \
+    --json data/topology_study.json \
+    --csv data/topology_seats.csv
+```
