@@ -31,9 +31,12 @@ import { Carrier } from "../../services/types/Carrier";
 import { DBObjectId } from "../../services/types/DBObjectId";
 import { DependencyContainer } from "../../services/types/DependencyContainer";
 
+const SPEC_LIEUTENANT = 2; // +1 weapons, -1 hyperspace (cost 2)
+const SPEC_COLONEL = 3; // +2 weapons, -1 hyperspace, x0.75 speed (cost 3)
 const SPEC_EXPLORER = 6; // +3 hyperspace, x1.5 speed, -3 weapons (cost 3)
 const SPEC_INFILTRATOR = 9; // -1 enemy weapons, no range/speed penalty (cost 3)
 const SPEC_SIEGE_BREAKER = 20; // +4 attacker weapons vs star, 15 ticks, no range/speed penalty (cost 3)
+const SPEC_STAR_MINERAL_EXTRACTOR = 14; // +2 terraforming on star (cost 1)
 
 export interface AdmiralDecision {
     // Per-star spatial intent (length S):
@@ -958,7 +961,7 @@ export class TacticalExecutor {
                             Math.max(0, reachableUnclaimed - totalIdleCarriers),
                         ) * this._carrierCost(game);
 
-                    const builtWarpGates = this._spendCycleCredits(
+                    const builtWarpGates = await this._spendCycleCredits(
                         game,
                         player,
                         ownStarIndices,
@@ -1687,7 +1690,144 @@ export class TacticalExecutor {
         );
     }
 
-    private _spendPoolOnInfra(
+    private _canAffordStarSpecialist(
+        game: Game,
+        player: Player,
+        specId: number,
+        allowReserveDip = false,
+    ): boolean {
+        if (game.settings.specialGalaxy.specialistCost === "none") return false;
+        if (
+            this.container.specialistBanService.isStarSpecialistBanned(
+                game,
+                specId,
+            )
+        ) {
+            return false;
+        }
+        const spec = this.container.specialistService.getByIdStar(specId);
+        if (!spec) return false;
+        const currency = game.settings.specialGalaxy.specialistsCurrency;
+        const cost = this.container.specialistService.getSpecialistActualCost(
+            game,
+            spec,
+        )[currency];
+        const balance = (player as any)[currency] ?? 0;
+        if (balance < cost) return false;
+        if (!allowReserveDip) {
+            if (currency === "creditsSpecialists") {
+                const reserve = Math.max(
+                    0,
+                    Math.floor(
+                        this.activeOptions?.specialistReserveTokens ?? 0,
+                    ),
+                );
+                if (balance - cost < reserve) return false;
+            } else if (currency === "credits") {
+                const reserve = Math.max(
+                    0,
+                    Math.floor(
+                        (this.activeOptions?.cashReserveCredits ?? 0) +
+                            (this.activeOptions?.scheduledActionCredits ?? 0),
+                    ),
+                );
+                if (balance - cost < reserve) return false;
+            }
+        }
+        return true;
+    }
+
+    private async _tryMineralExtractorDiscount(
+        game: Game,
+        player: Player,
+        star: Star,
+        budget: number,
+        mode: InfrastructureType | "warpGate",
+        minSavings = 150,
+    ): Promise<boolean> {
+        if (star.specialistId != null) return false;
+        if (
+            game.settings.specialGalaxy.specialistsCurrency !==
+            "creditsSpecialists"
+        ) {
+            return false;
+        }
+        const maxTerra = mode === "warpGate" ? 3 : 4;
+        if ((player.research?.terraforming?.level ?? 1) > maxTerra) {
+            return false;
+        }
+        if (
+            !this._canAffordStarSpecialist(
+                game,
+                player,
+                SPEC_STAR_MINERAL_EXTRACTOR,
+            )
+        ) {
+            return false;
+        }
+
+        let savings = 0;
+        const origSpec = star.specialistId;
+        if (mode === "warpGate") {
+            const curCost = this._warpGateCost(game, star);
+            if (curCost == null || curCost <= 0) return false;
+            let discCost: number | null = null;
+            try {
+                star.specialistId = SPEC_STAR_MINERAL_EXTRACTOR;
+                discCost = this._warpGateCost(game, star);
+            } finally {
+                star.specialistId = origSpec;
+            }
+            if (discCost != null && discCost > 0 && discCost <= budget) {
+                savings = curCost - discCost;
+            }
+        } else {
+            const origLvl = star.infrastructure[mode] ?? 0;
+            let baseSpend = 0;
+            let discSpend = 0;
+            try {
+                for (let step = 0; step < 4; step++) {
+                    star.infrastructure[mode] = origLvl + step;
+                    star.specialistId = origSpec;
+                    const c0 = this._upgradeCost(game, star, mode);
+                    star.specialistId = SPEC_STAR_MINERAL_EXTRACTOR;
+                    const c1 = this._upgradeCost(game, star, mode);
+                    if (
+                        c0 == null ||
+                        c1 == null ||
+                        c1 <= 0 ||
+                        discSpend + c1 > budget
+                    ) {
+                        break;
+                    }
+                    baseSpend += c0;
+                    discSpend += c1;
+                }
+            } finally {
+                star.infrastructure[mode] = origLvl;
+                star.specialistId = origSpec;
+            }
+            savings = baseSpend - discSpend;
+        }
+
+        if (savings < minSavings) return false;
+
+        try {
+            await this.container.specialistHireService.hireStarSpecialist(
+                game,
+                player,
+                star._id,
+                SPEC_STAR_MINERAL_EXTRACTOR,
+                this.container.statisticsService,
+            );
+            return true;
+        } catch (e: any) {
+            if (!(e instanceof ValidationError)) throw e;
+            return false;
+        }
+    }
+
+    private async _spendPoolOnInfra(
         game: Game,
         player: Player,
         budget: number,
@@ -1699,6 +1839,7 @@ export class TacticalExecutor {
             this.activeOptions?.respectIgnoreBulkUpgrade,
         );
         let remaining = Math.min(budget, player.credits ?? 0);
+        let triedExtractor = false;
         while (remaining > 0) {
             let bestIdx = -1;
             let bestScore = 0;
@@ -1726,6 +1867,33 @@ export class TacticalExecutor {
             if (bestIdx < 0 || bestCost > (player.credits ?? 0)) break;
 
             const star = game.galaxy.stars[bestIdx];
+            if (
+                !triedExtractor &&
+                remaining >= 250 &&
+                star.specialistId == null
+            ) {
+                triedExtractor = true;
+                const minSave = type === "economy" ? 180 : 150;
+                const hired = await this._tryMineralExtractorDiscount(
+                    game,
+                    player,
+                    star,
+                    remaining,
+                    type,
+                    minSave,
+                );
+                if (hired) {
+                    const discCost = this._upgradeCost(game, star, type);
+                    if (
+                        discCost != null &&
+                        discCost > 0 &&
+                        discCost <= remaining
+                    ) {
+                        bestCost = discCost;
+                    }
+                }
+            }
+
             star.infrastructure[type] = (star.infrastructure[type] ?? 0) + 1;
             player.credits -= bestCost;
             remaining -= bestCost;
@@ -1997,7 +2165,7 @@ export class TacticalExecutor {
         return rerouted;
     }
 
-    private _spendCycleCredits(
+    private async _spendCycleCredits(
         game: Game,
         player: Player,
         ownStarIndices: number[],
@@ -2012,7 +2180,7 @@ export class TacticalExecutor {
         distMatrix: Float64Array,
         hsDist: number,
         starIndexById: Map<string, number>,
-    ): number {
+    ): Promise<number> {
         const safeOwn = ownStarIndices.filter((i) => !doomedStars.has(i));
         if (!safeOwn.length) return 0;
         const stars = game.galaxy.stars;
@@ -2043,7 +2211,7 @@ export class TacticalExecutor {
 
             // Science: strongly prefer Research Stations (2x multiplier!),
             // Binary Stars, and safe interior core stars.
-            this._spendPoolOnInfra(
+            await this._spendPoolOnInfra(
                 game,
                 player,
                 sciBudget,
@@ -2059,7 +2227,7 @@ export class TacticalExecutor {
             );
 
             // Industry: prefer Space Docks (2), War Machines (7) & frontier staging hubs.
-            this._spendPoolOnInfra(
+            await this._spendPoolOnInfra(
                 game,
                 player,
                 indBudget,
@@ -2208,6 +2376,32 @@ export class TacticalExecutor {
                         }
                     }
                     if (bestIdx < 0 || bestCost > (player.credits ?? 0)) break;
+                    if (
+                        bestCost >= 300 &&
+                        stars[bestIdx].specialistId == null
+                    ) {
+                        const hired = await this._tryMineralExtractorDiscount(
+                            game,
+                            player,
+                            stars[bestIdx],
+                            wgRem,
+                            "warpGate",
+                            150,
+                        );
+                        if (hired) {
+                            const discWg = this._warpGateCost(
+                                game,
+                                stars[bestIdx],
+                            );
+                            if (
+                                discWg != null &&
+                                discWg > 0 &&
+                                discWg <= wgRem
+                            ) {
+                                bestCost = discWg;
+                            }
+                        }
+                    }
                     stars[bestIdx].warpGate = true;
                     player.credits -= bestCost;
                     wgRem -= bestCost;
@@ -2219,7 +2413,7 @@ export class TacticalExecutor {
             // 40% to compound into Economy on `isLastTick`.
             const rollInd = Math.floor(wgRem * 0.6);
             if (rollInd > 0 && (player.credits ?? 0) > claimReserve) {
-                this._spendPoolOnInfra(
+                await this._spendPoolOnInfra(
                     game,
                     player,
                     Math.min(rollInd, (player.credits ?? 0) - claimReserve),
@@ -2253,7 +2447,7 @@ export class TacticalExecutor {
             const ecoBudget = Math.max(0, (player.credits ?? 0) - lastReserve);
             const hasInteriorSafe = safeOwn.some((i) => !hostileBorder[i]);
 
-            this._spendPoolOnInfra(
+            await this._spendPoolOnInfra(
                 game,
                 player,
                 ecoBudget,
@@ -3306,10 +3500,7 @@ export class TacticalExecutor {
                     game,
                     player,
                     SPEC_SIEGE_BREAKER,
-                ) &&
-                ((player as any)[
-                    game.settings.specialGalaxy.specialistsCurrency
-                ] ?? 0) >= 6;
+                );
 
             for (let k = 0; k < maxK; k++) {
                 const item = availLaunchers[k];
@@ -3342,7 +3533,7 @@ export class TacticalExecutor {
                 );
 
                 let withSiege = false;
-                if (cumShips < req && canSiege && tSync <= 14 && req >= 50) {
+                if (cumShips < req && canSiege && tSync <= 14 && req >= 40) {
                     const siegeReq = this._requiredShipsForTarget(
                         game,
                         player,
@@ -3500,6 +3691,7 @@ export class TacticalExecutor {
             let shipsRemaining = neededAtSync;
             let largestCarrier: Carrier | null = null;
             let largestSent = 0;
+            let largestSrc = -1;
 
             for (let k = 0; k <= chosenK && shipsRemaining > 0; k++) {
                 const item = availLaunchers[k];
@@ -3539,28 +3731,93 @@ export class TacticalExecutor {
                     ) {
                         largestSent = res.shipsSent;
                         largestCarrier = res.carrier;
+                        largestSrc = item.src;
                     }
                 }
             }
 
             if (largestCarrier && decision.autoCarrierSpecialist !== false) {
-                const specId = useSiegeBreaker
-                    ? SPEC_SIEGE_BREAKER
-                    : largestSent >= 80 &&
-                        this._canAffordCarrierSpecialist(
-                            game,
-                            player,
-                            SPEC_INFILTRATOR,
-                        ) &&
-                        ((player as any)[
-                            game.settings.specialGalaxy.specialistsCurrency
-                        ] ?? 0) >= 8
-                      ? SPEC_INFILTRATOR
-                      : 0;
+                const targetStar = stars[target];
+                const targetStarSpec =
+                    targetStar.specialistId != null
+                        ? this.container.specialistService.getByIdStar(
+                              targetStar.specialistId,
+                          )
+                        : null;
+                const targetIsFortified =
+                    Number(
+                        targetStarSpec?.modifiers?.special?.defenderBonus ?? 0,
+                    ) > 0 ||
+                    Number(targetStarSpec?.modifiers?.local?.weapons ?? 0) >
+                        0 ||
+                    Boolean(targetStar.isAsteroidField) ||
+                    Boolean(targetStar.isNebula);
+
+                let specId = 0;
                 if (
-                    specId > 0 &&
-                    this._canAffordCarrierSpecialist(game, player, specId)
+                    useSiegeBreaker &&
+                    this._canAffordCarrierSpecialist(
+                        game,
+                        player,
+                        SPEC_SIEGE_BREAKER,
+                    )
                 ) {
+                    specId = SPEC_SIEGE_BREAKER;
+                } else if (
+                    largestSent >= 60 &&
+                    syncTick <= 14 &&
+                    targetIsFortified &&
+                    this._canAffordCarrierSpecialist(
+                        game,
+                        player,
+                        SPEC_SIEGE_BREAKER,
+                    )
+                ) {
+                    specId = SPEC_SIEGE_BREAKER;
+                } else if (
+                    largestSent >= 60 &&
+                    this._canAffordCarrierSpecialist(
+                        game,
+                        player,
+                        SPEC_INFILTRATOR,
+                    )
+                ) {
+                    specId = SPEC_INFILTRATOR;
+                } else if (largestSent >= 50 && largestSrc >= 0) {
+                    // Lieutenant (-1 HS) and Colonel (-1 HS, 0.75x speed) require
+                    // the target to remain within reduced hyperspace range.
+                    const reducedHsLvl = Math.max(
+                        1,
+                        (player.research.hyperspace.level ?? 1) - 1,
+                    );
+                    const reducedHsDist =
+                        this.container.distanceService.getHyperspaceDistance(
+                            game,
+                            reducedHsLvl,
+                        );
+                    if (distMatrix[largestSrc * S + target] <= reducedHsDist) {
+                        if (
+                            chosenK === 0 &&
+                            this._canAffordCarrierSpecialist(
+                                game,
+                                player,
+                                SPEC_COLONEL,
+                            )
+                        ) {
+                            specId = SPEC_COLONEL;
+                        } else if (
+                            this._canAffordCarrierSpecialist(
+                                game,
+                                player,
+                                SPEC_LIEUTENANT,
+                            )
+                        ) {
+                            specId = SPEC_LIEUTENANT;
+                        }
+                    }
+                }
+
+                if (specId > 0) {
                     try {
                         await this.container.specialistHireService.hireCarrierSpecialist(
                             game,

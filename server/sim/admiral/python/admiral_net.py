@@ -517,8 +517,19 @@ def build_admiral_inputs(
                 base_w -= 0.55 * (lvl_t - 2.0)
         elif t_name == "weapons":
             base_w += 0.45 * max(0.0, float(max_enemy_lvls[ti] - lvl_t))
+        elif t_name == "specialists":
+            own_sci = float(stats[seat, 5])
+            if own_sci >= 25.0 and lvl_t < 6.0:
+                sci_ramp = min(1.0, (own_sci - 25.0) / 25.0)
+                lvl_need = max(0.0, (6.0 - lvl_t) / 5.0)
+                base_w += 2.05 * sci_ramp * lvl_need
 
-        ahead_wm = max(0.0, lvl_t - min_wm_lvl) if t_name in CORE_TECH_NAMES else max(0.0, lvl_t - 2.0)
+        if t_name in CORE_TECH_NAMES:
+            ahead_wm = max(0.0, lvl_t - min_wm_lvl)
+        elif t_name == "specialists" and float(stats[seat, 5]) >= 30.0:
+            ahead_wm = max(0.0, lvl_t - 4.0)
+        else:
+            ahead_wm = max(0.0, lvl_t - 2.0)
         prior_t = base_w - 0.35 * ahead_wm + 2.2 * frac_t
 
         tech_x[ti] = np.array(
@@ -913,12 +924,19 @@ class AdmiralNet(nn.Module):
             ~research_mask, -1e9
         )
 
-        # 6. Specialist + Star Pointer
+        # 6. Specialist + Star Pointer (phase-aware Space Dock decay so tokens
+        #    aren't drained indefinitely once core docks are placed)
         sp_logits = self.spec_head(g)
         sp_prior = torch.zeros_like(sp_logits)
+        n_own_specs = (star_x[:, :, 2] * star_x[:, :, 15]).sum(dim=1)
+        dock_decay = torch.clamp(1.0 - (n_own_specs - 5.0) / 6.0, min=0.25, max=1.0)
+        sp_prior[:, 0] = 1.2 * (1.0 - dock_decay)
         for sid, (boost, _) in SPECIALIST_PRIOR.items():
             if sid <= MAX_SPECIALIST_ID:
-                sp_prior[:, sid] = boost
+                if sid == 2:
+                    sp_prior[:, sid] = boost * dock_decay
+                else:
+                    sp_prior[:, sid] = boost
         sp_logits = (sp_logits + sp_prior).masked_fill(~spec_mask, -1e9)
 
         sp_star_logits = self.spec_star_head(h_s)
