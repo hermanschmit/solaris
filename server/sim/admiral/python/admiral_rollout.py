@@ -460,6 +460,8 @@ def play_eval_game(
     checkpoint_b: str | Path | None = None,
     head_mix: str | dict | None = None,
     swap_seats: bool = False,
+    opponent_b: str | Path | None = None,
+    opponent_head_mix: str | dict | None = None,
 ) -> dict[int, int]:
     """Evaluate `Admiral` on `seed`'s evaluation seats against built-in AI,
     personas, or a head-to-head `opponent` checkpoint (`Commander` OR `Admiral`!).
@@ -469,8 +471,9 @@ def play_eval_game(
       `TacticalExecutor` under fog.
     - `checkpoint_b` + `head_mix` optionally blends action/belief heads across
       two `AdmiralNet` checkpoints (`S-B-K-M-F`).
-    - `opponent` plays `seats` rival seats; rival placements are returned under
-      negative keys `-1 - seat` (matching `commander_rollout.play_eval`).
+    - `opponent` (+ optional `opponent_b` + `opponent_head_mix`) plays `seats`
+      rival seats; rival placements are returned under negative keys `-1 - seat`
+      (matching `commander_rollout.play_eval`).
     - `swap_seats=True` swaps the `agents` and `rivals` seat assignments on the
       identical galaxy & persona layout for paired mirror evaluation.
     """
@@ -499,12 +502,15 @@ def play_eval_game(
 
     opp_kind = None
     if opponent:
-        hdr = torch.load(opponent, map_location="cpu", weights_only=False)
-        opp_kind = (
-            "admiral"
-            if isinstance(hdr, dict) and str(hdr.get("arch", "")).startswith("admiral")
-            else "commander"
-        )
+        if opponent == "untrained":
+            opp_kind = "admiral"
+        else:
+            hdr = torch.load(opponent, map_location="cpu", weights_only=False)
+            opp_kind = (
+                "admiral"
+                if isinstance(hdr, dict) and str(hdr.get("arch", "")).startswith("admiral")
+                else "commander"
+            )
 
     admiral_seats = list(agents) if checkpoint is not None else []
     commander_seats = []
@@ -536,6 +542,10 @@ def play_eval_game(
                 "checkpointB": str(checkpoint_b) if checkpoint_b is not None else None,
                 "headMix": str(head_mix) if head_mix is not None else None,
                 "opponent": str(opponent) if opponent else None,
+                "opponentB": str(opponent_b) if opponent_b is not None else None,
+                "opponentHeadMix": (
+                    str(opponent_head_mix) if opponent_head_mix is not None else None
+                ),
                 "useSearch": bool(use_search),
             },
             ai_configs=presets.builtin_configs(all_played, ai_configs),
@@ -567,12 +577,26 @@ def play_eval_game(
 
         rival_agent = None
         if opponent:
-            _, rm = load_any_checkpoint_cached(opponent, n_techs)
-            rival_agent = (
-                AdmiralAgent(rm, static, sample=False)
-                if opp_kind == "admiral"
-                else cm.CommanderAgent(rm, static, sample=False)
-            )
+            if opponent == "untrained":
+                rm = load_admiral_model(n_techs, None)
+            else:
+                _, rm = load_any_checkpoint_cached(opponent, n_techs)
+            if opp_kind == "admiral":
+                rm_b = None
+                if opponent_b is not None:
+                    if opponent_b == "untrained":
+                        rm_b = load_admiral_model(n_techs, None)
+                    else:
+                        _, rm_b = load_any_checkpoint_cached(opponent_b, n_techs)
+                rival_agent = AdmiralAgent(
+                    rm,
+                    static,
+                    sample=False,
+                    model_b=rm_b,
+                    head_mix=opponent_head_mix,
+                )
+            else:
+                rival_agent = cm.CommanderAgent(rm, static, sample=False)
 
         agent_set = set(agents)
         rival_set = set(rivals)
@@ -695,7 +719,26 @@ def _async_rollout_worker(args):
 
 
 def _eval_worker(args):
-    if len(args) == 14:
+    if len(args) == 16:
+        (
+            seed,
+            seats,
+            checkpoint,
+            max_ticks,
+            personas,
+            opponent,
+            use_search,
+            search_plans,
+            search_worlds,
+            cycle_only,
+            record_path,
+            checkpoint_b,
+            head_mix,
+            swap_seats,
+            opponent_b,
+            opponent_head_mix,
+        ) = args
+    elif len(args) == 14:
         (
             seed,
             seats,
@@ -712,6 +755,8 @@ def _eval_worker(args):
             head_mix,
             swap_seats,
         ) = args
+        opponent_b = None
+        opponent_head_mix = None
     elif len(args) == 13:
         (
             seed,
@@ -729,6 +774,8 @@ def _eval_worker(args):
             head_mix,
         ) = args
         swap_seats = False
+        opponent_b = None
+        opponent_head_mix = None
     else:
         (
             seed,
@@ -746,6 +793,8 @@ def _eval_worker(args):
         checkpoint_b = None
         head_mix = None
         swap_seats = False
+        opponent_b = None
+        opponent_head_mix = None
     return (
         int(seed),
         bool(swap_seats),
@@ -764,6 +813,8 @@ def _eval_worker(args):
             checkpoint_b=checkpoint_b,
             head_mix=head_mix,
             swap_seats=swap_seats,
+            opponent_b=opponent_b,
+            opponent_head_mix=opponent_head_mix,
         ),
     )
 
@@ -784,6 +835,8 @@ def evaluate_suite(
     checkpoint_b: str | Path | None = None,
     head_mix: str | dict | None = None,
     swap_seats: bool = False,
+    opponent_b: str | Path | None = None,
+    opponent_head_mix: str | dict | None = None,
 ) -> dict:
     persona_pool = PERSONA_POOLS[personas_name] if personas_name else None
     rec_root = Path(record_dir) if record_dir else None
@@ -816,6 +869,8 @@ def evaluate_suite(
                     checkpoint_b,
                     head_mix,
                     sw,
+                    opponent_b,
+                    opponent_head_mix,
                 )
             )
 
@@ -900,6 +955,16 @@ def main():
         default=None,
         help="Optional opponent .pt checkpoint (Commander e.g. data/league1/ema_*.pt OR Admiral).",
     )
+    parser.add_argument(
+        "--opponent-b",
+        default=None,
+        help="Optional Opponent Model B Admiral .pt checkpoint for hybrid-vs-hybrid evaluation.",
+    )
+    parser.add_argument(
+        "--opponent-mix",
+        default=None,
+        help="Optional 5-gene head-mix spec S-B-K-M-F for the opponent.",
+    )
     parser.add_argument("--personas", default=None, choices=list(PERSONA_POOLS.keys()))
     parser.add_argument("--seats", type=int, default=presets.SEATS)
     parser.add_argument("--games", type=int, default=12)
@@ -929,6 +994,8 @@ def main():
         checkpoint_b=args.checkpoint_b,
         head_mix=args.head_mix,
         opponent=args.opponent,
+        opponent_b=args.opponent_b,
+        opponent_head_mix=args.opponent_mix,
         personas_name=args.personas,
         workers=args.workers,
         seats=args.seats,
