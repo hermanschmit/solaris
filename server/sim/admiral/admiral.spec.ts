@@ -825,6 +825,161 @@ describe("Admiral stack", () => {
             expect(strike).toBeDefined();
             expect(strike!.specialistId).toBe(20); // Siege Breaker
         });
+
+        it("hires 1-token Pathfinder with multi-ship subtree sizing for an island pocket in (hs1, hs2]", async () => {
+            const env = new AdmiralEnv();
+            await env.reset({ admiralSeats: [0], seed: 37, fog: false });
+            const game = env.game;
+            const p0 = game.galaxy.players[0];
+            const ly = game.constants?.distances?.lightYear || 50;
+
+            game.state.tick = 22; // Cycle 1
+            p0.research.hyperspace.level = 1; // hs1 = 2.5 LY, hs2 (+1 Pathfinder) = 4.0 LY
+            p0.credits = 200;
+            p0.creditsSpecialists = 1; // Only 1 token — cannot afford Explorer (3t), CAN afford Pathfinder (1t)
+            game.galaxy.carriers = [];
+
+            const ownStars = game.galaxy.stars.filter(
+                (s) => s.ownedByPlayerId?.toString() === p0._id.toString(),
+            );
+            const home = ownStars[0];
+            const unowned = game.galaxy.stars.filter(
+                (s) =>
+                    !s.ownedByPlayerId &&
+                    !env.engine.container.starDataService.isDeadStar(s),
+            );
+            const [pocketEntry, pocketB, pocketC] = unowned;
+
+            for (const s of game.galaxy.stars) {
+                s.ships = 0;
+                s.shipsActual = 0;
+                s.warpGate = false;
+                s.specialistId = null;
+                s.wormHoleToStarId = null;
+                if (
+                    s !== home &&
+                    s !== pocketEntry &&
+                    s !== pocketB &&
+                    s !== pocketC
+                ) {
+                    s.location =
+                        s.ownedByPlayerId?.toString() === p0._id.toString()
+                            ? { x: -6000, y: -6000 }
+                            : { x: 6000, y: 6000 };
+                }
+            }
+
+            home.location = { x: 0, y: 0 };
+            home.ships = 10;
+            home.shipsActual = 10;
+            // Island pocket strictly in (2.5 LY, 4.0 LY] with 2 additional subtree stars within hs1 of entry.
+            pocketEntry.location = { x: 3.2 * ly, y: 0 };
+            pocketB.location = { x: 4.8 * ly, y: 0.8 * ly };
+            pocketC.location = { x: 4.8 * ly, y: -0.8 * ly };
+
+            await env.tacticalExecutor.executeTick(game, p0, {
+                autoCarrierSpecialist: true,
+            });
+
+            const scout = game.galaxy.carriers.find(
+                (c) =>
+                    c.ownedByPlayerId?.toString() === p0._id.toString() &&
+                    c.waypoints.length > 0,
+            );
+            expect(scout).toBeDefined();
+            expect(scout!.specialistId).toBe(14); // Pathfinder (+1 HS, 1 token)
+            expect(scout!.waypoints[0].destination.toString()).toBe(
+                pocketEntry._id.toString(),
+            );
+            // Multi-ship subtree sizing: 1 + 2 subtree stars = 3 ships (not hardcoded 1!)
+            expect(scout!.ships).toBeGreaterThanOrEqual(3);
+        });
+
+        it("emits drop-1 seed action at an intermediate branching bridge star on multi-hop claim paths", async () => {
+            const env = new AdmiralEnv();
+            await env.reset({ admiralSeats: [0], seed: 39, fog: false });
+            const game = env.game;
+            const p0 = game.galaxy.players[0];
+            const ly = game.constants?.distances?.lightYear || 50;
+
+            game.state.tick = 2; // Cycle 0
+            p0.research.hyperspace.level = 1; // hs1 = 2.5 LY
+            p0.research.scanning.level = 3; // allow plotting 2-hop waypoint to farBinary at 3.0 LY
+            p0.credits = 25; // Exactly 1 carrier so the single claim targets the highest-value 2-hop Binary Star
+            game.galaxy.carriers = [];
+
+            const ownStars = game.galaxy.stars.filter(
+                (s) => s.ownedByPlayerId?.toString() === p0._id.toString(),
+            );
+            const home = ownStars[0];
+            const unowned = game.galaxy.stars.filter(
+                (s) =>
+                    !s.ownedByPlayerId &&
+                    !env.engine.container.starDataService.isDeadStar(s),
+            );
+            const [bridge, farBinary, sideBranch] = unowned;
+
+            for (const s of game.galaxy.stars) {
+                s.ships = 0;
+                s.shipsActual = 0;
+                s.warpGate = false;
+                s.isBinaryStar = false;
+                s.wormHoleToStarId = null;
+                s.naturalResources = { economy: 10, industry: 10, science: 10 };
+                if (
+                    s !== home &&
+                    s !== bridge &&
+                    s !== farBinary &&
+                    s !== sideBranch
+                ) {
+                    s.location =
+                        s.ownedByPlayerId?.toString() === p0._id.toString()
+                            ? { x: -6000, y: -6000 }
+                            : { x: 6000, y: 6000 };
+                }
+            }
+
+            home.location = { x: 0, y: 0 };
+            home.ships = 10;
+            home.shipsActual = 10;
+            // Bridge at (1.5 LY, 0) within hs1 (2.5 LY) of home.
+            // Far Binary Star at (3.0 LY, 0) -> strictly 2-hop target via bridge, well inside maxAttackTicks!
+            // Side branch at (1.5 LY, 2.2 LY) -> 2.66 LY from home (outside hs1), 2.2 LY from bridge!
+            bridge.location = { x: 1.5 * ly, y: 0 };
+            farBinary.location = { x: 3.0 * ly, y: 0 };
+            farBinary.isBinaryStar = true;
+            farBinary.naturalResources = {
+                economy: 50,
+                industry: 50,
+                science: 50,
+            };
+            sideBranch.location = { x: 1.5 * ly, y: 2.2 * ly };
+
+            const desire = new Array(game.galaxy.stars.length).fill(0.1);
+            const farIdx = game.galaxy.stars.indexOf(farBinary);
+            desire[farIdx] = 20.0;
+
+            await env.tacticalExecutor.executeTick(game, p0, {
+                attackDesire: desire,
+                autoCarrierSpecialist: false,
+            });
+
+            const launched = game.galaxy.carriers.filter(
+                (c) =>
+                    c.ownedByPlayerId?.toString() === p0._id.toString() &&
+                    c.waypoints.length >= 2,
+            );
+            expect(launched.length).toBe(1);
+            expect(launched[0].waypoints[0].destination.toString()).toBe(
+                bridge._id.toString(),
+            );
+            expect(launched[0].waypoints[0].action).toBe("drop");
+            expect(launched[0].waypoints[0].actionShips).toBe(1);
+            expect(launched[0].waypoints[1].destination.toString()).toBe(
+                farBinary._id.toString(),
+            );
+            expect(launched[0].ships).toBeGreaterThanOrEqual(2);
+        });
     });
 
     describe("AdmiralEnv cross-play, fog, recording & lookahead", () => {

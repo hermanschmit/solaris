@@ -502,6 +502,30 @@ def build_admiral_inputs(
         if t_name == "hyperspace":
             if lvl_t < 4.0:
                 base_w += 0.95 * (4.0 - lvl_t) / 3.0
+                # Island-spawn range trigger (HS2Unlock2c): when early-game 1-cycle
+                # reach at current hyperspace is sparse and +1 hyperspace unlocks >= 3
+                # unclaimed stars within 2 cycles, prioritize Hyperspace breakout.
+                if (
+                    lvl_t <= 2.0
+                    and tick <= cycle * 4
+                    and len(own_idx) > 0
+                    and own_hs_lvl + 1 <= len(static.hyper_range)
+                ):
+                    unowned_mask = owner < 0
+                    cur_reach_1c = int(
+                        (unowned_mask & (ticks_to_own <= float(cycle))).sum()
+                    )
+                    next_paths = static.paths(own_hs_lvl + 1)
+                    next_ticks_to_own = next_paths[:, own_idx].min(axis=1)
+                    cur_reach_2c = unowned_mask & (ticks_to_own <= float(cycle * 2))
+                    next_reach_2c = unowned_mask & (
+                        next_ticks_to_own <= float(cycle * 2)
+                    )
+                    hs_unlock_2c = int((next_reach_2c & ~cur_reach_2c).sum())
+                    if hs_unlock_2c >= 3 and cur_reach_1c <= 6:
+                        scarcity = max(0.0, (7.0 - cur_reach_1c) / 7.0)
+                        unlock_frac = min(1.0, hs_unlock_2c / 6.0)
+                        base_w += 1.45 * scarcity * unlock_frac
             else:
                 base_w -= 0.70 * (lvl_t - 3.0)
         elif t_name == "terraforming":

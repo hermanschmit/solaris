@@ -35,6 +35,7 @@ const SPEC_LIEUTENANT = 2; // +1 weapons, -1 hyperspace (cost 2)
 const SPEC_COLONEL = 3; // +2 weapons, -1 hyperspace, x0.75 speed (cost 3)
 const SPEC_EXPLORER = 6; // +3 hyperspace, x1.5 speed, -3 weapons (cost 3)
 const SPEC_INFILTRATOR = 9; // -1 enemy weapons, no range/speed penalty (cost 3)
+const SPEC_PATHFINDER = 14; // +1 hyperspace, 0 weapons penalty (cost 1)
 const SPEC_SIEGE_BREAKER = 20; // +4 attacker weapons vs star, 15 ticks, no range/speed penalty (cost 3)
 const SPEC_STAR_MINERAL_EXTRACTOR = 14; // +2 terraforming on star (cost 1)
 
@@ -280,7 +281,7 @@ export class TacticalExecutor {
         distMatrix: Float64Array,
         hyperspaceDist: number,
         allowUnownedIntermediate: boolean,
-    ): { ticks: Float32Array; nextHop: Int16Array } {
+    ): { ticks: Float32Array; nextHop: Int16Array; prev: Int16Array } {
         const stars = game.galaxy.stars;
         const S = stars.length;
         const pid = player._id.toString();
@@ -307,6 +308,7 @@ export class TacticalExecutor {
         // All-pairs over S=200 sparse hyperspace graph using per-source Dijkstra.
         const ticks = new Float32Array(S * S).fill(Infinity);
         const nextHop = new Int16Array(S * S).fill(-1);
+        const prev = new Int16Array(S * S).fill(-1);
         const adj: number[][] = Array.from({ length: S }, () => []);
         const edgeCost: number[][] = Array.from({ length: S }, () => []);
 
@@ -351,12 +353,13 @@ export class TacticalExecutor {
                     if (nd < ticks[base + v]) {
                         ticks[base + v] = nd;
                         nextHop[base + v] = u === src ? v : nextHop[base + u];
+                        prev[base + v] = u;
                     }
                 }
             }
         }
 
-        return { ticks, nextHop };
+        return { ticks, nextHop, prev };
     }
 
     private _carrierCost(game: Game): number {
@@ -1471,19 +1474,35 @@ export class TacticalExecutor {
         arrivalAction: "nothing" | "dropAll" = "nothing",
         returnAfterDrop = false,
         delayFirstHop = 0,
+        prev?: Int16Array,
     ): CarrierWaypointBase<DBObjectId>[] {
         const stars = game.galaxy.stars;
         const S = stars.length;
-        const path: number[] = [srcIdx];
-        let cur = srcIdx;
-        let guard = 0;
-        while (cur !== dstIdx && guard++ < 28) {
-            const nxt = nextHop[cur * S + dstIdx];
-            if (nxt < 0) return [];
-            path.push(nxt);
-            cur = nxt;
+        const path: number[] = [];
+        if (prev) {
+            let cur = dstIdx;
+            let guard = 0;
+            path.push(cur);
+            while (cur !== srcIdx && guard++ < 28) {
+                const p = prev[srcIdx * S + cur];
+                if (p < 0) return [];
+                path.push(p);
+                cur = p;
+            }
+            if (cur !== srcIdx || path.length < 2) return [];
+            path.reverse();
+        } else {
+            path.push(srcIdx);
+            let cur = srcIdx;
+            let guard = 0;
+            while (cur !== dstIdx && guard++ < 28) {
+                const nxt = nextHop[cur * S + dstIdx];
+                if (nxt < 0) return [];
+                path.push(nxt);
+                cur = nxt;
+            }
+            if (cur !== dstIdx || path.length < 2) return [];
         }
-        if (cur !== dstIdx || path.length < 2) return [];
 
         const wps: CarrierWaypointBase<DBObjectId>[] = [];
         for (let i = 1; i < path.length; i++) {
@@ -2499,7 +2518,11 @@ export class TacticalExecutor {
         lockedShips: Float32Array,
         garrisonTarget: Float32Array,
         committedTargets: Map<number, number>,
-        claimGraph: { ticks: Float32Array; nextHop: Int16Array },
+        claimGraph: {
+            ticks: Float32Array;
+            nextHop: Int16Array;
+            prev: Int16Array;
+        },
         distMatrix: Float64Array,
         hsDist: number,
         decision: AdmiralDecision,
@@ -2632,34 +2655,85 @@ export class TacticalExecutor {
                 claimGraph.nextHop,
                 "nothing",
                 false,
+                0,
+                claimGraph.prev,
             );
             if (!wps.length) continue;
 
-            // #6: Multi-ship branching expansion carriers — count unclaimed stars
-            // reachable from `target` that aren't already within our existing empire's
-            // hyperspace range so `target` can immediately split a 2nd carrier on arrival.
-            let unclaimedBeyond = 0;
-            for (let k = 0; k < S; k++) {
-                if (k === target || withinOwnHs[k]) continue;
-                if (stars[k].ownedByPlayerId || sds.isDeadStar(stars[k])) {
-                    continue;
-                }
-                if (distMatrix[target * S + k] <= hsDist) {
-                    unclaimedBeyond++;
+            // #6 / #68: Multi-ship subtree sizing & intermediate bridge seed drops —
+            // count unclaimed pocket stars reachable within 3 hops of `target` beyond
+            // our current hyperspace reach so breakout carriers can seed branches
+            // immediately upon arrival instead of stranding 1-ship carriers.
+            const subtreeBeyond = this._countUnclaimedSubtree(
+                game,
+                distMatrix,
+                target,
+                hsDist,
+                withinOwnHs,
+                committedTargets,
+                3,
+            );
+            const branchShips =
+                subtreeBeyond >= 1 ? Math.min(4, 1 + subtreeBeyond) : 1;
+
+            // Identify intermediate unclaimed waypoints on a multi-hop bridge that
+            // have additional unclaimed side-branches outside `withinOwnHs`.
+            const bridgeDropIndices: number[] = [];
+            if (wps.length >= 2) {
+                const wpStarIdx = wps.map((w) =>
+                    stars.findIndex(
+                        (s) => s._id.toString() === w.destination.toString(),
+                    ),
+                );
+                const wpSet = new Set(wpStarIdx);
+                for (let m = 0; m < wps.length - 1; m++) {
+                    const midIdx = wpStarIdx[m];
+                    if (midIdx < 0 || stars[midIdx].ownedByPlayerId) continue;
+                    let sideBranches = 0;
+                    for (let k = 0; k < S; k++) {
+                        if (k === midIdx || wpSet.has(k) || withinOwnHs[k]) {
+                            continue;
+                        }
+                        if (
+                            stars[k].ownedByPlayerId ||
+                            sds.isDeadStar(stars[k]) ||
+                            this.activeContestedStars?.has(k) ||
+                            (committedTargets.get(k) ?? 0) > 0
+                        ) {
+                            continue;
+                        }
+                        if (distMatrix[midIdx * S + k] <= hsDist) {
+                            sideBranches++;
+                            break;
+                        }
+                    }
+                    if (sideBranches > 0) {
+                        bridgeDropIndices.push(m);
+                    }
                 }
             }
-            const branchShips =
-                unclaimedBeyond >= 2 ? Math.min(3, unclaimedBeyond) : 1;
 
             const surplus = this._availableShipsAt(
                 stars[bestSrc],
                 idleCarriersAt.get(bestSrc),
                 lockedShips[bestSrc],
             );
-            const send = Math.min(
-                surplus,
-                Math.min(4, Math.max(wps.length, branchShips)),
+            const desiredShips = Math.min(
+                5,
+                Math.max(wps.length, branchShips + bridgeDropIndices.length),
             );
+            const send = Math.min(surplus, desiredShips);
+
+            // Only emit `drop 1` seed waypoints when the carrier has surplus ships
+            // to still arrive at the final `target` with >= 1 ship.
+            let spareForDrops = Math.max(0, send - 1);
+            for (const m of bridgeDropIndices) {
+                if (spareForDrops <= 0) break;
+                wps[m].action = "drop";
+                wps[m].actionShips = 1;
+                spareForDrops--;
+            }
+
             const res = await this._launchShips(
                 game,
                 player,
@@ -2681,9 +2755,8 @@ export class TacticalExecutor {
             }
         }
 
-        // Optional Explorer specialist outreach for stars beyond normal hyperspace range.
-        // Conserves initial 5 specialist tokens for Research Station (id: 11)
-        // unless zero normal claims are reachable (stranded) or tokens >= 8.
+        // Optional Pathfinder (1t, +1 HS) / Explorer (3t, +3 HS) specialist outreach
+        // for unclaimed pockets beyond normal hyperspace range.
         if (decision.autoCarrierSpecialist !== false) {
             ownCarrierCount = await this._dispatchExplorers(
                 game,
@@ -2694,12 +2767,57 @@ export class TacticalExecutor {
                 distMatrix,
                 hsDist,
                 idleCarriersAt,
+                lockedShips,
+                withinOwnHs,
                 ownCarrierCount,
                 candidates.length > 0,
             );
         }
 
         return ownCarrierCount;
+    }
+
+    private _countUnclaimedSubtree(
+        game: Game,
+        distMatrix: Float64Array,
+        startIdx: number,
+        stepDist: number,
+        withinOwnHs: Uint8Array | null,
+        committedTargets: Map<number, number>,
+        maxHops = 3,
+    ): number {
+        const stars = game.galaxy.stars;
+        const S = stars.length;
+        const sds = this.container.starDataService;
+        const visited = new Set<number>([startIdx]);
+        const queue: { idx: number; depth: number }[] = [
+            { idx: startIdx, depth: 0 },
+        ];
+        const maxVisited = 12;
+
+        while (queue.length > 0 && visited.size < maxVisited) {
+            const cur = queue.shift()!;
+            if (cur.depth >= maxHops) continue;
+            const row = cur.idx * S;
+            for (let k = 0; k < S; k++) {
+                if (visited.has(k)) continue;
+                if (withinOwnHs && withinOwnHs[k]) continue;
+                if (
+                    stars[k].ownedByPlayerId ||
+                    sds.isDeadStar(stars[k]) ||
+                    this.activeContestedStars?.has(k) ||
+                    (committedTargets.get(k) ?? 0) > 0
+                ) {
+                    continue;
+                }
+                if (distMatrix[row + k] <= stepDist) {
+                    visited.add(k);
+                    if (visited.size >= maxVisited) break;
+                    queue.push({ idx: k, depth: cur.depth + 1 });
+                }
+            }
+        }
+        return Math.max(0, visited.size - 1);
     }
 
     private async _dispatchExplorers(
@@ -2711,6 +2829,8 @@ export class TacticalExecutor {
         distMatrix: Float64Array,
         nearDist: number,
         idleCarriersAt: Map<number, Carrier[]>,
+        lockedShips: Float32Array,
+        withinOwnHs: Uint8Array,
         ownCarrierCount: number,
         hasNormalCandidates = false,
     ): Promise<number> {
@@ -2718,6 +2838,10 @@ export class TacticalExecutor {
         const pid = player._id.toString();
         const stars = game.galaxy.stars;
         const S = stars.length;
+        const pathfinderDist = c.distanceService.getHyperspaceDistance(
+            game,
+            player.research.hyperspace.level + 1,
+        );
         const farDist = c.distanceService.getHyperspaceDistance(
             game,
             player.research.hyperspace.level + 3,
@@ -2736,31 +2860,80 @@ export class TacticalExecutor {
         }
         if (!freeIndices.length) return ownCarrierCount;
 
-        const explorers = game.galaxy.carriers.filter(
+        // Reuse existing idle Pathfinder (id=14) and Explorer (id=6) carriers first,
+        // topping up ships from the orbiting star for multi-star pocket seeding.
+        const scouts = game.galaxy.carriers.filter(
             (car) =>
                 car.ownedByPlayerId?.toString() === pid &&
-                car.specialistId === SPEC_EXPLORER &&
+                (car.specialistId === SPEC_EXPLORER ||
+                    car.specialistId === SPEC_PATHFINDER) &&
                 !this._isCarrierPinned(car),
         );
 
-        for (const car of explorers) {
+        for (const car of scouts) {
             if (!car.orbiting || car.waypoints?.length) continue;
             const fromIdx = stars.findIndex(
                 (s) => s._id.toString() === car.orbiting!.toString(),
             );
             if (fromIdx < 0) continue;
+            const maxJump =
+                car.specialistId === SPEC_EXPLORER ? farDist : pathfinderDist;
             let bestTarget = -1;
             let bestD = Infinity;
             for (const t of freeIndices) {
                 if ((committedTargets.get(t) ?? 0) > 0) continue;
                 if (this.activeBlockedEdges?.has(`${fromIdx}->${t}`)) continue;
                 const d = distMatrix[fromIdx * S + t];
-                if (d <= farDist && d < bestD) {
+                if (d <= maxJump && d < bestD) {
                     bestD = d;
                     bestTarget = t;
                 }
             }
             if (bestTarget >= 0) {
+                const subtree = this._countUnclaimedSubtree(
+                    game,
+                    distMatrix,
+                    bestTarget,
+                    nearDist,
+                    withinOwnHs,
+                    committedTargets,
+                    3,
+                );
+                const desiredShips = Math.min(5, Math.max(1, 1 + subtree));
+                const star = stars[fromIdx];
+                const curCarShips = car.ships ?? 1;
+                if (
+                    star.ownedByPlayerId?.toString() === pid &&
+                    curCarShips < desiredShips
+                ) {
+                    const starAvail = Math.max(
+                        0,
+                        Math.floor(
+                            (star.ships ?? 0) - (lockedShips[fromIdx] ?? 0),
+                        ),
+                    );
+                    const targetCarShips = Math.min(
+                        desiredShips,
+                        curCarShips + starAvail,
+                    );
+                    if (targetCarShips > curCarShips) {
+                        const remStar =
+                            (star.ships ?? 0) - (targetCarShips - curCarShips);
+                        try {
+                            await c.shipTransferService.transfer(
+                                game,
+                                player,
+                                car._id,
+                                targetCarShips,
+                                star._id,
+                                remStar,
+                                false,
+                            );
+                        } catch (e: any) {
+                            if (!(e instanceof ValidationError)) throw e;
+                        }
+                    }
+                }
                 try {
                     await c.saveWaypointsService.saveWaypointsForCarrier(
                         game,
@@ -2790,19 +2963,30 @@ export class TacticalExecutor {
             }
         }
 
-        if (explorers.length > 0) return ownCarrierCount;
+        if (scouts.length > 0) return ownCarrierCount;
 
-        // Protect starting 5 specialist tokens for Research Station (id: 11):
-        // only buy an Explorer (3 tokens) when genuinely stranded with zero
-        // normal reachable neutral stars, OR when specialist tokens >= 8.
         const specCurrency = game.settings.specialGalaxy.specialistsCurrency;
         const curSpecBudget = (player as any)[specCurrency] ?? 0;
-        if (hasNormalCandidates && curSpecBudget < 8) {
-            return ownCarrierCount;
-        }
+        const prodTicks = game.settings.galaxy.productionTicks;
+        const pastCycle0 = (game.state.tick ?? 0) >= prodTicks;
 
-        // Hire one Explorer if an unclaimed star sits exclusively in (nearDist, farDist].
-        let bestPair: { src: number; dst: number; d: number } | null = null;
+        // Scan unclaimed pockets beyond `nearDist`:
+        // 1. `bestPathfinder` in `(nearDist, pathfinderDist]` (1-token Pathfinder, +1 HS, 0 W penalty)
+        // 2. `bestExplorer` in `(nearDist, farDist]` (3-token Explorer, +3 HS)
+        type OutreachPair = {
+            src: number;
+            dst: number;
+            d: number;
+            subtree: number;
+        };
+        let bestPathfinder: OutreachPair | null = null;
+        let bestExplorer: OutreachPair | null = null;
+
+        const betterPair = (a: OutreachPair, b: OutreachPair | null) =>
+            !b ||
+            a.subtree > b.subtree ||
+            (a.subtree === b.subtree && a.d < b.d);
+
         for (const t of freeIndices) {
             let minOwnD = Infinity;
             let closestOwn = -1;
@@ -2815,39 +2999,97 @@ export class TacticalExecutor {
                     closestOwn = u;
                 }
             }
-            if (closestOwn >= 0 && minOwnD > nearDist && minOwnD <= farDist) {
-                if (!bestPair || minOwnD < bestPair.d) {
-                    bestPair = { src: closestOwn, dst: t, d: minOwnD };
-                }
+            if (closestOwn < 0 || minOwnD <= nearDist || minOwnD > farDist) {
+                continue;
+            }
+            const subtree = this._countUnclaimedSubtree(
+                game,
+                distMatrix,
+                t,
+                nearDist,
+                withinOwnHs,
+                committedTargets,
+                3,
+            );
+            const cand: OutreachPair = {
+                src: closestOwn,
+                dst: t,
+                d: minOwnD,
+                subtree,
+            };
+            if (minOwnD <= pathfinderDist && betterPair(cand, bestPathfinder)) {
+                bestPathfinder = cand;
+            }
+            if (betterPair(cand, bestExplorer)) {
+                bestExplorer = cand;
             }
         }
-        if (!bestPair) return ownCarrierCount;
 
-        if (!this._canAffordCarrierSpecialist(game, player, SPEC_EXPLORER)) {
-            return ownCarrierCount;
+        // Prefer 1-token Pathfinder when a pocket lies within +1 HS (preserves 2 tokens
+        // and avoids Explorer's -3 weapons penalty). Otherwise consider 3-token Explorer.
+        let chosenSpec = 0;
+        let chosenPair: OutreachPair | null = null;
+
+        const canPathfinder =
+            bestPathfinder != null &&
+            this._canAffordCarrierSpecialist(game, player, SPEC_PATHFINDER) &&
+            (!hasNormalCandidates ||
+                curSpecBudget >= 6 ||
+                (bestPathfinder.subtree >= 2 &&
+                    (pastCycle0 || curSpecBudget !== 5)));
+
+        if (canPathfinder && bestPathfinder) {
+            chosenSpec = SPEC_PATHFINDER;
+            chosenPair = bestPathfinder;
+        } else if (
+            bestExplorer != null &&
+            this._canAffordCarrierSpecialist(game, player, SPEC_EXPLORER) &&
+            (!hasNormalCandidates ||
+                curSpecBudget >= 8 ||
+                (bestExplorer.subtree >= 3 && pastCycle0 && curSpecBudget >= 4))
+        ) {
+            chosenSpec = SPEC_EXPLORER;
+            chosenPair = bestExplorer;
         }
 
+        if (!chosenPair || chosenSpec <= 0) return ownCarrierCount;
+
+        // Load multi-ship subtree seed count (capped at 5) instead of 1 ship so
+        // island breakout carriers can immediately branch across the pocket.
+        const desiredShips = Math.min(5, Math.max(1, 1 + chosenPair.subtree));
+        const srcStar = stars[chosenPair.src];
+        const starAvail = Math.max(
+            1,
+            Math.floor(
+                (srcStar.ships ?? 1) - (lockedShips[chosenPair.src] ?? 0),
+            ),
+        );
+
         let car = idleCarriersAt
-            .get(bestPair.src)
+            .get(chosenPair.src)
             ?.find((x) => x.specialistId == null);
         if (!car) {
             if (
                 !this._canBuildCarrier(
                     game,
                     player,
-                    stars[bestPair.src],
+                    srcStar,
                     ownCarrierCount,
                     0,
                 )
             ) {
                 return ownCarrierCount;
             }
+            const buildShips = Math.min(
+                desiredShips,
+                Math.max(1, Math.min(starAvail, srcStar.ships ?? 1)),
+            );
             try {
                 const built = await c.starUpgradeService.buildCarrier(
                     game,
                     player,
-                    stars[bestPair.src]._id,
-                    1,
+                    srcStar._id,
+                    buildShips,
                     false,
                     c.statisticsService,
                 );
@@ -2858,8 +3100,37 @@ export class TacticalExecutor {
                 return ownCarrierCount;
             }
         } else {
-            const idle = idleCarriersAt.get(bestPair.src)!;
+            const idle = idleCarriersAt.get(chosenPair.src)!;
             idle.splice(idle.indexOf(car), 1);
+            const curCarShips = car.ships ?? 1;
+            const targetCarShips = Math.min(
+                desiredShips,
+                curCarShips +
+                    Math.max(
+                        0,
+                        Math.floor(
+                            (srcStar.ships ?? 0) -
+                                (lockedShips[chosenPair.src] ?? 0),
+                        ),
+                    ),
+            );
+            if (targetCarShips > curCarShips) {
+                const remStar =
+                    (srcStar.ships ?? 0) - (targetCarShips - curCarShips);
+                try {
+                    await c.shipTransferService.transfer(
+                        game,
+                        player,
+                        car._id,
+                        targetCarShips,
+                        srcStar._id,
+                        remStar,
+                        false,
+                    );
+                } catch (e: any) {
+                    if (!(e instanceof ValidationError)) throw e;
+                }
+            }
         }
 
         try {
@@ -2867,7 +3138,7 @@ export class TacticalExecutor {
                 game,
                 player,
                 car._id,
-                SPEC_EXPLORER,
+                chosenSpec,
                 c.statisticsService,
             );
             await c.saveWaypointsService.saveWaypointsForCarrier(
@@ -2876,8 +3147,8 @@ export class TacticalExecutor {
                 car,
                 [
                     {
-                        source: stars[bestPair.src]._id,
-                        destination: stars[bestPair.dst]._id,
+                        source: srcStar._id,
+                        destination: stars[chosenPair.dst]._id,
                         action: "nothing",
                         actionShips: 0,
                         delayTicks: 0,
@@ -2886,7 +3157,7 @@ export class TacticalExecutor {
                 false,
                 false,
             );
-            committedTargets.set(bestPair.dst, car.ships ?? 1);
+            committedTargets.set(chosenPair.dst, car.ships ?? 1);
         } catch (e: any) {
             if (!(e instanceof ValidationError)) throw e;
         }
