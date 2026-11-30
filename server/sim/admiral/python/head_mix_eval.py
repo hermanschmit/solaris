@@ -38,7 +38,17 @@ def main():
     parser.add_argument(
         "--opponent",
         default=None,
-        help="Opponent checkpoint (.pt); defaults to --ckpt-a for direct beat-the-champion comparison.",
+        help="Opponent Model A checkpoint (.pt); defaults to --ckpt-a.",
+    )
+    parser.add_argument(
+        "--opponent-b",
+        default=None,
+        help="Optional Opponent Model B checkpoint (.pt); defaults to --ckpt-b when --opponent-mix is set.",
+    )
+    parser.add_argument(
+        "--opponent-mix",
+        default=None,
+        help="Optional 5-gene head-mix spec S-B-K-M-F for the opponent (e.g. 'A-B-B-B-A').",
     )
     parser.add_argument(
         "--mix",
@@ -69,6 +79,16 @@ def main():
     args = parser.parse_args()
 
     opponent = args.opponent if args.opponent is not None else args.ckpt_a
+    opp_mix_code = (
+        format_head_mix(parse_head_mix(args.opponent_mix))
+        if args.opponent_mix
+        else None
+    )
+    opponent_b = (
+        args.opponent_b
+        if args.opponent_b is not None
+        else (args.ckpt_b if opp_mix_code is not None else None)
+    )
     seeds = list(range(args.first_seed, args.first_seed + args.games))
 
     if args.mix:
@@ -84,11 +104,16 @@ def main():
         if args.swap_seats
         else f"{args.games} unpaired games"
     )
+    opp_desc = (
+        f"{opponent} + {opponent_b} [{opp_mix_code}]"
+        if opp_mix_code and opponent_b
+        else str(opponent)
+    )
     print(
         f"Head-Mix Tournament ({games_desc}, seeds {seeds[0]}..{seeds[-1]}, workers={args.workers})\n"
         f"  Model A : {args.ckpt_a}\n"
         f"  Model B : {args.ckpt_b}\n"
-        f"  Opponent: {opponent}\n",
+        f"  Opponent: {opp_desc}\n",
         flush=True,
     )
 
@@ -101,6 +126,8 @@ def main():
             checkpoint_b=args.ckpt_b,
             head_mix=code,
             opponent=opponent,
+            opponent_b=opponent_b,
+            opponent_head_mix=opp_mix_code,
             workers=args.workers,
             seats=args.seats,
             max_ticks=args.max_ticks,
@@ -111,6 +138,7 @@ def main():
         )
         row = {
             "mix": code,
+            "opponent_mix": opp_mix_code,
             "description": desc,
             **summary,
         }
