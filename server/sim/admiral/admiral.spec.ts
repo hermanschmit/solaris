@@ -683,6 +683,148 @@ describe("Admiral stack", () => {
             // #6: Loaded >= 2 ships (branching hub reaching branchA & branchB) instead of 1!
             expect(launched[0].ships).toBeGreaterThanOrEqual(2);
         });
+
+        it("hires 1-token Mineral Extractor before costly bulk upgrades when discount >= 150 cr and respects specialistReserveTokens", async () => {
+            const env = new AdmiralEnv();
+            await env.reset({ admiralSeats: [0], seed: 31, fog: false });
+            const game = env.game;
+            const p0 = game.galaxy.players[0];
+
+            // Position on isFirstTick (tick % prodTicks === 1) so _spendCycleCredits runs.
+            game.state.tick = game.settings.galaxy.productionTicks + 1;
+            p0.research.terraforming.level = 1;
+            p0.credits = 1200;
+            p0.creditsSpecialists = 1;
+
+            const ownStars = game.galaxy.stars.filter(
+                (s) => s.ownedByPlayerId?.toString() === p0._id.toString(),
+            );
+            const target = ownStars[0];
+            // Give target poor natural resources (so +2 terraforming yields a huge discount)
+            // and make other own stars already expensive or maxed so spend focuses on target.
+            for (const s of ownStars) {
+                s.specialistId = null;
+                s.warpGate = false;
+                if (s === target) {
+                    s.naturalResources = {
+                        economy: 12,
+                        industry: 12,
+                        science: 12,
+                    };
+                    s.infrastructure = { economy: 1, industry: 2, science: 2 };
+                } else {
+                    s.naturalResources = {
+                        economy: 5,
+                        industry: 5,
+                        science: 5,
+                    };
+                    s.infrastructure = {
+                        economy: 20,
+                        industry: 20,
+                        science: 20,
+                    };
+                }
+            }
+
+            // First: with specialistReserveTokens = 1, the 1 token must be preserved (no hire).
+            await env.tacticalExecutor.executeTick(
+                game,
+                p0,
+                {
+                    budgetSplit: [0.95, 0, 0, 0, 0.05],
+                    autoCarrierSpecialist: false,
+                },
+                undefined,
+                null,
+                { specialistReserveTokens: 1 },
+            );
+            expect(target.specialistId).toBeNull();
+            expect(p0.creditsSpecialists).toBe(1);
+
+            // Now reset credits & infrastructure and run with specialistReserveTokens = 0:
+            // Mineral Extractor (id=14, cost 1) should be hired for the bulk science discount.
+            p0.credits = 1200;
+            target.infrastructure = { economy: 1, industry: 2, science: 2 };
+            await env.tacticalExecutor.executeTick(
+                game,
+                p0,
+                {
+                    budgetSplit: [0.95, 0, 0, 0, 0.05],
+                    autoCarrierSpecialist: false,
+                },
+                undefined,
+                null,
+                { specialistReserveTokens: 0 },
+            );
+            expect(target.specialistId).toBe(14);
+            expect(p0.creditsSpecialists).toBe(0);
+        });
+
+        it("hires offensive carrier specialists on large strikes without 6-8 token hoarding", async () => {
+            const env = new AdmiralEnv();
+            await env.reset({ admiralSeats: [0], seed: 33, fog: false });
+            const game = env.game;
+            const p0 = game.galaxy.players[0];
+            const p1 = game.galaxy.players[1];
+            const ly = game.constants?.distances?.lightYear || 50;
+
+            game.state.tick = 45;
+            p0.research.hyperspace.level = 2; // hsDist(2)=4 LY, reduced hsDist(1)=2.5 LY
+            p0.research.weapons.level = 2;
+            p1.research.weapons.level = 2;
+            p0.credits = 500;
+            // Only 3 specialist tokens (well below old 6-8 hoard gate!)
+            p0.creditsSpecialists = 3;
+            game.galaxy.carriers = [];
+
+            const ownStars = game.galaxy.stars.filter(
+                (s) => s.ownedByPlayerId?.toString() === p0._id.toString(),
+            );
+            const home = ownStars[0];
+            const enemyStar = game.galaxy.stars.find(
+                (s) => s.ownedByPlayerId?.toString() === p1._id.toString(),
+            )!;
+
+            for (const s of game.galaxy.stars) {
+                s.ships = 0;
+                s.shipsActual = 0;
+                s.warpGate = false;
+                s.specialistId = null;
+                s.isAsteroidField = false;
+                s.isNebula = false;
+                if (s !== home && s !== enemyStar) {
+                    s.location =
+                        s.ownedByPlayerId?.toString() === p0._id.toString()
+                            ? { x: -6000, y: -6000 }
+                            : { x: 6000, y: 6000 };
+                }
+            }
+
+            home.location = { x: 0, y: 0 };
+            home.ships = 120;
+            home.shipsActual = 120;
+            enemyStar.location = { x: 1.5 * ly, y: 0 };
+            enemyStar.ships = 55;
+            enemyStar.shipsActual = 55;
+            enemyStar.infrastructure = { economy: 2, industry: 1, science: 1 };
+            // Fortify enemy star with Orbital Cannon (id=4) -> Siege Breaker (id=20) should fire!
+            enemyStar.specialistId = 4;
+
+            await env.tacticalExecutor.executeTick(game, p0, {
+                autoCarrierSpecialist: true,
+                attackMargin: 1.15,
+            });
+
+            const strike = game.galaxy.carriers.find(
+                (c) =>
+                    c.ownedByPlayerId?.toString() === p0._id.toString() &&
+                    c.waypoints.length > 0 &&
+                    c.waypoints[0].destination.toString() ===
+                        enemyStar._id.toString(),
+            );
+            expect(strike).toBeDefined();
+            expect(strike!.specialistId).toBe(20); // Siege Breaker
+        });
     });
 
     describe("AdmiralEnv cross-play, fog, recording & lookahead", () => {
