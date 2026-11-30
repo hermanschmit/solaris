@@ -3753,6 +3753,20 @@ export class TacticalExecutor {
                     Boolean(targetStar.isAsteroidField) ||
                     Boolean(targetStar.isNebula);
 
+                const reducedHsDist =
+                    largestSrc >= 0
+                        ? this.container.distanceService.getHyperspaceDistance(
+                              game,
+                              Math.max(
+                                  1,
+                                  (player.research.hyperspace.level ?? 1) - 1,
+                              ),
+                          )
+                        : 0;
+                const withinReducedHs =
+                    largestSrc >= 0 &&
+                    distMatrix[largestSrc * S + target] <= reducedHsDist;
+
                 let specId = 0;
                 if (
                     useSiegeBreaker &&
@@ -3764,7 +3778,7 @@ export class TacticalExecutor {
                 ) {
                     specId = SPEC_SIEGE_BREAKER;
                 } else if (
-                    largestSent >= 60 &&
+                    largestSent >= 70 &&
                     syncTick <= 14 &&
                     targetIsFortified &&
                     this._canAffordCarrierSpecialist(
@@ -3775,7 +3789,14 @@ export class TacticalExecutor {
                 ) {
                     specId = SPEC_SIEGE_BREAKER;
                 } else if (
-                    largestSent >= 60 &&
+                    largestSent >= 75 &&
+                    chosenK === 0 &&
+                    withinReducedHs &&
+                    this._canAffordCarrierSpecialist(game, player, SPEC_COLONEL)
+                ) {
+                    specId = SPEC_COLONEL;
+                } else if (
+                    largestSent >= 75 &&
                     this._canAffordCarrierSpecialist(
                         game,
                         player,
@@ -3783,38 +3804,16 @@ export class TacticalExecutor {
                     )
                 ) {
                     specId = SPEC_INFILTRATOR;
-                } else if (largestSent >= 50 && largestSrc >= 0) {
-                    // Lieutenant (-1 HS) and Colonel (-1 HS, 0.75x speed) require
-                    // the target to remain within reduced hyperspace range.
-                    const reducedHsLvl = Math.max(
-                        1,
-                        (player.research.hyperspace.level ?? 1) - 1,
-                    );
-                    const reducedHsDist =
-                        this.container.distanceService.getHyperspaceDistance(
-                            game,
-                            reducedHsLvl,
-                        );
-                    if (distMatrix[largestSrc * S + target] <= reducedHsDist) {
-                        if (
-                            chosenK === 0 &&
-                            this._canAffordCarrierSpecialist(
-                                game,
-                                player,
-                                SPEC_COLONEL,
-                            )
-                        ) {
-                            specId = SPEC_COLONEL;
-                        } else if (
-                            this._canAffordCarrierSpecialist(
-                                game,
-                                player,
-                                SPEC_LIEUTENANT,
-                            )
-                        ) {
-                            specId = SPEC_LIEUTENANT;
-                        }
-                    }
+                } else if (
+                    largestSent >= 90 &&
+                    withinReducedHs &&
+                    this._canAffordCarrierSpecialist(
+                        game,
+                        player,
+                        SPEC_LIEUTENANT,
+                    )
+                ) {
+                    specId = SPEC_LIEUTENANT;
                 }
 
                 if (specId > 0) {
