@@ -1,0 +1,42 @@
+# Admiral — Open Development Backlog
+
+Consolidated from empirical human `.sbd` comparisons (5 finished human games / 24 seats), Tick-0 topology analysis (`analyze_sbd_topology.py`, 24 human + 200 AI seats), and Admiral vs. Commander head-to-head telemetry.
+
+> **Completed Milestones (already on `sim-engine`):**
+> - PR #40–#45: Traffic-weighted Warp Gates + carrier rerouting, frontier-first Binary Star claims, scheduled assaults (`@<tick>`), Commander-league training.
+> - PR #60–#66: Empirical `.sbd` profiler (`compare_sbd_profiles.py`), 5-gene head mixing, mirror `--swap-seats` + clustered SE, hybrid-vs-hybrid eval, topology study (`analyze_sbd_topology.py`), offline hybrid distillation (`admiral_distill.py`) + `--init-ckpt`.
+> - PR #70–#72: Specialist economy overhaul (Issue #67), island-spawn `HS2Unlock2c` breakout + 1-token *Pathfinder* + 3-hop subtree sizing + multi-hop `prev` bugfix (Issue #68), *Lieutenant* (`90` ships) / *Colonel* (`75` ships) threshold tuning.
+
+---
+
+## Priority 1 — High-ROI Simulator & Policy Improvements (Autonomous 48h `/goal` Targets)
+
+### 1. Systematic `TacticalExecutorConfig` Hyperparameter Optimization
+- **Why:** `TacticalExecutor` exposes ~26 scalar thresholds (specialist ship thresholds, *Mineral Extractor* credit savings floors, frontier/binary/natural-resource claim multipliers, defense/border-guard/logistics caps, warp-gate traffic thresholds). Hand-tuning single knobs (like *Lieutenant* `50 -> 90`) already showed big profile shifts.
+- **Approach:** Use `tune_tactical_executor.py` (Optuna CMA-ES/TPE or Google Vizier) with Common Random Numbers + 2-stage mirror screening (`--swap-seats`) against the frozen static baseline (`--opponent-baseline v1` + `runA_ema490.pt`), verifying the winner on untouched held-out seeds (`950000`–`950059`).
+
+### 2. Late-Game *Smuggler* (`id=5`, `2x` Speed) Raid & Mega-Ferry Support + Arrival Auto-Strip
+- **Empirical signal:** In longer human wars (`c15–c32`), *Smuggler* is the **#1 human winner carrier specialist (`3.0/winner`, `29%` share, med `c21.9`)**, halving transit time across non-gated border gaps to strike before defender reinforcements arrive.
+- **Design:** Allow `TacticalExecutor` to hire *Smuggler* (`id=5`) on high-ship rear-to-front ferries or cross-border blitz strikes where `eta_2x` beats known defender reinforcement windows, **paired with mandatory arrival ship-stripping** (`action: "dropAll"` on `t_arr` so *Smuggler*'s `-1` weapons penalty — and *Explorer*'s `-3` / *Admiral*'s `-1` — never defends a counter-attack).
+
+### 3. Fix `Specialists` Tech Exploration & `budget_head` Stability in PPO Fine-Tuning
+- **Empirical signal:** Human winners devote **`21.0%` of late-game (`c12+`) science** to `Specialists` tech (reaching level `7.0`), whereas even after PR #70's `tech_x` prior boost, un-retrained checkpoints and Run C stayed at `0%` `Specialists` research share (and Run C's `budget_head` drifted away from Warp Gates `3.8 -> 0.4` and Science `28 -> 13`).
+- **Ideas to test:**
+  - Add a direct logit prior / floor on `res_logits` (or lower LR + KL penalty to `runA_ema490.pt` anchor on `budget_head` during PPO fine-tuning) so PPO explores `Specialists` tech once `science >= 35` and `min(W, M) >= 6` without collapsing Warp Gate or Science budgets.
+  - Explore **head-mixing `Run C` + `Run A`** (e.g., `C-A-A-A-AC` or `A-C-A-A-A`) to combine Run C's early breakout + specialist tempo with Run A's Science/Warp-Gate budget.
+
+### 4. Topology-Aware Spawn Priors (`VoronoiNbrs`, `VorBinary`)
+- **Empirical signal (`topology_study.json`):** Tick-0 geometry predicts `63.3%` of Admiral seat orderings (`VoronoiNbrs` alone shifts Top-3 from `85% -> 20%`). `VorBinary` (Binary Stars in Voronoi basin) is the #1 single correlate of Human victory (`r = +0.54**`).
+- **Ideas:** Feed `voronoi_neighbors` / `border_porosity` / `binary_basin_count` into posture/budget heuristics or `admiral_net.py` (e.g., slightly higher early `Terraforming` + *Mineral Extractor* weight on binary-rich basins; tighter border deterrence on 4-front center spawns).
+
+### 5. Per-Seat `isAIControlled` Belief Routing
+- **Why:** If a self-play-trained model (like Run B / Run C) drifts on built-in AI benchmarks (`2.67` vs. Run A's `2.31`), routing built-in AI / AFK seats through a fast-snowballing belief/value net while routing human/strong seats through the strong-opponent net preserves maximum snowball speed in mixed lobbies.
+
+---
+
+## Priority 2 — Live Hybrid Diplomatic Mode (Deferred Until Live Play / Separate Track)
+
+- **Issue #69 — Live Alliance Research Division & Cycle 1–3 Multi-Front Diplomatic Advisories (`server/sim/admiral/live/researchCoordinator.ts`):**
+  - Humans gain `44–49%` of tech levels via alliance trades (`+21.2` traded levels/winner), sharing a single `Banking`/`Terraforming` researcher. Upgrade `researchCoordinator.ts` to propose complementary research tracks and flag `VoronoiNbrs >= 3` spawns for early Cycle 1–3 alliance proposals.
+- **Live Opponent Topology & Threat Ranker in Private Notes (`server/sim/admiral/live/`):**
+  - Defer until after 1–2 initial Live Hybrid games. Enable **only** when `darkGalaxy` is `"disabled"` or `"start"` (auto-skip dark/fog/ultraDark galaxies). Compute Tick-1 `SpawnScore` + public scoreboard `LiveTrajectory` (flagging anomalous `E+I`/star growth as hidden Binary Stars `Bin?`) and splice cleanly into Private Notes at cycle boundaries.
