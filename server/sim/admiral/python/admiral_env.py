@@ -106,11 +106,13 @@ class AdmiralEnv:
         record=None,
         record_info=None,
         cycle_only=False,
+        baseline_v1_seats=None,
     ):
         self.cycle_only = cycle_only
         return self._call(
             "reset",
             admiralSeats=list(admiral_seats or []),
+            baselineV1Seats=list(baseline_v1_seats or []),
             commanderSeats=list(commander_seats or []),
             agents=list(agents) if agents is not None else None,
             settings=settings,

@@ -14,11 +14,14 @@ import { Game } from "../../services/types/Game";
 import { Player } from "../../services/types/Player";
 import { Star, InfrastructureType } from "../../services/types/Star";
 import { TacticalExecutor, AdmiralDecision } from "./tacticalExecutor";
+import { TacticalExecutorV1 } from "./baselines/tacticalExecutorV1";
 import { installFastCombat } from "./fastDefense";
 
 export interface AdmiralResetOptions extends Omit<ResetOptions, "agents"> {
     // Seats controlled by the new Admiral tactical executor.
     admiralSeats?: number[];
+    // Optional subset of admiralSeats routed to the frozen static TacticalExecutorV1 baseline.
+    baselineV1Seats?: number[];
     // Seats controlled by the existing Commander (AIService) flow.
     commanderSeats?: number[];
     // Legacy alias for commanderSeats if passed by existing scripts.
@@ -88,7 +91,9 @@ export interface AdmiralObservation {
 
 export class AdmiralEnv extends AgentEnv {
     tacticalExecutor: TacticalExecutor;
+    tacticalExecutorV1: TacticalExecutorV1;
     admiralSeatSet = new Set<number>();
+    baselineV1SeatSet = new Set<number>();
     admiralDecisions = new Map<number, AdmiralDecision>();
     private basePlayAI!: (eventService: any, game: Game) => Promise<void>;
 
@@ -107,6 +112,7 @@ export class AdmiralEnv extends AgentEnv {
         };
 
         this.tacticalExecutor = new TacticalExecutor(this.engine.container);
+        this.tacticalExecutorV1 = new TacticalExecutorV1(this.engine.container);
 
         // Rebind GameTickService._playAI to handle built-in AI seats, Commander
         // seats, and Admiral seats in deterministic seat order.
@@ -143,7 +149,10 @@ export class AdmiralEnv extends AgentEnv {
                         const starVis = this.fog
                             ? (seat.memory.view?.stars ?? null)
                             : null;
-                        await this.tacticalExecutor.executeTick(
+                        const exec = this.baselineV1SeatSet.has(seat.index)
+                            ? this.tacticalExecutorV1
+                            : this.tacticalExecutor;
+                        await exec.executeTick(
                             game,
                             seat.player,
                             dec,
@@ -173,12 +182,14 @@ export class AdmiralEnv extends AgentEnv {
 
     override async reset(options: AdmiralResetOptions): Promise<StepResult> {
         const admiralSeats = options.admiralSeats ?? [];
+        const baselineV1Seats = options.baselineV1Seats ?? [];
         const commanderSeats = options.commanderSeats ?? options.agents ?? [];
         const combined = Array.from(
             new Set([...admiralSeats, ...commanderSeats]),
         ).sort((a, b) => a - b);
 
         this.admiralSeatSet = new Set(admiralSeats);
+        this.baselineV1SeatSet = new Set(baselineV1Seats);
         this.admiralDecisions.clear();
         for (const s of admiralSeats) {
             this.admiralDecisions.set(s, {});
@@ -189,6 +200,7 @@ export class AdmiralEnv extends AgentEnv {
             agents: combined,
             recordInfo: {
                 admiralSeats,
+                baselineV1Seats,
                 commanderSeats,
                 ...options.recordInfo,
             },
