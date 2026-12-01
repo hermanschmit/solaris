@@ -112,6 +112,59 @@ export interface TacticalDiplomacyHooks {
     allowContestedNeutralClaims?: boolean;
 }
 
+export interface TacticalExecutorConfig {
+    // Specialist economy thresholds
+    mineralExtractorMinSavings: number;
+    mineralExtractorEcoMinSavings: number;
+    mineralExtractorMinBudget: number;
+    mineralExtractorWgMinCost: number;
+    siegeBreakerReqMin: number;
+    siegeBreakerProactiveMinShips: number;
+    colonelMinShips: number;
+    infiltratorMinShips: number;
+    lieutenantMinShips: number;
+
+    // Expansion, frontier & subtree sizing
+    frontierNearMult: number;
+    frontierMidMult: number;
+    backlinePenalty: number;
+    binaryStarClaimMult: number;
+    highNatResClaimMult: number;
+    maxSubtreeSeedShips: number;
+    pathfinderMinSubtree: number;
+    explorerMinSubtree: number;
+    maxClaimReserveCarriers: number;
+
+    // Combat & border deterrence
+    borderGuardCap: number;
+    borderGuardFrac: number;
+}
+
+export const DEFAULT_TACTICAL_EXECUTOR_CONFIG: TacticalExecutorConfig = {
+    mineralExtractorMinSavings: 150,
+    mineralExtractorEcoMinSavings: 180,
+    mineralExtractorMinBudget: 250,
+    mineralExtractorWgMinCost: 300,
+    siegeBreakerReqMin: 40,
+    siegeBreakerProactiveMinShips: 70,
+    colonelMinShips: 75,
+    infiltratorMinShips: 75,
+    lieutenantMinShips: 90,
+
+    frontierNearMult: 2.4,
+    frontierMidMult: 1.75,
+    backlinePenalty: 0.72,
+    binaryStarClaimMult: 1.45,
+    highNatResClaimMult: 1.3,
+    maxSubtreeSeedShips: 5,
+    pathfinderMinSubtree: 2,
+    explorerMinSubtree: 3,
+    maxClaimReserveCarriers: 6,
+
+    borderGuardCap: 22,
+    borderGuardFrac: 0.15,
+};
+
 export interface TacticalExecutionOptions {
     diplomacy?: TacticalDiplomacyHooks;
     pinnedCarrierIds?: ReadonlySet<string>;
@@ -121,6 +174,7 @@ export interface TacticalExecutionOptions {
     allowEmergencyDefenseReserveDip?: boolean;
     specialistReserveTokens?: number;
     allowEmergencySpecialistDip?: boolean;
+    executorConfig?: Partial<TacticalExecutorConfig>;
     onAlert?: (alert: TacticalAlertEvent) => void;
 }
 
@@ -133,6 +187,7 @@ export class TacticalExecutor {
     // compounding (replacing AIService's rigid `totalEconomy * 5` rule).
     private cycleEcoHold = new WeakMap<Player, number>();
     private activeOptions?: TacticalExecutionOptions;
+    private cfg: TacticalExecutorConfig = DEFAULT_TACTICAL_EXECUTOR_CONFIG;
     private activeBlockedEdges?: Set<string>;
     private activeContestedStars?: Set<number>;
 
@@ -401,9 +456,16 @@ export class TacticalExecutor {
     ) {
         if (player.defeated) return;
         const prevOptions = this.activeOptions;
+        const prevCfg = this.cfg;
         const prevBlocked = this.activeBlockedEdges;
         const prevContested = this.activeContestedStars;
         this.activeOptions = options;
+        this.cfg = options?.executorConfig
+            ? {
+                  ...DEFAULT_TACTICAL_EXECUTOR_CONFIG,
+                  ...options.executorConfig,
+              }
+            : DEFAULT_TACTICAL_EXECUTOR_CONFIG;
 
         try {
             const pid = player._id.toString();
@@ -960,7 +1022,7 @@ export class TacticalExecutor {
                     }
                     const claimReserve =
                         Math.min(
-                            6,
+                            this.cfg.maxClaimReserveCarriers,
                             Math.max(0, reachableUnclaimed - totalIdleCarriers),
                         ) * this._carrierCost(game);
 
@@ -1103,6 +1165,7 @@ export class TacticalExecutor {
             }
         } finally {
             this.activeOptions = prevOptions;
+            this.cfg = prevCfg;
             this.activeBlockedEdges = prevBlocked;
             this.activeContestedStars = prevContested;
         }
@@ -1888,11 +1951,14 @@ export class TacticalExecutor {
             const star = game.galaxy.stars[bestIdx];
             if (
                 !triedExtractor &&
-                remaining >= 250 &&
+                remaining >= this.cfg.mineralExtractorMinBudget &&
                 star.specialistId == null
             ) {
                 triedExtractor = true;
-                const minSave = type === "economy" ? 180 : 150;
+                const minSave =
+                    type === "economy"
+                        ? this.cfg.mineralExtractorEcoMinSavings
+                        : this.cfg.mineralExtractorMinSavings;
                 const hired = await this._tryMineralExtractorDiscount(
                     game,
                     player,
@@ -2396,7 +2462,7 @@ export class TacticalExecutor {
                     }
                     if (bestIdx < 0 || bestCost > (player.credits ?? 0)) break;
                     if (
-                        bestCost >= 300 &&
+                        bestCost >= this.cfg.mineralExtractorWgMinCost &&
                         stars[bestIdx].specialistId == null
                     ) {
                         const hired = await this._tryMineralExtractorDiscount(
@@ -2405,7 +2471,7 @@ export class TacticalExecutor {
                             stars[bestIdx],
                             wgRem,
                             "warpGate",
-                            150,
+                            this.cfg.mineralExtractorMinSavings,
                         );
                         if (hired) {
                             const discWg = this._warpGateCost(
@@ -2586,9 +2652,9 @@ export class TacticalExecutor {
             let frontierMult = 1.0;
             if (Number.isFinite(otherMinDist) && myMinDist > 0) {
                 const ratio = otherMinDist / myMinDist;
-                if (ratio <= 1.15) frontierMult = 2.4;
-                else if (ratio <= 1.5) frontierMult = 1.75;
-                else if (ratio >= 2.2) frontierMult = 0.72;
+                if (ratio <= 1.15) frontierMult = this.cfg.frontierNearMult;
+                else if (ratio <= 1.5) frontierMult = this.cfg.frontierMidMult;
+                else if (ratio >= 2.2) frontierMult = this.cfg.backlinePenalty;
             }
 
             // #4: Star-quality weighting — prioritize Binary Stars and high natural-resource
@@ -2601,8 +2667,10 @@ export class TacticalExecutor {
             const nrSum =
                 (nr.economy || 0) + (nr.industry || 0) + (nr.science || 0);
             let qualityMult = 1.0;
-            if (stars[t].isBinaryStar) qualityMult *= 1.45;
-            if (nrSum >= 90) qualityMult *= 1.3;
+            if (stars[t].isBinaryStar) {
+                qualityMult *= this.cfg.binaryStarClaimMult;
+            }
+            if (nrSum >= 90) qualityMult *= this.cfg.highNatResClaimMult;
             else if (nrSum >= 70) qualityMult *= 1.12;
 
             candidates.push({
@@ -2719,7 +2787,7 @@ export class TacticalExecutor {
                 lockedShips[bestSrc],
             );
             const desiredShips = Math.min(
-                5,
+                this.cfg.maxSubtreeSeedShips,
                 Math.max(wps.length, branchShips + bridgeDropIndices.length),
             );
             const send = Math.min(surplus, desiredShips);
@@ -2899,7 +2967,10 @@ export class TacticalExecutor {
                     committedTargets,
                     3,
                 );
-                const desiredShips = Math.min(5, Math.max(1, 1 + subtree));
+                const desiredShips = Math.min(
+                    this.cfg.maxSubtreeSeedShips,
+                    Math.max(1, 1 + subtree),
+                );
                 const star = stars[fromIdx];
                 const curCarShips = car.ships ?? 1;
                 if (
@@ -3035,7 +3106,7 @@ export class TacticalExecutor {
             this._canAffordCarrierSpecialist(game, player, SPEC_PATHFINDER) &&
             (!hasNormalCandidates ||
                 curSpecBudget >= 6 ||
-                (bestPathfinder.subtree >= 2 &&
+                (bestPathfinder.subtree >= this.cfg.pathfinderMinSubtree &&
                     (pastCycle0 || curSpecBudget !== 5)));
 
         if (canPathfinder && bestPathfinder) {
@@ -3046,7 +3117,9 @@ export class TacticalExecutor {
             this._canAffordCarrierSpecialist(game, player, SPEC_EXPLORER) &&
             (!hasNormalCandidates ||
                 curSpecBudget >= 8 ||
-                (bestExplorer.subtree >= 3 && pastCycle0 && curSpecBudget >= 4))
+                (bestExplorer.subtree >= this.cfg.explorerMinSubtree &&
+                    pastCycle0 &&
+                    curSpecBudget >= 4))
         ) {
             chosenSpec = SPEC_EXPLORER;
             chosenPair = bestExplorer;
@@ -3054,9 +3127,12 @@ export class TacticalExecutor {
 
         if (!chosenPair || chosenSpec <= 0) return ownCarrierCount;
 
-        // Load multi-ship subtree seed count (capped at 5) instead of 1 ship so
+        // Load multi-ship subtree seed count (capped at maxSubtreeSeedShips) instead of 1 ship so
         // island breakout carriers can immediately branch across the pocket.
-        const desiredShips = Math.min(5, Math.max(1, 1 + chosenPair.subtree));
+        const desiredShips = Math.min(
+            this.cfg.maxSubtreeSeedShips,
+            Math.max(1, 1 + chosenPair.subtree),
+        );
         const srcStar = stars[chosenPair.src];
         const starAvail = Math.max(
             1,
@@ -3733,7 +3809,10 @@ export class TacticalExecutor {
                             otherEnemyShips += stars[e].ships ?? 0;
                         }
                     }
-                    guard = Math.min(22, Math.ceil(otherEnemyShips * 0.15));
+                    guard = Math.min(
+                        this.cfg.borderGuardCap,
+                        Math.ceil(otherEnemyShips * this.cfg.borderGuardFrac),
+                    );
                 }
                 const reserve = Math.max(lockedShips[l.src], guard);
                 const surplus = this._availableShipsAt(
@@ -3804,7 +3883,12 @@ export class TacticalExecutor {
                 );
 
                 let withSiege = false;
-                if (cumShips < req && canSiege && tSync <= 14 && req >= 40) {
+                if (
+                    cumShips < req &&
+                    canSiege &&
+                    tSync <= 14 &&
+                    req >= this.cfg.siegeBreakerReqMin
+                ) {
                     const siegeReq = this._requiredShipsForTarget(
                         game,
                         player,
@@ -4049,7 +4133,7 @@ export class TacticalExecutor {
                 ) {
                     specId = SPEC_SIEGE_BREAKER;
                 } else if (
-                    largestSent >= 70 &&
+                    largestSent >= this.cfg.siegeBreakerProactiveMinShips &&
                     syncTick <= 14 &&
                     targetIsFortified &&
                     this._canAffordCarrierSpecialist(
@@ -4060,14 +4144,14 @@ export class TacticalExecutor {
                 ) {
                     specId = SPEC_SIEGE_BREAKER;
                 } else if (
-                    largestSent >= 75 &&
+                    largestSent >= this.cfg.colonelMinShips &&
                     chosenK === 0 &&
                     withinReducedHs &&
                     this._canAffordCarrierSpecialist(game, player, SPEC_COLONEL)
                 ) {
                     specId = SPEC_COLONEL;
                 } else if (
-                    largestSent >= 75 &&
+                    largestSent >= this.cfg.infiltratorMinShips &&
                     this._canAffordCarrierSpecialist(
                         game,
                         player,
@@ -4076,7 +4160,7 @@ export class TacticalExecutor {
                 ) {
                     specId = SPEC_INFILTRATOR;
                 } else if (
-                    largestSent >= 90 &&
+                    largestSent >= this.cfg.lieutenantMinShips &&
                     withinReducedHs &&
                     this._canAffordCarrierSpecialist(
                         game,
