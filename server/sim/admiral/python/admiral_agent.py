@@ -308,6 +308,7 @@ class AdmiralAgent:
         device: str | torch.device = "cpu",
         model_b: AdmiralNet | None = None,
         head_mix: str | dict | None = None,
+        build_inputs_fn=None,
     ):
         self.device = torch.device(device)
         self.model = model.to(self.device)
@@ -320,6 +321,7 @@ class AdmiralAgent:
         self.sample = bool(sample)
         self.temperature = float(temperature)
         self.send_beliefs = bool(send_beliefs)
+        self.build_inputs_fn = build_inputs_fn or build_admiral_inputs
         self.trackers: dict[int, BeliefTracker] = {}
 
     def tracker_for(self, seat: int) -> BeliefTracker:
@@ -338,7 +340,7 @@ class AdmiralAgent:
         own_facts = obs.get("ownFacts")
         ticks_to_end = obs.get("ticksToEnd")
 
-        np_in = build_admiral_inputs(
+        np_in = self.build_inputs_fn(
             self.static,
             frame,
             seat,
