@@ -1806,5 +1806,69 @@ describe("Live Diplomatic Admiral stack", () => {
                 fs.rmSync(tmpDir, { recursive: true, force: true });
             }
         });
+
+        it("propagates non-auth errors on retried requests after 401 re-login without firing onAuthExpired (#80)", async () => {
+            const {
+                SolarisLiveClient,
+                SolarisHttpError,
+            } = require("./solarisClient");
+            const origFetch = globalThis.fetch;
+            const events: string[] = [];
+            let putCalls = 0;
+
+            (globalThis as any).fetch = async (url: string) => {
+                if (url.endsWith("/api/auth/login")) {
+                    return {
+                        ok: true,
+                        status: 200,
+                        headers: new Headers({
+                            "set-cookie": "connect.sid=fresh_cookie; Path=/",
+                        }),
+                        text: async () => JSON.stringify({ _id: "u1" }),
+                    };
+                }
+                putCalls++;
+                if (putCalls === 1) {
+                    return {
+                        ok: false,
+                        status: 401,
+                        headers: new Headers(),
+                        text: async () => "expired",
+                    };
+                }
+                return {
+                    ok: false,
+                    status: 400,
+                    headers: new Headers(),
+                    text: async () => "not enough credits",
+                };
+            };
+
+            try {
+                const client = new SolarisLiveClient({
+                    apiUrl: "http://example.test",
+                    email: "bot@example.test",
+                    password: "secret",
+                    maxRequestsPerSecond: 100,
+                });
+                client.setCallbacks({
+                    onAuthRenewed: () => events.push("renewed"),
+                    onAuthExpired: () => events.push("expired"),
+                });
+
+                let caught: any = null;
+                try {
+                    await client.getNotes("g1");
+                } catch (e) {
+                    caught = e;
+                }
+                expect(caught).toBeInstanceOf(SolarisHttpError);
+                expect(caught.status).toBe(400);
+                expect(caught.message).toContain("not enough credits");
+                expect(events).toEqual(["renewed"]);
+            } finally {
+                globalThis.fetch = origFetch;
+            }
+        });
     });
 });

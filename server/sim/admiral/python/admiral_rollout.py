@@ -609,13 +609,27 @@ def play_eval_game(
                         m_v1 = an_v1.AdmiralNet(n_techs)
                         m_v1.eval()
                         return m_v1
-                    ckpt_obj = torch.load(p, map_location="cpu", weights_only=False)
-                    d = int(ckpt_obj.get("d", 128)) if isinstance(ckpt_obj, dict) else 128
-                    nl = int(ckpt_obj.get("n_layers", 3)) if isinstance(ckpt_obj, dict) else 3
-                    m_v1 = an_v1.AdmiralNet(n_techs, d=d, n_layers=nl)
-                    sd = ckpt_obj["model"] if isinstance(ckpt_obj, dict) and "model" in ckpt_obj else ckpt_obj
+                    p_str = os.path.abspath(str(p))
+                    mtime = os.stat(p_str).st_mtime_ns
+                    cache_key = (p_str, mtime, int(n_techs), "v1")
+                    if cache_key in _MODEL_CACHE:
+                        return _MODEL_CACHE[cache_key][1]
+                    ckpt_obj = torch.load(p_str, map_location="cpu", weights_only=False)
+                    cfg = ckpt_obj.get("config", {}) if isinstance(ckpt_obj, dict) else {}
+                    m_v1 = an_v1.AdmiralNet(
+                        n_techs=int(cfg.get("n_techs", n_techs)),
+                        d=int(cfg.get("d", 128)),
+                        n_layers=int(cfg.get("n_layers", 4)),
+                        n_heads=int(cfg.get("n_heads", 4)),
+                    )
+                    sd = (
+                        ckpt_obj["model"]
+                        if isinstance(ckpt_obj, dict) and "model" in ckpt_obj
+                        else ckpt_obj
+                    )
                     m_v1.load_state_dict(sd, strict=True)
                     m_v1.eval()
+                    _MODEL_CACHE[cache_key] = ("admiral_v1", m_v1)
                     return m_v1
 
                 rm = _load_v1(opponent)
