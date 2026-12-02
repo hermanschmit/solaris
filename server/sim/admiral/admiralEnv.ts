@@ -13,7 +13,11 @@ import { VISIBLE, HIDDEN } from "../beliefData";
 import { Game } from "../../services/types/Game";
 import { Player } from "../../services/types/Player";
 import { Star, InfrastructureType } from "../../services/types/Star";
-import { TacticalExecutor, AdmiralDecision } from "./tacticalExecutor";
+import {
+    TacticalExecutor,
+    TacticalExecutorConfig,
+    AdmiralDecision,
+} from "./tacticalExecutor";
 import { TacticalExecutorV1 } from "./baselines/tacticalExecutorV1";
 import { installFastCombat } from "./fastDefense";
 
@@ -22,6 +26,8 @@ export interface AdmiralResetOptions extends Omit<ResetOptions, "agents"> {
     admiralSeats?: number[];
     // Optional subset of admiralSeats routed to the frozen static TacticalExecutorV1 baseline.
     baselineV1Seats?: number[];
+    // Optional per-seat TacticalExecutorConfig overrides (for Vizier/Optuna hyperparameter tuning).
+    executorConfigs?: Record<number, Partial<TacticalExecutorConfig>>;
     // Seats controlled by the existing Commander (AIService) flow.
     commanderSeats?: number[];
     // Legacy alias for commanderSeats if passed by existing scripts.
@@ -94,6 +100,7 @@ export class AdmiralEnv extends AgentEnv {
     tacticalExecutorV1: TacticalExecutorV1;
     admiralSeatSet = new Set<number>();
     baselineV1SeatSet = new Set<number>();
+    seatExecutorConfigs = new Map<number, Partial<TacticalExecutorConfig>>();
     admiralDecisions = new Map<number, AdmiralDecision>();
     private basePlayAI!: (eventService: any, game: Game) => Promise<void>;
 
@@ -149,18 +156,34 @@ export class AdmiralEnv extends AgentEnv {
                         const starVis = this.fog
                             ? (seat.memory.view?.stars ?? null)
                             : null;
-                        const exec = this.baselineV1SeatSet.has(seat.index)
-                            ? this.tacticalExecutorV1
-                            : this.tacticalExecutor;
-                        await exec.executeTick(
-                            game,
-                            seat.player,
-                            dec,
-                            indVec
-                                ? (i: number) => indVec[i] ?? undefined
-                                : undefined,
-                            starVis,
-                        );
+                        const isV1 = this.baselineV1SeatSet.has(seat.index);
+                        if (isV1) {
+                            await this.tacticalExecutorV1.executeTick(
+                                game,
+                                seat.player,
+                                dec,
+                                indVec
+                                    ? (i: number) => indVec[i] ?? undefined
+                                    : undefined,
+                                starVis,
+                            );
+                        } else {
+                            const seatCfg = this.seatExecutorConfigs.get(
+                                seat.index,
+                            );
+                            await this.tacticalExecutor.executeTick(
+                                game,
+                                seat.player,
+                                dec,
+                                indVec
+                                    ? (i: number) => indVec[i] ?? undefined
+                                    : undefined,
+                                starVis,
+                                seatCfg
+                                    ? { executorConfig: seatCfg }
+                                    : undefined,
+                            );
+                        }
                     } finally {
                         restore();
                     }
@@ -190,6 +213,14 @@ export class AdmiralEnv extends AgentEnv {
 
         this.admiralSeatSet = new Set(admiralSeats);
         this.baselineV1SeatSet = new Set(baselineV1Seats);
+        this.seatExecutorConfigs.clear();
+        if (options.executorConfigs) {
+            for (const [k, v] of Object.entries(options.executorConfigs)) {
+                if (v && typeof v === "object") {
+                    this.seatExecutorConfigs.set(Number(k), v);
+                }
+            }
+        }
         this.admiralDecisions.clear();
         for (const s of admiralSeats) {
             this.admiralDecisions.set(s, {});

@@ -13,6 +13,7 @@ Supports:
 
 import argparse
 import atexit
+import json
 import os
 import sys
 from multiprocessing import Pool
@@ -463,6 +464,8 @@ def play_eval_game(
     opponent_b: str | Path | None = None,
     opponent_head_mix: str | dict | None = None,
     opponent_baseline: str | None = None,
+    executor_config: dict | None = None,
+    opponent_executor_config: dict | None = None,
 ) -> dict[int, int]:
     """Evaluate `Admiral` on `seed`'s evaluation seats against built-in AI,
     personas, or a head-to-head `opponent` checkpoint (`Commander` OR `Admiral`!).
@@ -477,6 +480,8 @@ def play_eval_game(
       (matching `commander_rollout.play_eval`).
     - `opponent_baseline="v1"` routes rival seats to the frozen static
       `TacticalExecutorV1` + `baselines/admiral_net_v1.py` ruler.
+    - `executor_config` / `opponent_executor_config` pass partial
+      `TacticalExecutorConfig` overrides per seat for Vizier/Optuna tuning.
     - `swap_seats=True` swaps the `agents` and `rivals` seat assignments on the
       identical galaxy & persona layout for paired mirror evaluation.
     """
@@ -528,11 +533,19 @@ def play_eval_game(
         if (opponent and opp_kind == "admiral" and opponent_baseline == "v1")
         else []
     )
+    executor_configs: dict[int, dict] = {}
+    if executor_config and checkpoint is not None:
+        for s in agents:
+            executor_configs[int(s)] = dict(executor_config)
+    if opponent_executor_config and opponent and opp_kind == "admiral" and opponent_baseline != "v1":
+        for s in rivals:
+            executor_configs[int(s)] = dict(opponent_executor_config)
 
     try:
         result = env.reset(
             admiral_seats=admiral_seats,
             baseline_v1_seats=baseline_v1_seats,
+            executor_configs=executor_configs,
             commander_seats=commander_seats,
             settings=presets.NAME,
             seed=int(seed),
@@ -883,6 +896,8 @@ def evaluate_suite(
     opponent_b: str | Path | None = None,
     opponent_head_mix: str | dict | None = None,
     opponent_baseline: str | None = None,
+    executor_config: dict | None = None,
+    opponent_executor_config: dict | None = None,
 ) -> dict:
     persona_pool = PERSONA_POOLS[personas_name] if personas_name else None
     rec_root = Path(record_dir) if record_dir else None
@@ -918,6 +933,8 @@ def evaluate_suite(
                     "opponent_b": opponent_b,
                     "opponent_head_mix": opponent_head_mix,
                     "opponent_baseline": opponent_baseline,
+                    "executor_config": executor_config,
+                    "opponent_executor_config": opponent_executor_config,
                 }
             )
 
@@ -980,6 +997,15 @@ def evaluate_suite(
     return summary
 
 
+def _parse_executor_config_arg(raw: str | None) -> dict | None:
+    if not raw:
+        return None
+    p = Path(raw)
+    if p.exists() and p.is_file():
+        return json.loads(p.read_text())
+    return json.loads(raw)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Evaluate Admiral vs built-in AI, personas, or a Commander/Admiral checkpoint."
@@ -1020,6 +1046,16 @@ def main():
         choices=["v1"],
         help="Route Admiral opponent seats to a frozen static baseline (e.g. 'v1': TacticalExecutorV1 + admiral_net_v1).",
     )
+    parser.add_argument(
+        "--executor-config",
+        default=None,
+        help="Optional TacticalExecutorConfig JSON string or path to .json file for learner seats.",
+    )
+    parser.add_argument(
+        "--opponent-executor-config",
+        default=None,
+        help="Optional TacticalExecutorConfig JSON string or path to .json file for Admiral opponent seats.",
+    )
     parser.add_argument("--personas", default=None, choices=list(PERSONA_POOLS.keys()))
     parser.add_argument("--seats", type=int, default=presets.SEATS)
     parser.add_argument("--games", type=int, default=12)
@@ -1052,6 +1088,8 @@ def main():
         opponent_b=args.opponent_b,
         opponent_head_mix=args.opponent_mix,
         opponent_baseline=args.opponent_baseline,
+        executor_config=_parse_executor_config_arg(args.executor_config),
+        opponent_executor_config=_parse_executor_config_arg(args.opponent_executor_config),
         personas_name=args.personas,
         workers=args.workers,
         seats=args.seats,
