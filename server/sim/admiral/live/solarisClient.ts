@@ -244,35 +244,47 @@ export class SolarisLiveClient {
                     path !== "/api/auth/login"
                 ) {
                     try {
-                        this.cookieHeader = null;
-                        await this.login();
-                        if (
-                            this.socket &&
-                            this.socketGameId &&
-                            this.socketPlayerId
-                        ) {
-                            void this.connectSocket(
-                                this.socketGameId,
-                                this.socketPlayerId,
-                            );
-                        }
-                        this.callbacks.onAuthRenewed?.();
-                        return await this.request<T>(
-                            method,
-                            path,
-                            body,
-                            idempotencyKey,
-                            attempt + 1,
-                        );
+                        await this.renewAuth();
                     } catch {
                         this.callbacks.onAuthExpired?.();
                         throw err;
                     }
+                    // Retry OUTSIDE the login try/catch so any non-auth error on
+                    // the retried request propagates directly without falsely
+                    // firing `onAuthExpired` or masking the real error with 401.
+                    return await this.request<T>(
+                        method,
+                        path,
+                        body,
+                        idempotencyKey,
+                        attempt + 1,
+                    );
                 }
                 this.callbacks.onAuthExpired?.();
             }
             throw err;
         }
+    }
+
+    private loginInFlight: Promise<void> | null = null;
+
+    private async renewAuth(): Promise<void> {
+        if (!this.loginInFlight) {
+            this.loginInFlight = (async () => {
+                this.cookieHeader = null;
+                await this.login();
+                if (this.socket && this.socketGameId && this.socketPlayerId) {
+                    void this.connectSocket(
+                        this.socketGameId,
+                        this.socketPlayerId,
+                    );
+                }
+                this.callbacks.onAuthRenewed?.();
+            })().finally(() => {
+                this.loginInFlight = null;
+            });
+        }
+        return this.loginInFlight;
     }
 
     // ---- Read-Only Synchronization Endpoints ----

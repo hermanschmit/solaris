@@ -162,6 +162,17 @@ export default class AIService {
     // Keyed by Game object so cloned rollout copies never share or leak state.
     _checkInCycle = new WeakMap<Game, Map<string, number>>();
 
+    /**
+     * Copy per-player check-in cycle history from `src` to a cloned lookahead
+     * copy `dst` (isolated by value so writes in `dst` never mutate `src`).
+     */
+    cloneCheckIns(src: Game, dst: Game): void {
+        const perGame = this._checkInCycle.get(src);
+        if (perGame) {
+            this._checkInCycle.set(dst, new Map(perGame));
+        }
+    }
+
     starUpgradeService: StarUpgradeService;
     carrierService: CarrierService;
     starService: StarService;

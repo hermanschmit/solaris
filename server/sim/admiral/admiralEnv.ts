@@ -711,6 +711,10 @@ export class AdmiralEnv extends AgentEnv {
                     const copy = this.engine.fromJSON(
                         JSON.parse(JSON.stringify(worldTemplates[wi])),
                     );
+                    this.engine.container.aiService.cloneCheckIns(
+                        origGame,
+                        copy,
+                    );
                     const copyPlayer = copy.galaxy.players[index];
                     const byId = new Map(
                         copy.galaxy.players.map((p) => [p._id.toString(), p]),

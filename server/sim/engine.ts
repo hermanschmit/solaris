@@ -5,6 +5,7 @@
 // The tick logic gives identical results either way and runs about five
 // times faster on plain objects.
 import fs from "fs";
+import { Settings as LuxonSettings } from "luxon";
 import mongoose from "mongoose";
 import path from "path";
 import { createSimContainer, SimGameModel } from "./container";
@@ -15,6 +16,10 @@ import { DependencyContainer } from "../services/types/DependencyContainer";
 import { seededRng } from "./random";
 import { fastCalculateBasic } from "./fastCombat";
 import { AiConfig, DEFAULT_AI_CONFIG } from "../services/types/Ai";
+
+// Pin simulated flux and monthly specialist/special-star bans to a fixed UTC
+// date (2026-11-15) so seeded runs stay 100% reproducible across calendar months.
+export const DEFAULT_SIM_FLUX_DATE_MS = Date.UTC(2026, 10, 15, 0, 0, 0);
 
 // The server turns object ids into strings constantly (every lookup by id
 // compares strings), and bson rebuilds the hex string each time. Ids never
@@ -357,18 +362,28 @@ export class SimEngine {
 
     // Create a brand new, started game. Every slot is empty, so every player
     // is controlled by the built-in AI until it is given a userId.
-    async createGame(settings: any): Promise<Game> {
+    async createGame(
+        settings: any,
+        fluxDateUtc: number = DEFAULT_SIM_FLUX_DATE_MS,
+    ): Promise<Game> {
         // With only AI players, ready-to-quit would end the game at once.
         settings.general.readyToQuit = "disabled";
         // Agent seats are driven through the advanced AI's executor, so the
         // sim always uses it (presets such as 1v1 turn it off).
         settings.general.advancedAI = "enabled";
 
-        const doc = (await this.container.gameCreateService.create(
-            nullService,
-            settings,
-            null,
-        )) as unknown as Game;
+        const prevNow = LuxonSettings.now;
+        LuxonSettings.now = () => fluxDateUtc;
+        let doc: Game;
+        try {
+            doc = (await this.container.gameCreateService.create(
+                nullService,
+                settings,
+                null,
+            )) as unknown as Game;
+        } finally {
+            LuxonSettings.now = prevNow;
+        }
 
         this.container.gameJoinService.assignNonUserPlayersToAI(doc, false);
         this.container.gameJoinService.startGame(doc);
@@ -394,7 +409,9 @@ export class SimEngine {
     }
 
     clone(game: Game): Game {
-        return this.fromJSON(this.toJSON(game));
+        const copy = this.fromJSON(this.toJSON(game));
+        this.container.aiService.cloneCheckIns(game, copy);
+        return copy;
     }
 
     // Mark a player as driven from outside the engine. The built-in AI only

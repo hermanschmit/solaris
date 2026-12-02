@@ -1106,5 +1106,36 @@ describe("Admiral stack", () => {
                 hiddenStar.shipsActual = savedActual;
             }
         });
+
+        it("pins flux and monthly specialist bans deterministically across calendar months (#78)", async () => {
+            const envA = new AdmiralEnv();
+            await envA.reset({ admiralSeats: [0], seed: 31, fog: false });
+            expect(envA.game.settings.general.fluxId).toBe(11); // Pinned Nov 2026
+            expect(
+                envA.engine.container.specialistBanService.isStarSpecialistBanned(
+                    envA.game,
+                    14,
+                ),
+            ).toBeFalse();
+        });
+
+        it("copies AIService check-in cycle history into cloned games without sharing mutable state (#79)", async () => {
+            const env = new AdmiralEnv();
+            await env.reset({ admiralSeats: [0], seed: 41, fog: false });
+            const ai = env.engine.container.aiService;
+            const p1Id = env.game.galaxy.players[1]._id.toString();
+
+            const srcMap = new Map<string, number>([[p1Id, 3]]);
+            ai._checkInCycle.set(env.game, srcMap);
+
+            const copy = env.engine.clone(env.game);
+            const copyMap = ai._checkInCycle.get(copy);
+            expect(copyMap).toBeDefined();
+            expect(copyMap!.get(p1Id)).toBe(3);
+
+            // Mutating the clone's map must not leak back into the live game's map.
+            copyMap!.set(p1Id, 9);
+            expect(ai._checkInCycle.get(env.game)!.get(p1Id)).toBe(3);
+        });
     });
 });
