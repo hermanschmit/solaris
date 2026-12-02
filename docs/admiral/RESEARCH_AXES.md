@@ -40,6 +40,7 @@ This document defines the menu of allowed and encouraged research directions for
 - Prevent `budget_head` drift (`EXPERIMENTS_AND_LESSONS.md` Trap #6 & `BACKLOG.md` #3):
   - Use gentle warm-start learning rates (`--lr 2.5e-5 --lr-trunk 6e-6`) when fine-tuning converged or distilled checkpoints.
   - Optionally add KL anchoring on `budget_head` toward a strong Science/Warp-Gate teacher (`runA_ema490.pt`) and/or add a late-game (`c12+`) logit floor/prior so PPO explores `Specialists` tech once `science >= 35` and `min(W, M) >= 6` without starving Warp Gates or Science.
+- **Decouple Action-Space Credit Assignment (Coordinate / Block-Wise PPO):** Keep **one shared `.sbd`-pretrained Graph Transformer backbone** (do not split into multiple separate encoder subnets, which increases inference cost and risks `admiral2`-style cold-start collapse), and optionally freeze `backbone` + converged head groups while fine-tuning a single head group (`S`, `B`, `K`, or `M`) at a time to cut active RL action dimensionality from ~45 correlated dimensions to 3–5.
 - Evaluate EMA sweeps and checkpoint weight-averaging ("model soup") across top league snapshots.
 
 ---
@@ -51,6 +52,27 @@ This document defines the menu of allowed and encouraged research directions for
 
 ---
 
-## Axis 6 — Additional Directions & Notes
+## Axis 6 — Head Attribution, Action-Space Pruning & Low-Dimensional Macro Policies (`admiral_net.py`, `admiral_agent.py`)
+
+Because `backbone` (~1.27M params) is already compact and `.sbd`-pretrained while simulation CPU ticks dominate wall-clock time, the main training bottleneck is **action-space credit-assignment noise** across 8 simultaneous heads—not input/parameter dimensionality. Before refactoring any head, run a fast falsifiable diagnostic on existing checkpoints (`runA_ema490.pt`, `runB_ema700.pt`, `runC_ema200.pt`):
+
+### 1. Diagnostic Audit (Zero Retraining Required)
+- **Zero-Head / Prior-Only Ablation (`--swap-seats` on `940000`–`940039`):** Zero one head's neural residual at a time (reverting it to its built-in domain prior) to measure actual `place_advantage` and win-rate lift per head.
+- **Input-Group Occlusion & Prior-Flip Audit (Offline `.sbd` States):** Over ~2,000 stratified early/mid/late states, measure per-head output variance, argmax prior-flip rate, KL/L1 shift when shuffling/masking each input block (`star_x`, `edge_x`, `player_x`, `deltas`, `upgradeCosts`, `tech_x`, `time_x`), and Gradient × Input rankings.
+- **No-Graph Macro Surrogate Probe:** For each `g`-only head (`budget`, `knobs`, `posture`, `research`, `spec`), fit a lightweight linear/tree surrogate from ~15–25 explicit macro/tech/time/border-summary scalars (no star graph). Fidelity `> 90%` (`R² > 0.90` or `> 90%` action agreement) empirically confirms that head does not require the 200-star Graph Transformer.
+
+### 2. Targeted Pruning & Simplification (Gated by Audit Results)
+- **Keep on the Shared Graph Transformer:** `frontier`, `target_player`, `belief_logits`, `fog_critic`, and `truth_critic` genuinely require 200-star relational geometry, multi-hop hyperspace corridors, fog conservation, and topological value estimation.
+- **Externalize Prior-Dominated / Low-SNR Heads to `TacticalExecutorConfig` (Optuna/Vizier-Tuned):**
+  - **`spec_star` & `spec`:** Strongest prune candidates. `spec_star` fires rarely (`hired_mask` is false `> 90%` of cycles) and `sp_star_prior` already encodes star placement; `spec` depends on ~4 scalars (`tokens`, `n_own_specs`, `science`, `under_attack`). Replace with parameterized deterministic/threshold rules if zero-head ablation shows `<= 0` lift.
+  - **`knobs` (`attackMargin`, `maxAttackTicks`, `triageThreshold`):** Conceptually identical to the 20 scalar thresholds in `tune_tactical_executor.py`; fold into `TacticalExecutorConfig` (or a 3-phase early/mid/late schedule) if state variance is low.
+- **Replace `research` With a Small-State Contextual MDP / Tech-Tree Policy:** Research is a monotone discrete progression (~15–25 choices/game) with delayed rewards where PPO struggled to explore late-game `Specialists` tech (`BACKLOG.md` #3). Replace with a compact state-conditioned policy over `(own_levels, max_rival_weapons_gap, hs_unlock_2c, science_rate, phase)` (not a context-free Markov chain)—bootstrapped from winning `.sbd` trajectories and tuned via CMA-ES/Optuna/bandit.
+- **Simplify or Stabilize `posture` & `budget`:**
+  - **`posture`:** Since `decode_admiral_decision` uses `posture` solely to rescale `budget`, `knobs`, and `attackDesire`, test either pruning it or adding hysteresis via a regime-switching Markov transition `P(posture_t | posture_{t-1}, macro_state_t)` to prevent cycle-to-cycle whipsawing.
+  - **`budget`:** Empirically high-impact and must remain state-reactive (not a blind Markov chain), but test feeding a compact ~15–25 feature macro vector detached from the moving 512-dim latent `g` so trunk updates cannot induce Warp-Gate/Science drift.
+
+---
+
+## Axis 7 — Additional Directions & Notes
 
 *(Add further research hypotheses, domain heuristics, or constraints below.)*
