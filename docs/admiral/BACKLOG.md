@@ -32,6 +32,10 @@ Consolidated from empirical human `.sbd` comparisons (5 finished human games / 2
 ### 5. Per-Seat `isAIControlled` Belief Routing
 - **Why:** If a self-play-trained model (like Run B / Run C) drifts on built-in AI benchmarks (`2.67` vs. Run A's `2.31`), routing built-in AI / AFK seats through a fast-snowballing belief/value net while routing human/strong seats through the strong-opponent net preserves maximum snowball speed in mixed lobbies.
 
+### 6. Frontier-First Closest-Origin Expansion Consolidation (Issue #86)
+- **Observed issue:** When ~10 frontier neutral stars are reachable, `TacticalExecutor._executeClaims` can spawn ~10 separate carriers, with far-frontier claims sometimes originating from deeper interior stars once the closest frontier star's ships/carrier are consumed by nearer targets.
+- **Design:** Prioritize reaching the outermost edge of the frontier fastest by assigning the closest owned frontier star(s) to launch branches toward the furthest frontier targets first, consolidating multi-hop claims where appropriate, and letting interior stars handle closer fill-in claims and pathway fortification/reinforcement.
+
 ---
 
 ## Priority 2 — Live Hybrid Diplomatic Mode (Deferred Until Live Play / Separate Track)

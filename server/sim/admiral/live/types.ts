@@ -99,6 +99,7 @@ export type LiveAction =
           carrierName?: string;
           waypoints: WaypointSpec[];
           destinationNames?: string[];
+          destinationEtaTicks?: number[];
           looped: boolean;
           reason?: string;
           isDefense?: boolean;

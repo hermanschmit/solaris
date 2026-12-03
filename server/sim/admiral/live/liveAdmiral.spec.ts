@@ -22,6 +22,7 @@ import {
     deserializeSeatMemory,
     detectReceivedTechnologies,
     estimateScheduledActionsReserve,
+    formatLiveAction,
     hydrateShadowFromGalaxy,
     parseNotesDirectives,
     recordAiCommittedCarriers,
@@ -948,6 +949,25 @@ describe("Live Diplomatic Admiral stack", () => {
             if (firstUpgIdx >= 0 && firstWpIdx >= 0) {
                 expect(firstUpgIdx).toBeLessThan(firstWpIdx);
             }
+            for (const wpAct of plan.actions.filter(
+                (a) => a.type === "SaveWaypoints",
+            )) {
+                if (
+                    wpAct.type === "SaveWaypoints" &&
+                    wpAct.waypoints.length > 0
+                ) {
+                    expect(wpAct.destinationEtaTicks).toBeDefined();
+                    expect(wpAct.destinationEtaTicks!.length).toBe(
+                        wpAct.waypoints.length,
+                    );
+                    let prevEta = 0;
+                    for (const eta of wpAct.destinationEtaTicks!) {
+                        expect(eta).toBeGreaterThanOrEqual(prevEta);
+                        expect(eta).toBeGreaterThan(0);
+                        prevEta = eta;
+                    }
+                }
+            }
         });
 
         it("guards scanning specialists (#8), enforces specialist_reserve with battle-swing dips (#7), and attaches human-readable action names (#1, #5)", async () => {
@@ -1869,6 +1889,53 @@ describe("Live Diplomatic Admiral stack", () => {
             } finally {
                 globalThis.fetch = origFetch;
             }
+        });
+
+        it("formats SaveWaypoints with per-star tick ETAs in parentheses", () => {
+            const multiHop = {
+                type: "SaveWaypoints" as const,
+                carrierId: "c1",
+                carrierName: "Alpha",
+                waypoints: [
+                    {
+                        source: "s0",
+                        destination: "s1",
+                        action: "nothing" as const,
+                        actionShips: 0,
+                        delayTicks: 0,
+                    },
+                    {
+                        source: "s1",
+                        destination: "s2",
+                        action: "drop" as const,
+                        actionShips: 1,
+                        delayTicks: 0,
+                    },
+                ],
+                destinationNames: ["Vega", "Rigel"],
+                destinationEtaTicks: [5, 11],
+                looped: false,
+            };
+            expect(formatLiveAction(multiHop, 42)).toBe(
+                "SaveWaypoints 'Alpha' [Vega (5t, t47) -> Rigel (11t, t53)]",
+            );
+            expect(formatLiveAction(multiHop)).toBe(
+                "SaveWaypoints 'Alpha' [Vega (5t) -> Rigel (11t)]",
+            );
+
+            const cleared = {
+                type: "SaveWaypoints" as const,
+                carrierId: "c2",
+                carrierName: "Beta",
+                waypoints: [],
+                destinationNames: [],
+                destinationEtaTicks: [],
+                looped: false,
+                reason: "peace_cancel_orbiting",
+            };
+            expect(formatLiveAction(cleared, 42)).toBe(
+                "SaveWaypoints 'Beta' [CLEAR] (peace_cancel_orbiting)",
+            );
         });
     });
 });

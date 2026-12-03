@@ -291,6 +291,7 @@ export function buildPeaceCancellationActions(params: {
                     carrierName: c.name,
                     waypoints: [],
                     destinationNames: [],
+                    destinationEtaTicks: [],
                     looped: false,
                     reason: "peace_cancel_orbiting",
                     isDefense: true,
@@ -345,6 +346,7 @@ export function buildPeaceCancellationActions(params: {
                     destinationNames: [
                         firstChk.star?.name ?? wp0.destination.toString(),
                     ],
+                    destinationEtaTicks: [eta],
                     looped: false,
                     reason: "peace_truncate_inflight",
                     isDefense: true,
@@ -389,15 +391,22 @@ export function buildPeaceCancellationActions(params: {
             }
         }
         if (cutAt >= 1) {
-            const truncated: WaypointSpec[] = c.waypoints
-                .slice(0, cutAt)
-                .map((w: any, idx: number) => ({
+            const keptRaw = c.waypoints.slice(0, cutAt);
+            const truncated: WaypointSpec[] = keptRaw.map(
+                (w: any, idx: number) => ({
                     source: w.source.toString(),
                     destination: w.destination.toString(),
                     action: (w.action ?? "nothing") as WaypointSpec["action"],
                     actionShips: w.actionShips ?? 0,
                     delayTicks: idx === 0 ? 0 : (w.delayTicks ?? 0),
-                }));
+                }),
+            );
+            const keptEtas = keptRaw.map(
+                (w: any) => w.ticksEta ?? params.calculateEta?.(c, w),
+            );
+            const allEtasValid = keptEtas.every(
+                (e: any) => typeof e === "number" && Number.isFinite(e),
+            );
             actions.push({
                 type: "SaveWaypoints",
                 carrierId: cid,
@@ -406,6 +415,9 @@ export function buildPeaceCancellationActions(params: {
                 destinationNames: truncated.map(
                     (w) => starById.get(w.destination)?.name ?? w.destination,
                 ),
+                destinationEtaTicks: allEtasValid
+                    ? (keptEtas as number[])
+                    : undefined,
                 looped: false,
                 reason: "peace_truncate_queued_hops",
                 isDefense: true,
