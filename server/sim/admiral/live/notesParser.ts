@@ -22,18 +22,67 @@ export interface ParsedAttackTarget {
     startTick: number | null;
 }
 
+const SOLARIS_PLAYER_MENTION_RE = /^\{\{p\/([^/]+)\/(.+?)\}\}$/;
+
+const normalizeMentionTarget = (raw: string): string => {
+    const t = raw.trim();
+    const m = SOLARIS_PLAYER_MENTION_RE.exec(t);
+    if (m) {
+        return m[1].trim();
+    }
+    return t;
+};
+
 /**
- * Parses an `attack:` entry of the form `PlayerAlias` or `PlayerAlias@120`
- * (absolute target landing tick). Returns `null` if malformed.
+ * Parses an `attack:` entry of the form:
+ * - `PlayerAlias` (immediate attack),
+ * - `(PlayerAlias, 120)` (tuple with absolute target landing tick — safe in
+ *   Solaris's Notes UI, where `@120` is stripped by `MentionHelper`), or
+ * - `PlayerAlias@120` (legacy/CLI form).
+ *
+ * Also unwraps Solaris static player mentions (`{{p/<id>/<name>}}`) to `<id>`.
+ * Returns `null` if malformed.
  */
 export function parseAttackTargetSpec(raw: string): ParsedAttackTarget | null {
     const trimmed = raw.trim();
     if (!trimmed) return null;
+
+    // Tuple form: `(PlayerAlias, 120)` or `('Player Two', 120)`
+    if (trimmed.startsWith("(") && trimmed.endsWith(")")) {
+        const inner = trimmed.slice(1, -1).trim();
+        let inSingle = false;
+        let inDouble = false;
+        let commaIdx = -1;
+        for (let i = 0; i < inner.length; i++) {
+            const ch = inner[i];
+            if (ch === "'" && !inDouble) inSingle = !inSingle;
+            else if (ch === '"' && !inSingle) inDouble = !inDouble;
+            else if (ch === "," && !inSingle && !inDouble) {
+                commaIdx = i;
+            }
+        }
+        if (inSingle || inDouble || commaIdx < 0) {
+            return null;
+        }
+        const target = normalizeMentionTarget(
+            unquote(inner.slice(0, commaIdx)),
+        );
+        const tickStr = unquote(inner.slice(commaIdx + 1));
+        if (!target || !/^\d+$/.test(tickStr)) {
+            return null;
+        }
+        const tick = Number(tickStr);
+        if (!Number.isSafeInteger(tick) || tick < 0) {
+            return null;
+        }
+        return { target, startTick: tick };
+    }
+
     const atIdx = trimmed.lastIndexOf("@");
     if (atIdx < 0) {
-        return { target: trimmed, startTick: null };
+        return { target: normalizeMentionTarget(trimmed), startTick: null };
     }
-    const target = trimmed.slice(0, atIdx).trim();
+    const target = normalizeMentionTarget(unquote(trimmed.slice(0, atIdx)));
     const tickStr = trimmed.slice(atIdx + 1).trim();
     if (!target || !/^\d+$/.test(tickStr)) {
         return null;
@@ -75,7 +124,7 @@ const unquote = (s: string): string => {
     return t;
 };
 
-const parseStringList = (val: string): string[] | null => {
+export const parseStringList = (val: string): string[] | null => {
     const t = val.trim();
     if (!t || t === "[]" || t.toLowerCase() === "none") return [];
     let inner = t;
@@ -88,6 +137,7 @@ const parseStringList = (val: string): string[] | null => {
     let cur = "";
     let inSingle = false;
     let inDouble = false;
+    let parenDepth = 0;
     for (let i = 0; i < inner.length; i++) {
         const ch = inner[i];
         if (ch === "'" && !inDouble) {
@@ -96,7 +146,14 @@ const parseStringList = (val: string): string[] | null => {
         } else if (ch === '"' && !inSingle) {
             inDouble = !inDouble;
             cur += ch;
-        } else if (ch === "," && !inSingle && !inDouble) {
+        } else if (ch === "(" && !inSingle && !inDouble) {
+            parenDepth++;
+            cur += ch;
+        } else if (ch === ")" && !inSingle && !inDouble) {
+            parenDepth--;
+            if (parenDepth < 0) return null;
+            cur += ch;
+        } else if (ch === "," && !inSingle && !inDouble && parenDepth === 0) {
             const clean = unquote(cur);
             if (clean) items.push(clean);
             cur = "";
@@ -104,7 +161,7 @@ const parseStringList = (val: string): string[] | null => {
             cur += ch;
         }
     }
-    if (inSingle || inDouble) return null;
+    if (inSingle || inDouble || parenDepth !== 0) return null;
     const tail = unquote(cur);
     if (tail) items.push(tail);
     return items;
@@ -215,7 +272,7 @@ export function parseNotesDirectives(
                 const list = parseStringList(rawVal);
                 if (list == null) {
                     warnings.push(
-                        `Invalid attack list '${rawVal}' in AI Notes (expected e.g. '[PlayerAlias]' or '[PlayerAlias@120]').`,
+                        `Invalid attack list '${rawVal}' in AI Notes (expected e.g. '[PlayerAlias]' or '[(PlayerAlias, 120)]').`,
                     );
                     fatalError = true;
                 } else {
@@ -224,7 +281,7 @@ export function parseNotesDirectives(
                         const spec = parseAttackTargetSpec(item);
                         if (!spec) {
                             warnings.push(
-                                `Invalid attack target '${item}' in AI Notes (expected 'PlayerAlias' or 'PlayerAlias@<tick>').`,
+                                `Invalid attack target '${item}' in AI Notes (expected 'PlayerAlias' or '(PlayerAlias, <tick>)').`,
                             );
                             fatalError = true;
                         } else {

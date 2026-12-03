@@ -1462,6 +1462,59 @@ describe("Live Diplomatic Admiral stack", () => {
             expect(policy.getAttackStartTick("p2")).toBe(120);
         });
 
+        it("parses (PlayerAlias, tick) tuples and Solaris player mentions safely without @", () => {
+            const good = parseNotesDirectives(
+                "# === AI ===\nattack: [EnemyNow, (Beta, 120), ('Player, Two', 200), ({{p/p3/Gamma}}, 240)]\n# === END AI ===",
+            );
+            expect(good.ok).toBeTrue();
+            expect(good.directives.attack).toEqual([
+                "EnemyNow",
+                "Beta@120",
+                "Player, Two@200",
+                "p3@240",
+            ]);
+
+            // Single standalone tuple without outer brackets
+            const single = parseNotesDirectives(
+                "# === AI ===\nattack: (Beta, 144)\n# === END AI ===",
+            );
+            expect(single.ok).toBeTrue();
+            expect(single.directives.attack).toEqual(["Beta@144"]);
+
+            // Malformed tuples trigger warning and fall back safely
+            for (const badLine of [
+                "attack: [(Beta)]",
+                "attack: [(Beta, abc)]",
+                "attack: [(Beta, -5)]",
+                "attack: [(Beta, 120]",
+            ]) {
+                const res = parseNotesDirectives(
+                    `# === AI ===\n${badLine}\n# === END AI ===`,
+                    good.directives,
+                );
+                expect(res.ok).toBeFalse();
+                expect(res.fallbackUsed).toBeTrue();
+                expect(res.directives.attack).toEqual(good.directives.attack);
+            }
+
+            // Direct tuple input to buildDiplomaticPolicy (e.g. from CLI --attack)
+            const policy = buildDiplomaticPolicy({
+                myPlayerId: "p0",
+                players: [
+                    { _id: "p0", alias: "Alpha" },
+                    { _id: "p2", alias: "Beta" },
+                    { _id: "p3", alias: "Gamma" },
+                ],
+                diplomaticStatuses: [],
+                attackList: ["(Beta, 120)", "({{p/p3/Gamma}}, 240)"],
+                tick: 100,
+            });
+            expect(policy.getTier("p2")).toBe("HOSTILE");
+            expect(policy.getAttackStartTick("p2")).toBe(120);
+            expect(policy.getTier("p3")).toBe("HOSTILE");
+            expect(policy.getAttackStartTick("p3")).toBe(240);
+        });
+
         it("stages interior ships to the border before attackStartTick without launching, then launches on time for landing >= attackStartTick", async () => {
             const { engine, executor } = createShadowEngine();
             engine.seed(77);
