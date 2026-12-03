@@ -547,6 +547,30 @@ export async function recordShadowTickActions(params: {
         const destNames = wps.map(
             (w) => starNameById.get(w.destination) ?? w.destination,
         );
+        const computeDestEtas = (): number[] => {
+            const rawWps = c.waypoints ?? [];
+            const etas: number[] = [];
+            let cum = 0;
+            for (const rawWp of rawWps) {
+                try {
+                    cum +=
+                        engine.container.waypointService.calculateWaypointTicks(
+                            shadowGame,
+                            c,
+                            rawWp,
+                        ) || 0;
+                } catch {
+                    if (
+                        rawWp.ticksEta != null &&
+                        Number.isFinite(rawWp.ticksEta)
+                    ) {
+                        cum = Number(rawWp.ticksEta);
+                    }
+                }
+                etas.push(cum);
+            }
+            return etas;
+        };
         const afterHash = hashWaypoints(wps);
         if (!before) {
             if (wps.length > 0) {
@@ -556,6 +580,7 @@ export async function recordShadowTickActions(params: {
                     carrierName: c.name,
                     waypoints: wps,
                     destinationNames: destNames,
+                    destinationEtaTicks: computeDestEtas(),
                     looped: Boolean(c.waypointsLooped),
                     isDefense: wps[0]?.action === "dropAll",
                 });
@@ -567,6 +592,7 @@ export async function recordShadowTickActions(params: {
                 carrierName: c.name,
                 waypoints: wps,
                 destinationNames: destNames,
+                destinationEtaTicks: computeDestEtas(),
                 looped: Boolean(c.waypointsLooped),
                 isDefense: wps[0]?.action === "dropAll",
             });
@@ -835,4 +861,48 @@ export async function dispatchLiveActions(params: {
         abortedOnConflict: false,
         remappedCarrierIds,
     };
+}
+
+export function formatLiveAction(a: LiveAction, currentTick?: number): string {
+    switch (a.type) {
+        case "SetResearchNow":
+            return `SetResearchNow ${a.preference}${a.reason ? ` (${a.reason})` : ""}`;
+        case "SetResearchQueue":
+            return `SetResearchQueue [${a.queue.join(", ")}]`;
+        case "HireStarSpecialist":
+            return `HireStarSpecialist ${a.specialistName ? `'${a.specialistName}'` : `id=${a.specialistId}`} @ ${a.starName ?? a.starId}`;
+        case "UpgradeStar":
+            return `UpgradeStar ${a.starName ?? a.starId} (${a.infrastructure}${a.expectedCost != null ? `, ${a.expectedCost}cr` : ""})`;
+        case "BuildWarpGate":
+            return `BuildWarpGate ${a.starName ?? a.starId}${a.expectedCost != null ? ` (${a.expectedCost}cr)` : ""}`;
+        case "BuildCarrier":
+            return `BuildCarrier @ ${a.starName ?? a.starId} (${a.ships} ships)`;
+        case "TransferShips":
+            return `TransferShips ${a.carrierName ? `'${a.carrierName}'` : `carrier=${a.carrierId}`} @ ${a.starName ?? a.starId} (carrier=${a.carrierShips}, star=${a.starShips})`;
+        case "HireCarrierSpecialist":
+            return `HireCarrierSpecialist ${a.specialistName ? `'${a.specialistName}'` : `id=${a.specialistId}`} on ${a.carrierName ? `'${a.carrierName}'` : `carrier=${a.carrierId}`}`;
+        case "SaveWaypoints": {
+            const names =
+                a.destinationNames &&
+                a.destinationNames.length === a.waypoints.length
+                    ? a.destinationNames
+                    : a.waypoints.map((w) => w.destination);
+            const etas =
+                a.destinationEtaTicks &&
+                a.destinationEtaTicks.length === a.waypoints.length
+                    ? a.destinationEtaTicks
+                    : null;
+            const hops = names
+                .map((name, i) => {
+                    const eta = etas?.[i];
+                    if (eta == null || !Number.isFinite(eta)) return name;
+                    if (currentTick != null && Number.isFinite(currentTick)) {
+                        return `${name} (${eta}t, t${currentTick + eta})`;
+                    }
+                    return `${name} (${eta}t)`;
+                })
+                .join(" -> ");
+            return `SaveWaypoints ${a.carrierName ? `'${a.carrierName}'` : `carrier=${a.carrierId}`} [${hops || "CLEAR"}]${a.reason ? ` (${a.reason})` : ""}`;
+        }
+    }
 }

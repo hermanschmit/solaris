@@ -12,6 +12,7 @@
 
 import path from "path";
 import readline from "readline";
+import { formatLiveAction } from "./commandRecorder";
 import { LiveAdmiralDaemon } from "./daemon";
 import {
     LiveAction,
@@ -37,43 +38,13 @@ function parseArgs(argv: string[]) {
     return out;
 }
 
-function formatLiveAction(a: LiveAction): string {
-    switch (a.type) {
-        case "SetResearchNow":
-            return `SetResearchNow ${a.preference}${a.reason ? ` (${a.reason})` : ""}`;
-        case "SetResearchQueue":
-            return `SetResearchQueue [${a.queue.join(", ")}]`;
-        case "HireStarSpecialist":
-            return `HireStarSpecialist ${a.specialistName ? `'${a.specialistName}'` : `id=${a.specialistId}`} @ ${a.starName ?? a.starId}`;
-        case "UpgradeStar":
-            return `UpgradeStar ${a.starName ?? a.starId} (${a.infrastructure}${a.expectedCost != null ? `, ${a.expectedCost}cr` : ""})`;
-        case "BuildWarpGate":
-            return `BuildWarpGate ${a.starName ?? a.starId}${a.expectedCost != null ? ` (${a.expectedCost}cr)` : ""}`;
-        case "BuildCarrier":
-            return `BuildCarrier @ ${a.starName ?? a.starId} (${a.ships} ships)`;
-        case "TransferShips":
-            return `TransferShips ${a.carrierName ? `'${a.carrierName}'` : `carrier=${a.carrierId}`} @ ${a.starName ?? a.starId} (carrier=${a.carrierShips}, star=${a.starShips})`;
-        case "HireCarrierSpecialist":
-            return `HireCarrierSpecialist ${a.specialistName ? `'${a.specialistName}'` : `id=${a.specialistId}`} on ${a.carrierName ? `'${a.carrierName}'` : `carrier=${a.carrierId}`}`;
-        case "SaveWaypoints": {
-            const hops = (
-                a.destinationNames &&
-                a.destinationNames.length === a.waypoints.length
-                    ? a.destinationNames
-                    : a.waypoints.map((w) => w.destination)
-            ).join(" -> ");
-            return `SaveWaypoints ${a.carrierName ? `'${a.carrierName}'` : `carrier=${a.carrierId}`} [${hops || "CLEAR"}]${a.reason ? ` (${a.reason})` : ""}`;
-        }
-    }
-}
-
 async function promptApproval(
     actions: LiveAction[],
     tick: number,
 ): Promise<boolean> {
     console.log(`\n[Tick ${tick}] Proposed ${actions.length} LiveAction(s):`);
     actions.forEach((a, idx) => {
-        console.log(`  ${idx + 1}. ${formatLiveAction(a)}`);
+        console.log(`  ${idx + 1}. ${formatLiveAction(a, tick)}`);
     });
     const rl = readline.createInterface({
         input: process.stdin,
@@ -184,7 +155,9 @@ async function main() {
                       summary.plannedActions.length > 0
                   ) {
                       for (const a of summary.plannedActions) {
-                          console.log(`  - ${formatLiveAction(a)}`);
+                          console.log(
+                              `  - ${formatLiveAction(a, summary.tick)}`,
+                          );
                       }
                   }
               },
@@ -219,7 +192,7 @@ async function main() {
             `[Tick ${report.tick}][${report.mode}] Planned=${report.plannedActions.length} Dispatched=${report.dispatchedCount}`,
         );
         for (const a of report.plannedActions) {
-            console.log(`  - ${formatLiveAction(a)}`);
+            console.log(`  - ${formatLiveAction(a, report.tick)}`);
         }
         daemon.stop();
         return;
