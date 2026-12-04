@@ -338,6 +338,26 @@ export function parseNotesDirectives(
                 }
                 break;
             }
+            case "auto_ready":
+            case "autoready": {
+                const v = unquote(rawVal).toLowerCase();
+                if (v === "true" || v === "yes" || v === "on" || v === "1") {
+                    parsed.autoReady = true;
+                } else if (
+                    v === "false" ||
+                    v === "no" ||
+                    v === "off" ||
+                    v === "0"
+                ) {
+                    parsed.autoReady = false;
+                } else {
+                    warnings.push(
+                        `Invalid auto_ready '${rawVal}' in AI Notes (expected true | false).`,
+                    );
+                    fatalError = true;
+                }
+                break;
+            }
             default: {
                 warnings.push(`Unknown directive key '${key}' in AI Notes.`);
                 fatalError = true;

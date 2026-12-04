@@ -2265,5 +2265,222 @@ describe("Live Diplomatic Admiral stack", () => {
                 ).toBeFalse();
             }
         });
+
+        it("supports turn-based turnJumps cycle timing and auto_ready (urgent-guarded in autonomous, fire-and-forget in override)", async () => {
+            // 1. Notes parsing for auto_ready
+            const parsedTrue = parseNotesDirectives(
+                "# === AI ===\nmode: override\nauto_ready: true\n# === END AI ===",
+            );
+            expect(parsedTrue.ok).toBeTrue();
+            expect(parsedTrue.directives.autoReady).toBeTrue();
+
+            const parsedFalse = parseNotesDirectives(
+                "# === AI ===\nauto_ready: false\n# === END AI ===",
+            );
+            expect(parsedFalse.ok).toBeTrue();
+            expect(parsedFalse.directives.autoReady).toBeFalse();
+
+            const parsedBad = parseNotesDirectives(
+                "# === AI ===\nauto_ready: maybe\n# === END AI ===",
+                parsedTrue.directives,
+            );
+            expect(parsedBad.ok).toBeFalse();
+            expect(parsedBad.fallbackUsed).toBeTrue();
+            expect(parsedBad.directives.autoReady).toBeTrue();
+
+            // 2. Turn-based turnJumps=6 pre-payout Economy on tick 18 (prodTicks=20)
+            const { engine, executor } = createShadowEngine();
+            engine.seed(82);
+            const settings = engine.loadSettings("standard");
+            settings.gameTime.gameType = "turnBased";
+            settings.gameTime.turnJumps = 6;
+            const game = await engine.createGame(settings);
+            const me = game.galaxy.players[0];
+            const myId = me._id.toString();
+            me.credits = 600;
+            game.state.tick = 18; // prodTicks=20 -> ticksToPayout=2 <= turnJumps=6!
+            const mem = new SeatMemory(game.galaxy.stars.length);
+            mem.update(engine, game, me);
+            const view = {
+                stars: new Uint8Array(game.galaxy.stars.length).fill(1),
+                carriers: new Set(game.galaxy.carriers),
+                carrierShips: new Set(game.galaxy.carriers),
+            } as any;
+            const diplomacy = buildDiplomaticPolicy({
+                myPlayerId: myId,
+                players: game.galaxy.players,
+                diplomaticStatuses: [],
+                tick: 18,
+            });
+            const planPrePayout = await recordShadowTickActions({
+                engine,
+                executor,
+                shadowGame: game,
+                mySeatIndex: 0,
+                seatMemory: mem,
+                view,
+                decision: {
+                    budgetSplit: [0.3, 0.2, 0.5, 0.0, 0.0],
+                    attackDesire: new Array(game.galaxy.stars.length).fill(0),
+                },
+                researchActions: [],
+                diplomacy,
+                pinnedCarrierIds: new Set(),
+                cashReserveCredits: 0,
+                scheduledActionCredits: 0,
+            });
+            expect(
+                planPrePayout.actions.some(
+                    (a) =>
+                        a.type === "UpgradeStar" &&
+                        a.infrastructure === "economy",
+                ),
+            ).toBeTrue();
+
+            // 3. Daemon auto_ready: skipped on urgent alert in autonomous, fired in override
+            const tmpDir = fs.mkdtempSync(
+                path.join(os.tmpdir(), "admiral_autoready_"),
+            );
+            try {
+                const game2 = await engine.createGame(settings);
+                game2.state.tick = 18;
+                game2.state.startDate = new Date(Date.now() - 60_000);
+                const p0 = game2.galaxy.players[0];
+                const p1 = game2.galaxy.players[1];
+                p0.ready = false;
+                const uid = new mongoose.Types.ObjectId();
+                engine.setExternallyControlled(game2, p0._id, uid);
+                // Put an in-flight carrier heading toward neutral/protected p1 to trigger UNRECALLABLE_FLEET (urgent)
+                const p0Star = game2.galaxy.stars.find(
+                    (s) => s.ownedByPlayerId?.toString() === p0._id.toString(),
+                )!;
+                const p1Star = game2.galaxy.stars.find(
+                    (s) => s.ownedByPlayerId?.toString() === p1._id.toString(),
+                )!;
+                game2.galaxy.carriers.push({
+                    _id: new mongoose.Types.ObjectId(),
+                    ownedByPlayerId: p0._id,
+                    name: "UrgentInflight",
+                    orbiting: null,
+                    ships: 10,
+                    location: {
+                        x: (p0Star.location.x + p1Star.location.x) / 2,
+                        y: (p0Star.location.y + p1Star.location.y) / 2,
+                    },
+                    locationNext: { ...p1Star.location },
+                    waypointsLooped: false,
+                    isGift: false,
+                    waypoints: [
+                        {
+                            _id: new mongoose.Types.ObjectId(),
+                            source: p0Star._id,
+                            destination: p1Star._id,
+                            action: "nothing",
+                            actionShips: 0,
+                            delayTicks: 0,
+                        },
+                    ],
+                } as any);
+                const liveGalaxy = await engine.viewAs(game2, uid);
+
+                const makeDaemonWithMocks = (
+                    mode: "autonomous" | "override" | "advisor",
+                    stateFile: string,
+                ) => {
+                    const readyCalls: string[] = [];
+                    const daemon = new LiveAdmiralDaemon({
+                        apiUrl: "http://example.test",
+                        gameId: "g_tb",
+                        mode,
+                        autoReady: true,
+                        cashReserveCredits: 100,
+                        neutralBorderPosture: "defend",
+                        maxRequestsPerSecond: 100,
+                        carrierGraceTicks: 2,
+                        allowEmergencyDefenseReserveDip: true,
+                        tickOffsetMs: 0,
+                        pollIntervalMs: 1000,
+                        deadlineSafetyMs: 0,
+                        statePath: stateFile,
+                        enableSockets: false,
+                    });
+                    const d = daemon as any;
+                    d.myPlayerId = p0._id.toString();
+                    d.seatMemory = new SeatMemory(
+                        liveGalaxy.galaxy.stars.length,
+                    );
+                    d.pythonInitialized = true;
+                    d.persisted = d.store.load("g_tb", p0._id.toString());
+                    d.client = {
+                        getGalaxy: async () => structuredClone(liveGalaxy),
+                        getDiplomacy: async () => [],
+                        getEvents: async () => ({ count: 0, events: [] }),
+                        getNotes: async () => ({ notes: "" }),
+                        updateResearchNow: async () => ({}),
+                        updateResearchQueue: async () => ({}),
+                        upgradeStar: async () => ({}),
+                        buildWarpGate: async () => ({}),
+                        buildCarrier: async () => ({
+                            carrier: {
+                                _id: new mongoose.Types.ObjectId().toString(),
+                            },
+                            starShips: 0,
+                        }),
+                        transferShips: async () => ({}),
+                        hireStarSpecialist: async () => ({}),
+                        hireCarrierSpecialist: async () => ({}),
+                        saveWaypoints: async () => ({}),
+                        readyTurn: async (gid: string) => {
+                            readyCalls.push(gid);
+                            return {};
+                        },
+                    };
+                    d.python = {
+                        decide: async () => ({
+                            decision: {
+                                attackDesire: new Array(
+                                    liveGalaxy.galaxy.stars.length,
+                                ).fill(0),
+                            },
+                            resLogits: new Array(9).fill(0),
+                            trackerState: null,
+                        }),
+                    };
+                    return { daemon, readyCalls };
+                };
+
+                // Autonomous + urgent alert -> skips readyTurn and emits AUTO_READY_SKIPPED
+                const autoRun = makeDaemonWithMocks(
+                    "autonomous",
+                    path.join(tmpDir, "auto.json"),
+                );
+                const autoRep = await autoRun.daemon.runOnce("tick");
+                expect(autoRep.autoReadied).toBeFalse();
+                expect(autoRun.readyCalls.length).toBe(0);
+                expect(
+                    autoRep.alerts.some((a) => a.code === "AUTO_READY_SKIPPED"),
+                ).toBeTrue();
+
+                // Override + urgent alert -> fires readyTurn anyway (fire-and-forget)
+                const ovRun = makeDaemonWithMocks(
+                    "override",
+                    path.join(tmpDir, "override.json"),
+                );
+                const ovRep = await ovRun.daemon.runOnce("tick");
+                expect(ovRep.autoReadied).toBeTrue();
+                expect(ovRun.readyCalls).toEqual(["g_tb"]);
+
+                // Advisor -> never fires readyTurn
+                const advRun = makeDaemonWithMocks(
+                    "advisor",
+                    path.join(tmpDir, "advisor.json"),
+                );
+                const advRep = await advRun.daemon.runOnce("tick");
+                expect(advRep.autoReadied).toBeFalse();
+                expect(advRun.readyCalls.length).toBe(0);
+            } finally {
+                fs.rmSync(tmpDir, { recursive: true, force: true });
+            }
+        });
     });
 });

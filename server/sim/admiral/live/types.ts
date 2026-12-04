@@ -14,6 +14,7 @@ export interface NotesDirectives {
     attack: string[];
     expectTech: string[];
     neutralBorder?: NeutralBorderPosture;
+    autoReady?: boolean;
 }
 
 export interface NotesParseResult {
@@ -123,7 +124,8 @@ export type LiveAlertCode =
     | "CREDITS_RECEIVED"
     | "CHAT_MESSAGE_NOTIFICATION"
     | "WAITING_FOR_PLAYERS"
-    | "AUTH_RENEWED";
+    | "AUTH_RENEWED"
+    | "AUTO_READY_SKIPPED";
 
 export interface LiveAlert {
     timestamp: string;
@@ -225,6 +227,7 @@ export interface CycleSummary {
     plannedActions: LiveAction[];
     dispatchedCount: number;
     abortedOnConflict: boolean;
+    autoReadied?: boolean;
 }
 
 export interface LiveDaemonConfig {
@@ -234,6 +237,7 @@ export interface LiveDaemonConfig {
     password?: string;
     cookie?: string;
     mode: OperatingMode;
+    autoReady?: boolean;
     cashReserveCredits: number;
     specialistReserveTokens?: number;
     allowEmergencySpecialistDip?: boolean;
