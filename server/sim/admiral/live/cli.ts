@@ -69,7 +69,7 @@ async function main() {
                 "Options:",
                 "  --game <id>                 Solaris game ID (required)",
                 "  --api <url>                 API base URL (default: $SOLARIS_API or https://api.solaris.games)",
-                "  --mode <mode>               paused | advisor | approval | autonomous (default: advisor)",
+                "  --mode <mode>               paused | advisor | approval | autonomous | override (default: advisor)",
                 "  --checkpoint <path>         Model A AdmiralNet checkpoint (.pt); uses iter-0 priors if omitted",
                 "  --checkpoint-b <path>       Optional Model B AdmiralNet checkpoint (.pt) for head mixing",
                 "  --head-mix <spec>           5-gene head-mix spec S-B-K-M-F (e.g. 'A-B-B-B-AB', default: A-A-A-A-AB)",

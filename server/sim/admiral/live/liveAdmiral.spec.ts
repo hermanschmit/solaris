@@ -1990,5 +1990,280 @@ describe("Live Diplomatic Admiral stack", () => {
                 "SaveWaypoints 'Beta' [CLEAR] (peace_cancel_orbiting)",
             );
         });
+
+        it("supports mode: override (wipes manual & looped carriers and research pins, preserves gift and [H]/MANUAL carriers)", async () => {
+            // 1. Notes parser accepts mode: override
+            const notes = parseNotesDirectives(
+                "# === AI ===\nmode: override\n# === END AI ===",
+            );
+            expect(notes.ok).toBeTrue();
+            expect(notes.directives.mode).toBe("override");
+
+            // 2. Carrier pin override behavior
+            const { engine, executor } = createShadowEngine();
+            engine.seed(81);
+            const game = await engine.createGame(
+                engine.loadSettings("standard"),
+            );
+            game.state.tick = 12;
+            const me = game.galaxy.players[0];
+            const myId = me._id.toString();
+            const myStars = game.galaxy.stars.filter(
+                (s) => s.ownedByPlayerId?.toString() === myId,
+            );
+            const s0 = myStars[0];
+            const otherStar = game.galaxy.stars.find(
+                (s) => s._id.toString() !== s0._id.toString(),
+            )!;
+            const thirdStar = game.galaxy.stars.find(
+                (s) =>
+                    s._id.toString() !== s0._id.toString() &&
+                    s._id.toString() !== otherStar._id.toString(),
+            )!;
+
+            const cManualOrbit = {
+                _id: new mongoose.Types.ObjectId(),
+                ownedByPlayerId: me._id,
+                name: "ManualOrbit",
+                orbiting: s0._id,
+                ships: 10,
+                location: { ...s0.location },
+                locationNext: { ...s0.location },
+                waypointsLooped: true,
+                isGift: false,
+                waypoints: [
+                    {
+                        _id: new mongoose.Types.ObjectId(),
+                        source: s0._id,
+                        destination: otherStar._id,
+                        action: "nothing",
+                        actionShips: 0,
+                        delayTicks: 4,
+                    },
+                ],
+            } as any;
+            const cLoopedInFlight = {
+                _id: new mongoose.Types.ObjectId(),
+                ownedByPlayerId: me._id,
+                name: "LoopedInFlight",
+                orbiting: null,
+                ships: 8,
+                location: {
+                    x: (s0.location.x + otherStar.location.x) / 2,
+                    y: (s0.location.y + otherStar.location.y) / 2,
+                },
+                locationNext: { ...otherStar.location },
+                waypointsLooped: true,
+                isGift: false,
+                waypoints: [
+                    {
+                        _id: new mongoose.Types.ObjectId(),
+                        source: s0._id,
+                        destination: otherStar._id,
+                        action: "nothing",
+                        actionShips: 0,
+                        delayTicks: 0,
+                    },
+                    {
+                        _id: new mongoose.Types.ObjectId(),
+                        source: otherStar._id,
+                        destination: thirdStar._id,
+                        action: "nothing",
+                        actionShips: 0,
+                        delayTicks: 0,
+                    },
+                ],
+            } as any;
+            const cHumanPrefix = {
+                _id: new mongoose.Types.ObjectId(),
+                ownedByPlayerId: me._id,
+                name: "[H] Scout",
+                orbiting: s0._id,
+                ships: 5,
+                location: { ...s0.location },
+                locationNext: { ...s0.location },
+                waypointsLooped: true,
+                isGift: false,
+                waypoints: [
+                    {
+                        _id: new mongoose.Types.ObjectId(),
+                        source: s0._id,
+                        destination: otherStar._id,
+                        action: "nothing",
+                        actionShips: 0,
+                        delayTicks: 2,
+                    },
+                ],
+            } as any;
+            const cManualPrefix = {
+                _id: new mongoose.Types.ObjectId(),
+                ownedByPlayerId: me._id,
+                name: "MANUAL Ferry",
+                orbiting: s0._id,
+                ships: 5,
+                location: { ...s0.location },
+                locationNext: { ...s0.location },
+                waypointsLooped: true,
+                isGift: false,
+                waypoints: [
+                    {
+                        _id: new mongoose.Types.ObjectId(),
+                        source: s0._id,
+                        destination: otherStar._id,
+                        action: "nothing",
+                        actionShips: 0,
+                        delayTicks: 2,
+                    },
+                ],
+            } as any;
+            const cGift = {
+                _id: new mongoose.Types.ObjectId(),
+                ownedByPlayerId: me._id,
+                name: "GiftShip",
+                orbiting: s0._id,
+                ships: 5,
+                location: { ...s0.location },
+                locationNext: { ...s0.location },
+                waypointsLooped: false,
+                isGift: true,
+                waypoints: [],
+            } as any;
+
+            game.galaxy.carriers = [
+                cManualOrbit,
+                cLoopedInFlight,
+                cHumanPrefix,
+                cManualPrefix,
+                cGift,
+            ];
+
+            const human = createEmptyHumanState();
+            human.humanPinnedCarriers[cManualOrbit._id.toString()] = {
+                carrierId: cManualOrbit._id.toString(),
+                reason: "gui_modified",
+                pinnedAtTick: 10,
+                idleGraceRemaining: 2,
+            };
+            human.humanResearchPin = {
+                tech: "scanning",
+                targetLevel: 3,
+                pinnedAtTick: 10,
+            };
+
+            const overrideIds = new Set<string>();
+            const pinned = updateCarrierPins({
+                ownCarriers: game.galaxy.carriers,
+                human,
+                tick: 12,
+                lastProcessedTick: 11,
+                overrideManual: true,
+                outOverrideCarrierIds: overrideIds,
+            });
+
+            expect(pinned.has(cHumanPrefix._id.toString())).toBeTrue();
+            expect(pinned.has(cManualPrefix._id.toString())).toBeTrue();
+            expect(pinned.has(cGift._id.toString())).toBeTrue();
+            expect(pinned.has(cManualOrbit._id.toString())).toBeFalse();
+            expect(pinned.has(cLoopedInFlight._id.toString())).toBeFalse();
+
+            expect(overrideIds.has(cManualOrbit._id.toString())).toBeTrue();
+            expect(overrideIds.has(cLoopedInFlight._id.toString())).toBeTrue();
+            expect(overrideIds.has(cHumanPrefix._id.toString())).toBeFalse();
+            expect(overrideIds.has(cManualPrefix._id.toString())).toBeFalse();
+            expect(overrideIds.has(cGift._id.toString())).toBeFalse();
+
+            // 3. Research pin is cleared in override mode
+            const technologies = Object.keys(me.research);
+            me.researchingNow = "scanning";
+            const diplomacy = buildDiplomaticPolicy({
+                myPlayerId: myId,
+                players: game.galaxy.players,
+                diplomaticStatuses: [],
+                tick: 12,
+            });
+            const maskPlan = computeResearchMasks({
+                engine,
+                game,
+                me,
+                technologies,
+                diplomacy,
+            });
+            const resCoord = coordinateResearch({
+                engine,
+                game,
+                me,
+                technologies,
+                human,
+                maskPlan,
+                receivedTechs: [],
+                policyChoice: "weapons",
+                isCycleStart: true,
+                overrideManual: true,
+            });
+            expect(human.humanResearchPin).toBeNull();
+            expect(resCoord.humanPinned).toBeFalse();
+            expect(resCoord.desiredNow).toBe("weapons");
+
+            // 4. Shadow command recorder wipes manual/looped carriers & keeps [H]/MANUAL intact
+            const mem = new SeatMemory(game.galaxy.stars.length);
+            mem.update(engine, game, me);
+            const view = {
+                stars: new Uint8Array(game.galaxy.stars.length).fill(1),
+                carriers: new Set(game.galaxy.carriers),
+                carrierShips: new Set(game.galaxy.carriers),
+            } as any;
+            const plan = await recordShadowTickActions({
+                engine,
+                executor,
+                shadowGame: game,
+                mySeatIndex: 0,
+                seatMemory: mem,
+                view,
+                decision: {
+                    attackDesire: new Array(game.galaxy.stars.length).fill(0),
+                },
+                researchActions: resCoord.actions,
+                diplomacy,
+                pinnedCarrierIds: pinned,
+                overrideCarrierIds: overrideIds,
+                cashReserveCredits: 1000,
+                scheduledActionCredits: 0,
+            });
+
+            // Looped in-flight carrier must emit SaveWaypoints with looped: false and truncated to 1 hop
+            const inflightAct = plan.actions.find(
+                (a) =>
+                    a.type === "SaveWaypoints" &&
+                    a.carrierId === cLoopedInFlight._id.toString(),
+            ) as any;
+            expect(inflightAct).toBeDefined();
+            expect(inflightAct.looped).toBeFalse();
+            expect(inflightAct.waypoints.length).toBe(1);
+
+            // Orbiting manual looped carrier must emit SaveWaypoints with looped: false
+            const orbitAct = plan.actions.find(
+                (a) =>
+                    a.type === "SaveWaypoints" &&
+                    a.carrierId === cManualOrbit._id.toString(),
+            ) as any;
+            expect(orbitAct).toBeDefined();
+            expect(orbitAct.looped).toBeFalse();
+
+            // [H], MANUAL, and Gift carriers must never be touched
+            for (const protectedId of [
+                cHumanPrefix._id.toString(),
+                cManualPrefix._id.toString(),
+                cGift._id.toString(),
+            ]) {
+                expect(
+                    plan.actions.some(
+                        (a) =>
+                            (a.type === "SaveWaypoints" ||
+                                a.type === "TransferShips") &&
+                            a.carrierId === protectedId,
+                    ),
+                ).toBeFalse();
+            }
+        });
     });
 });

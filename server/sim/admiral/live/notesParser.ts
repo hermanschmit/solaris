@@ -14,6 +14,7 @@ const VALID_MODES = new Set<OperatingMode>([
     "advisor",
     "approval",
     "autonomous",
+    "override",
 ]);
 const VALID_TECHS = new Set<string>(RESEARCH_TYPES_NOT_RANDOM);
 
@@ -234,7 +235,7 @@ export function parseNotesDirectives(
                 const v = unquote(rawVal).toLowerCase() as OperatingMode;
                 if (!VALID_MODES.has(v)) {
                     warnings.push(
-                        `Invalid mode '${rawVal}' in AI Notes (expected paused | advisor | approval | autonomous).`,
+                        `Invalid mode '${rawVal}' in AI Notes (expected paused | advisor | approval | autonomous | override).`,
                     );
                     fatalError = true;
                 } else {

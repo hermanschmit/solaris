@@ -516,6 +516,7 @@ export class LiveAdmiralDaemon {
                 tick,
                 lastProcessedTick: tick,
                 graceTicks: this.config.carrierGraceTicks,
+                overrideManual: effectiveMode === "override",
             });
 
             const cancelActions = buildPeaceCancellationActions({
@@ -535,7 +536,8 @@ export class LiveAdmiralDaemon {
 
             if (
                 cancelActions.length > 0 &&
-                effectiveMode === "autonomous" &&
+                (effectiveMode === "autonomous" ||
+                    effectiveMode === "override") &&
                 !galaxy.state.locked
             ) {
                 const dispatchedSet = new Set(
@@ -675,12 +677,14 @@ export class LiveAdmiralDaemon {
                 expectTech,
                 isCycleStart: false,
                 forceReevaluate: true,
+                overrideManual: effectiveMode === "override",
                 onAlert: (a) => this.emitAlert(a),
             });
 
             if (
                 resCoord.actions.length > 0 &&
-                effectiveMode === "autonomous" &&
+                (effectiveMode === "autonomous" ||
+                    effectiveMode === "override") &&
                 !galaxy.state.locked
             ) {
                 const dispatchedSet = new Set(
@@ -823,15 +827,19 @@ export class LiveAdmiralDaemon {
         });
 
         // 4. Shared-seat carrier pin detection (`humanPinnedCarriers`).
+        const overrideManual = effectiveMode === "override";
         const ownCarriers = hyd.shadowGame.galaxy.carriers.filter(
             (c) => c.ownedByPlayerId?.toString() === this.myPlayerId,
         );
+        const overrideCarrierIds = new Set<string>();
         const pinnedCarrierIds = updateCarrierPins({
             ownCarriers,
             human: this.persisted.human,
             tick,
             lastProcessedTick: this.persisted.lastProcessedTick,
             graceTicks: this.config.carrierGraceTicks,
+            overrideManual,
+            outOverrideCarrierIds: overrideCarrierIds,
         });
 
         // If `mode: paused`, persist updated SeatMemory/tech levels and stop cleanly!
@@ -970,6 +978,7 @@ export class LiveAdmiralDaemon {
             policyChoice: chosenDecision.research ?? null,
             expectTech,
             isCycleStart,
+            overrideManual,
             onAlert: recordAlert,
         });
 
@@ -991,6 +1000,7 @@ export class LiveAdmiralDaemon {
             researchActions: resCoord.actions,
             diplomacy,
             pinnedCarrierIds,
+            overrideCarrierIds: overrideManual ? overrideCarrierIds : undefined,
             cashReserveCredits: cashReserve,
             scheduledActionCredits: scheduledReserve,
             allowEmergencyDefenseReserveDip:
@@ -1004,9 +1014,9 @@ export class LiveAdmiralDaemon {
             recordAlert(a);
         }
 
-        // 9. Handle Operating Mode (`advisor` | `approval` | `autonomous`).
+        // 9. Handle Operating Mode (`advisor` | `approval` | `autonomous` | `override`).
         let shouldDispatch = false;
-        if (effectiveMode === "autonomous") {
+        if (effectiveMode === "autonomous" || effectiveMode === "override") {
             shouldDispatch = true;
         } else if (
             effectiveMode === "approval" &&

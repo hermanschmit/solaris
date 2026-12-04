@@ -1,6 +1,7 @@
 import { InfrastructureType } from "../../../services/types/Star";
 
-export type OperatingMode = "paused" | "advisor" | "approval" | "autonomous";
+export type OperatingMode =
+    "paused" | "advisor" | "approval" | "autonomous" | "override";
 
 export type DiplomaticTier = "ALLIED" | "PROTECTED" | "HOSTILE";
 

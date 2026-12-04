@@ -77,6 +77,7 @@ export async function recordShadowTickActions(params: {
     researchActions: LiveAction[];
     diplomacy: DiplomaticPolicy;
     pinnedCarrierIds: ReadonlySet<string>;
+    overrideCarrierIds?: ReadonlySet<string>;
     cashReserveCredits: number;
     scheduledActionCredits: number;
     allowEmergencyDefenseReserveDip?: boolean;
@@ -185,6 +186,7 @@ export async function recordShadowTickActions(params: {
             ships: number;
             orbiting: string | null;
             waypointsHash: string;
+            looped: boolean;
             specialistId: number | null;
         }
     >();
@@ -195,9 +197,30 @@ export async function recordShadowTickActions(params: {
             ships: Number(c.ships ?? 0),
             orbiting: c.orbiting ? c.orbiting.toString() : null,
             waypointsHash: hashWaypoints(wps),
+            looped: Boolean(c.waypointsLooped),
             specialistId:
                 c.specialistId != null ? Number(c.specialistId) : null,
         });
+    }
+
+    // In `mode: override`, wipe manual/looped carrier plans on the shadow game
+    // AFTER snapshotting `beforeCarriers` (so `SaveWaypoints` diffs emit cleanly)
+    // and BEFORE `TacticalExecutor.executeTick` runs (so freed orbiting carriers
+    // and ships are fully re-pooled and re-routed from scratch).
+    if (params.overrideCarrierIds && params.overrideCarrierIds.size > 0) {
+        for (const c of shadowGame.galaxy.carriers) {
+            if (c.ownedByPlayerId?.toString() !== myId) continue;
+            const cid = c._id.toString();
+            if (pinnedCarrierIds.has(cid) || c.isGift) continue;
+            if (!params.overrideCarrierIds.has(cid)) continue;
+            c.waypointsLooped = false;
+            if (c.orbiting != null) {
+                c.waypoints = [];
+            } else if (c.waypoints && c.waypoints.length > 1) {
+                c.waypoints = [c.waypoints[0]];
+                c.waypoints[0].delayTicks = 0;
+            }
+        }
     }
 
     // Stage 2a: Star Specialist hires (validated against bans, visibility value & specialist reserve).
@@ -585,7 +608,10 @@ export async function recordShadowTickActions(params: {
                     isDefense: wps[0]?.action === "dropAll",
                 });
             }
-        } else if (afterHash !== before.waypointsHash) {
+        } else if (
+            afterHash !== before.waypointsHash ||
+            Boolean(c.waypointsLooped) !== before.looped
+        ) {
             saveWaypointActions.push({
                 type: "SaveWaypoints",
                 carrierId: cid,
