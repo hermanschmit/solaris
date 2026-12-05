@@ -70,6 +70,8 @@ SEARCH_SPACE: dict[str, tuple[str, float, float, float]] = {
     "rivalKnockoutBonus": ("float", 0.0, 1.2, 0.0),
     "frontierFurthestFirstBonus": ("float", 0.0, 1.0, 0.0),
     "voronoiBorderGuardScale": ("float", 0.0, 0.8, 0.0),
+    "specialistsTechMinScience": ("int", 0, 55, 0),
+    "specialistsTechTargetLevel": ("int", 0, 8, 0),
 }
 
 
@@ -255,7 +257,7 @@ def run_optuna(evaluator: MirrorEvaluator, trials: int, seed: int) -> None:
     import optuna
 
     optuna.logging.set_verbosity(optuna.logging.WARNING)
-    sampler = optuna.samplers.TPESampler(seed=seed)
+    sampler = optuna.samplers.TPESampler(seed=seed, multivariate=True, n_startup_trials=8)
     study = optuna.create_study(direction="maximize", sampler=sampler)
     init_trial = {
         k: (int(v) if isinstance(v, bool) else v)

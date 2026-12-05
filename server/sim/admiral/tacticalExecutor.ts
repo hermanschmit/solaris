@@ -147,6 +147,8 @@ export interface TacticalExecutorConfig {
     rivalKnockoutBonus: number;
     frontierFurthestFirstBonus: number;
     voronoiBorderGuardScale: number;
+    specialistsTechMinScience: number;
+    specialistsTechTargetLevel: number;
 }
 
 export const DEFAULT_TACTICAL_EXECUTOR_CONFIG: TacticalExecutorConfig = {
@@ -179,6 +181,8 @@ export const DEFAULT_TACTICAL_EXECUTOR_CONFIG: TacticalExecutorConfig = {
     rivalKnockoutBonus: 0,
     frontierFurthestFirstBonus: 0,
     voronoiBorderGuardScale: 0,
+    specialistsTechMinScience: 0,
+    specialistsTechTargetLevel: 0,
 };
 
 export interface TacticalExecutionOptions {
@@ -561,6 +565,42 @@ export class TacticalExecutor {
                 turnJumps > 1
                     ? ticksToPayout <= turnJumps
                     : cycleRem === prodTicks - 1;
+
+            // Optional contextual late-game Specialists tech policy (BACKLOG #3, exact no-op when 0).
+            if (
+                isFirstTick &&
+                this.cfg.specialistsTechMinScience > 0 &&
+                this.cfg.specialistsTechTargetLevel > 0 &&
+                (player.research.specialists?.level ?? 1) <
+                    this.cfg.specialistsTechTargetLevel &&
+                Math.min(
+                    player.research.weapons?.level ?? 1,
+                    player.research.manufacturing?.level ?? 1,
+                ) >= 6 &&
+                this.container.technologyService.isTechnologyResearchable(
+                    game,
+                    "specialists" as any,
+                )
+            ) {
+                let totalSci = 0;
+                for (const s of stars) {
+                    if (s.ownedByPlayerId?.toString() === pid) {
+                        totalSci += s.infrastructure?.science ?? 0;
+                    }
+                }
+                let maxEnemyWep = 0;
+                for (const op of game.galaxy.players) {
+                    if (op._id.toString() === pid || op.defeated) continue;
+                    const w = op.research?.weapons?.level ?? 1;
+                    if (w > maxEnemyWep) maxEnemyWep = w;
+                }
+                if (
+                    totalSci >= this.cfg.specialistsTechMinScience &&
+                    (player.research.weapons?.level ?? 1) >= maxEnemyWep
+                ) {
+                    player.researchingNow = "specialists" as any;
+                }
+            }
 
             // 1. Pool ships on idle orbiting own carriers back onto their stars so
             //    garrison/attack/defense allocation sees one unified ship pool.
