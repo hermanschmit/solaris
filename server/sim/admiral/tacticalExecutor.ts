@@ -138,6 +138,25 @@ export interface TacticalExecutorConfig {
     // Combat & border deterrence
     borderGuardCap: number;
     borderGuardFrac: number;
+
+    // Ship-count targets on own stars (defaults reproduce the original literals)
+    // Baseline garrison on hostile-border stars: min(cap, ceil(frac * enemy ships in range)).
+    garrisonBaseCap: number;
+    garrisonBaseFrac: number;
+    // Logistics fill target on front stars: base + strikeFrac * strike ships + desireShips * max attackDesire.
+    logisticsFillBase: number;
+    logisticsFillStrikeFrac: number;
+    logisticsFillDesireShips: number;
+    // Fill target on advance perimeter hubs.
+    logisticsHubWant: number;
+    // Interior star without an idle carrier ships only once it holds max(min, ceil(prodFrac * production per cycle)).
+    logisticsStockpileMin: number;
+    logisticsStockpileProdFrac: number;
+    // EMA weight on the newest front-star fill target (1 = no smoothing).
+    logisticsFillEmaAlpha: number;
+    // Invasion launchers keep at least this fraction of their logistics fill target (0 = off),
+    // so invasions stop draining border stars below what logistics is refilling them to.
+    invasionKeepFillFrac: number;
 }
 
 export const DEFAULT_TACTICAL_EXECUTOR_CONFIG: TacticalExecutorConfig = {
@@ -163,6 +182,17 @@ export const DEFAULT_TACTICAL_EXECUTOR_CONFIG: TacticalExecutorConfig = {
 
     borderGuardCap: 22,
     borderGuardFrac: 0.15,
+
+    garrisonBaseCap: 40,
+    garrisonBaseFrac: 0.2,
+    logisticsFillBase: 20,
+    logisticsFillStrikeFrac: 0.65,
+    logisticsFillDesireShips: 25,
+    logisticsHubWant: 40,
+    logisticsStockpileMin: 8,
+    logisticsStockpileProdFrac: 0.7,
+    logisticsFillEmaAlpha: 1.0,
+    invasionKeepFillFrac: 0,
 };
 
 export interface TacticalExecutionOptions {
@@ -190,6 +220,17 @@ export class TacticalExecutor {
     private cfg: TacticalExecutorConfig = DEFAULT_TACTICAL_EXECUTOR_CONFIG;
     private activeBlockedEdges?: Set<string>;
     private activeContestedStars?: Set<number>;
+    // Per-tick cache of border fill targets (and their EMA state) per player.
+    private fillCache = new WeakMap<
+        Player,
+        {
+            tick: number;
+            want: Float32Array;
+            isFrontSink: Uint8Array;
+            ema: Map<number, number>;
+        }
+    >();
+    private activeFillWant?: Float32Array;
 
     constructor(container: DependencyContainer) {
         this.container = container;
@@ -723,8 +764,8 @@ export class TacticalExecutor {
                 nearbyEnemyShipsAt[i] = nearbyEnemyShips;
                 if (hostileBorder[i]) {
                     baselineGarrison[i] = Math.min(
-                        40,
-                        Math.ceil(nearbyEnemyShips * 0.2),
+                        this.cfg.garrisonBaseCap,
+                        Math.ceil(nearbyEnemyShips * this.cfg.garrisonBaseFrac),
                     );
                 }
                 if (nearbyDeterShips > 0) {
@@ -1126,6 +1167,22 @@ export class TacticalExecutor {
 
                 // 5. Hybrid Invasions: Multi-Star Synchronized Time-on-Target (ToT)
                 //    strikes + Single-Armada Multi-Hop Warp-Gate strikes.
+                this.activeFillWant =
+                    this.cfg.invasionKeepFillFrac > 0
+                        ? this._borderFillWant(
+                              game,
+                              player,
+                              ownStarIndices,
+                              doomedStars,
+                              garrisonTarget,
+                              hostileBorder,
+                              nearbyEnemyShipsAt,
+                              distMatrix,
+                              hsDist,
+                              enemyRangeByPid,
+                              decision,
+                          ).want
+                        : undefined;
                 ownCarrierCount = await this._executeCoordinatedInvasions(
                     game,
                     player,
@@ -1180,6 +1237,7 @@ export class TacticalExecutor {
             this.cfg = prevCfg;
             this.activeBlockedEdges = prevBlocked;
             this.activeContestedStars = prevContested;
+            this.activeFillWant = undefined;
         }
     }
 
@@ -3826,6 +3884,13 @@ export class TacticalExecutor {
                         Math.ceil(otherEnemyShips * this.cfg.borderGuardFrac),
                     );
                 }
+                if (this.activeFillWant) {
+                    guard = Math.max(
+                        guard,
+                        this.activeFillWant[l.src] *
+                            this.cfg.invasionKeepFillFrac,
+                    );
+                }
                 const reserve = Math.max(lockedShips[l.src], guard);
                 const surplus = this._availableShipsAt(
                     stars[l.src],
@@ -4274,6 +4339,117 @@ export class TacticalExecutor {
         return { waypoints: wps, sweptIndices };
     }
 
+    // Logistics fill target per own star (garrisonTarget, raised on front stars and
+    // advance perimeter hubs), computed once per tick and cached so invasions and
+    // logistics see the same numbers and the optional EMA advances once per tick.
+    private _borderFillWant(
+        game: Game,
+        player: Player,
+        ownStarIndices: number[],
+        doomedStars: Set<number>,
+        garrisonTarget: Float32Array,
+        hostileBorder: Uint8Array,
+        nearbyEnemyShipsAt: Float32Array,
+        distMatrix: Float64Array,
+        hsDist: number,
+        enemyRangeByPid: Map<string, number>,
+        decision: AdmiralDecision,
+    ): { want: Float32Array; isFrontSink: Uint8Array } {
+        const tick = game.state.tick;
+        const cached = this.fillCache.get(player);
+        if (cached && cached.tick === tick) {
+            return { want: cached.want, isFrontSink: cached.isFrontSink };
+        }
+        const stars = game.galaxy.stars;
+        const S = stars.length;
+
+        // Compute distance from every own star to the nearest enemy star so
+        // front-facing perimeter stars ("advance hubs" with no own neighbor
+        // closer to an enemy) stage ships forward even before range contact.
+        const minEnemyDist = new Float32Array(S).fill(Infinity);
+        let anyEnemy = false;
+        for (const u of ownStarIndices) {
+            for (let t = 0; t < S; t++) {
+                if (!this._isEnemy(game, player, stars[t].ownedByPlayerId))
+                    continue;
+                anyEnemy = true;
+                const d = distMatrix[u * S + t];
+                if (d < minEnemyDist[u]) minEnemyDist[u] = d;
+            }
+        }
+
+        const isFrontSink = new Uint8Array(S);
+        const wantOut = new Float32Array(S);
+        const alpha = this.cfg.logisticsFillEmaAlpha;
+        const ema = cached?.ema ?? new Map<number, number>();
+        for (const u of ownStarIndices) {
+            if (doomedStars.has(u)) continue;
+            let want = garrisonTarget[u];
+
+            if (hostileBorder[u] || minEnemyDist[u] <= hsDist) {
+                isFrontSink[u] = 1;
+                let maxDesire = 0;
+                let strikeShips = nearbyEnemyShipsAt[u];
+                for (let t = 0; t < S; t++) {
+                    const eOwner = stars[t].ownedByPlayerId;
+                    if (!this._isEnemy(game, player, eOwner)) continue;
+                    const eRange = enemyRangeByPid.get(eOwner!.toString()) ?? 0;
+                    const reach = Math.max(hsDist, eRange);
+                    if (distMatrix[u * S + t] <= reach) {
+                        const d = decision.attackDesire?.[t] ?? 1.0;
+                        if (d > maxDesire) maxDesire = d;
+                        if (distMatrix[u * S + t] > eRange) {
+                            strikeShips += stars[t].ships ?? 0;
+                        }
+                    }
+                }
+                let fill =
+                    this.cfg.logisticsFillBase +
+                    strikeShips * this.cfg.logisticsFillStrikeFrac +
+                    this.cfg.logisticsFillDesireShips * maxDesire;
+                if (alpha < 1) {
+                    const prev = ema.get(u);
+                    if (prev !== undefined) {
+                        fill = alpha * fill + (1 - alpha) * prev;
+                    }
+                    ema.set(u, fill);
+                }
+                want = Math.max(want, fill);
+            } else if (anyEnemy && Number.isFinite(minEnemyDist[u])) {
+                // Advance perimeter hub: no 1-hop safe own neighbor sits closer to the enemy.
+                let hasCloserOwnNeighbor = false;
+                for (const v of ownStarIndices) {
+                    if (v === u || doomedStars.has(v)) continue;
+                    if (
+                        distMatrix[u * S + v] <= hsDist &&
+                        minEnemyDist[v] < minEnemyDist[u] - 0.5
+                    ) {
+                        hasCloserOwnNeighbor = true;
+                        break;
+                    }
+                }
+                if (!hasCloserOwnNeighbor) {
+                    isFrontSink[u] = 1;
+                    want = Math.max(want, this.cfg.logisticsHubWant);
+                }
+            }
+            wantOut[u] = want;
+        }
+        if (alpha < 1) {
+            for (const u of Array.from(ema.keys())) {
+                if (!isFrontSink[u]) ema.delete(u);
+            }
+        }
+        this.fillCache.set(player, {
+            tick,
+            want: wantOut,
+            isFrontSink,
+            ema,
+        });
+        return { want: wantOut, isFrontSink };
+
+    }
+
     // Routes surplus ships from interior stars along shortest tick-cost paths
     // (using Warp Gates & Wormholes) toward frontier stars that are below their
     // `garrisonTarget` or staging for enemy fronts, while strictly protecting
@@ -4302,67 +4478,26 @@ export class TacticalExecutor {
         const stars = game.galaxy.stars;
         const S = stars.length;
 
-        // Compute distance from every own star to the nearest enemy star so
-        // front-facing perimeter stars ("advance hubs" with no own neighbor
-        // closer to an enemy) stage ships forward even before range contact.
-        const minEnemyDist = new Float32Array(S).fill(Infinity);
-        let anyEnemy = false;
-        for (const u of ownStarIndices) {
-            for (let t = 0; t < S; t++) {
-                if (!this._isEnemy(game, player, stars[t].ownedByPlayerId))
-                    continue;
-                anyEnemy = true;
-                const d = distMatrix[u * S + t];
-                if (d < minEnemyDist[u]) minEnemyDist[u] = d;
-            }
-        }
-
-        const isFrontSink = new Uint8Array(S);
+        const { want: fillWant, isFrontSink } = this._borderFillWant(
+            game,
+            player,
+            ownStarIndices,
+            doomedStars,
+            garrisonTarget,
+            hostileBorder,
+            nearbyEnemyShipsAt,
+            distMatrix,
+            hsDist,
+            enemyRangeByPid,
+            decision,
+        );
         const demand = new Float32Array(S);
         for (const u of ownStarIndices) {
             if (doomedStars.has(u)) continue;
             const current =
                 Math.floor(stars[u].shipsActual ?? stars[u].ships ?? 0) +
                 (committedTargets.get(u) ?? 0);
-            let want = garrisonTarget[u];
-
-            if (hostileBorder[u] || minEnemyDist[u] <= hsDist) {
-                isFrontSink[u] = 1;
-                let maxDesire = 0;
-                let strikeShips = nearbyEnemyShipsAt[u];
-                for (let t = 0; t < S; t++) {
-                    const eOwner = stars[t].ownedByPlayerId;
-                    if (!this._isEnemy(game, player, eOwner)) continue;
-                    const eRange = enemyRangeByPid.get(eOwner!.toString()) ?? 0;
-                    const reach = Math.max(hsDist, eRange);
-                    if (distMatrix[u * S + t] <= reach) {
-                        const d = decision.attackDesire?.[t] ?? 1.0;
-                        if (d > maxDesire) maxDesire = d;
-                        if (distMatrix[u * S + t] > eRange) {
-                            strikeShips += stars[t].ships ?? 0;
-                        }
-                    }
-                }
-                want = Math.max(want, 20 + strikeShips * 0.65 + 25 * maxDesire);
-            } else if (anyEnemy && Number.isFinite(minEnemyDist[u])) {
-                // Advance perimeter hub: no 1-hop safe own neighbor sits closer to the enemy.
-                let hasCloserOwnNeighbor = false;
-                for (const v of ownStarIndices) {
-                    if (v === u || doomedStars.has(v)) continue;
-                    if (
-                        distMatrix[u * S + v] <= hsDist &&
-                        minEnemyDist[v] < minEnemyDist[u] - 0.5
-                    ) {
-                        hasCloserOwnNeighbor = true;
-                        break;
-                    }
-                }
-                if (!hasCloserOwnNeighbor) {
-                    isFrontSink[u] = 1;
-                    want = Math.max(want, 40);
-                }
-            }
-            demand[u] = Math.max(0, want - current);
+            demand[u] = Math.max(0, fillWant[u] - current);
         }
 
         const sinks = ownStarIndices.filter(
@@ -4385,7 +4520,10 @@ export class TacticalExecutor {
             if (!hasIdle) {
                 if (busyLogisticsStars.has(u)) continue;
                 const prodCycle = this._starShipsPerCycle(game, stars[u]);
-                const minBuyStockpile = Math.max(8, Math.ceil(prodCycle * 0.7));
+                const minBuyStockpile = Math.max(
+                    this.cfg.logisticsStockpileMin,
+                    Math.ceil(prodCycle * this.cfg.logisticsStockpileProdFrac),
+                );
                 if (surplus < minBuyStockpile) continue;
             } else if (surplus < 4) {
                 continue;

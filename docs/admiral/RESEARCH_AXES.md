@@ -73,6 +73,16 @@ Because `backbone` (~1.27M params) is already compact and `.sbd`-pretrained whil
 
 ---
 
+## Axis 8 — Per-Star Ship-Balance Head + Transport Solver (`admiral_net.py`, `tacticalExecutor.ts`)
+
+Motivation and measurements: [`LOGISTICS_AUDIT.md`](./LOGISTICS_AUDIT.md). Mid-game repositioning is already within ~4–8% of min-cost routing per cycle. The cost is in churn instead: ~19 launches per seat per cycle, 44–53% of ships in flight, and only ~25% of destination stars repeated from one cycle to the next. The border reserve is also defined three inconsistent ways (baseline garrison, logistics fill target, invasion guard), so logistics fills border stars and invasions drain them.
+
+1. **Expose the hard-coded targets first (cheap, tunable via Axis 2).** Today only the invasion guard (`borderGuardCap`, `borderGuardFrac`) is in `TacticalExecutorConfig`. The baseline garrison (`min(40, 0.2 × enemy ships in range)`), the logistics fill target (`20 + 0.65 × strike + 25 × attackDesire`, advance hubs 40) and the source stockpile floor (`max(8, 0.7 × production)`) are literals in `executeTick` / `_executeLogistics`. Add them as config fields with today's values as defaults (exact no-op), plus an optional unified-reserve flag that makes logistics fill and invasions drain toward the same number, and an optional EMA on the fill target. Register them in `tune_tactical_executor.py`.
+2. **`garrison` head.** Add a masked per-own-star head (same pattern as `frontier`) that outputs log-share residuals of mobile ships. Decode it as `softmax(prior_logits + residual) × total ships` into the existing, already-honoured `AdmiralDecision.garrisonTarget`. Zero-init it so the prior reproduces step 1's heuristic targets. Shares, not counts, so the head works from 10 to 50,000 ships. Gate it with Axis 6's zero-head ablation.
+3. **Transport solver behind a config flag.** Each cycle, solve min-cost transport (or a time-expanded min-cost flow over the next 20–40 ticks) from current and inbound ships to the target, with defence and invasion staging as deadline demands at higher priority. Hold the target fixed for the cycle, add a deadband (ignore deviations under ~15%), and round flows into launches with a per-carrier fixed cost. Judge it with the audit metrics (launches/cycle, share in flight, sink Jaccard, LP ratio) as well as placement and win rate.
+
+---
+
 ## Axis 7 — Additional Directions & Notes
 
 *(Add further research hypotheses, domain heuristics, or constraints below.)*
