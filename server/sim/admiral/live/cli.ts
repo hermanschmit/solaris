@@ -69,7 +69,8 @@ async function main() {
                 "Options:",
                 "  --game <id>                 Solaris game ID (required)",
                 "  --api <url>                 API base URL (default: $SOLARIS_API or https://api.solaris.games)",
-                "  --mode <mode>               paused | advisor | approval | autonomous (default: advisor)",
+                "  --mode <mode>               paused | advisor | approval | autonomous | override (default: advisor)",
+                "  --auto-ready                Auto-ready turns in turn-based games (autonomous/override only)",
                 "  --checkpoint <path>         Model A AdmiralNet checkpoint (.pt); uses iter-0 priors if omitted",
                 "  --checkpoint-b <path>       Optional Model B AdmiralNet checkpoint (.pt) for head mixing",
                 "  --head-mix <spec>           5-gene head-mix spec S-B-K-M-F (e.g. 'A-B-B-B-AB', default: A-A-A-A-AB)",
@@ -104,6 +105,7 @@ async function main() {
         password: process.env.SOLARIS_PASSWORD,
         cookie: process.env.SOLARIS_COOKIE,
         mode,
+        autoReady: Boolean(args["auto-ready"]),
         cashReserveCredits: Number(args["cash-reserve"] ?? 100),
         specialistReserveTokens: Number(args["specialist-reserve"] ?? 0),
         allowEmergencySpecialistDip:
@@ -150,7 +152,8 @@ async function main() {
         onCycleReport: args.once
             ? undefined
             : (summary) => {
-                  const hdr = `[Tick ${summary.tick}][${summary.mode}] Planned=${summary.plannedActions.length} Dispatched=${summary.dispatchedCount}`;
+                  const readyTag = summary.autoReadied ? " [READY]" : "";
+                  const hdr = `[Tick ${summary.tick}][${summary.mode}] Planned=${summary.plannedActions.length} Dispatched=${summary.dispatchedCount}${readyTag}`;
                   console.log(hdr);
                   if (
                       summary.mode === "advisor" ||
@@ -190,8 +193,9 @@ async function main() {
 
     if (args.once) {
         const report = await daemon.runOnce("cli_once");
+        const readyTag = report.autoReadied ? " [READY]" : "";
         console.log(
-            `[Tick ${report.tick}][${report.mode}] Planned=${report.plannedActions.length} Dispatched=${report.dispatchedCount}`,
+            `[Tick ${report.tick}][${report.mode}] Planned=${report.plannedActions.length} Dispatched=${report.dispatchedCount}${readyTag}`,
         );
         for (const a of report.plannedActions) {
             console.log(`  - ${formatLiveAction(a, report.tick)}`);

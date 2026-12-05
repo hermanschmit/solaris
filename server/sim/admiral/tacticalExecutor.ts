@@ -531,8 +531,20 @@ export class TacticalExecutor {
             }
 
             const prodTicks = game.settings.galaxy.productionTicks;
-            const isFirstTick = game.state.tick % prodTicks === 1;
-            const isLastTick = game.state.tick % prodTicks === prodTicks - 1;
+            const isTurnBased =
+                game.settings.gameTime?.gameType === "turnBased";
+            const turnJumps = isTurnBased
+                ? Math.max(1, Number(game.settings.gameTime?.turnJumps ?? 1))
+                : 1;
+            const cycleRem = game.state.tick % prodTicks;
+            const ticksToPayout =
+                cycleRem === 0 ? prodTicks : prodTicks - cycleRem;
+            const isFirstTick =
+                turnJumps > 1 ? cycleRem < turnJumps : cycleRem === 1;
+            const isLastTick =
+                turnJumps > 1
+                    ? ticksToPayout <= turnJumps
+                    : cycleRem === prodTicks - 1;
 
             // 1. Pool ships on idle orbiting own carriers back onto their stars so
             //    garrison/attack/defense allocation sees one unified ship pool.
@@ -1074,7 +1086,7 @@ export class TacticalExecutor {
                 //   `isFirstTick` from `normSplit[2]` so `normSplit[4]` (`carrierCash`)
                 //   is 100% liquid for carrier surges whenever the policy wants them!
                 const upgradeReserve =
-                    game.state.tick % prodTicks === 0
+                    turnJumps === 1 && game.state.tick % prodTicks === 0
                         ? Math.floor(
                               (player.credits ?? 0) *
                                   Math.min(

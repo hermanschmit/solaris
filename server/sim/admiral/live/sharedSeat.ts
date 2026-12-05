@@ -152,9 +152,12 @@ export function updateCarrierPins(params: {
     tick: number;
     lastProcessedTick: number;
     graceTicks?: number;
+    overrideManual?: boolean;
+    outOverrideCarrierIds?: Set<string>;
 }): Set<string> {
     const { ownCarriers, human, tick, lastProcessedTick } = params;
     const graceTicks = Math.max(1, params.graceTicks ?? 2);
+    const overrideManual = Boolean(params.overrideManual);
     const hasPriorBaseline = lastProcessedTick >= 0;
     const tickAdvanced = lastProcessedTick >= 0 && tick > lastProcessedTick;
     const ticksElapsed =
@@ -173,11 +176,42 @@ export function updateCarrierPins(params: {
 
         let pinReason: PinnedCarrierState["reason"] | null = null;
         if (isGift) pinReason = "gift";
-        else if (isLooped) pinReason = "looped";
         else if (isManualPrefix) pinReason = "manual_prefix";
+        else if (!overrideManual && isLooped) pinReason = "looped";
 
         const existingPin = human.humanPinnedCarriers[cid];
         const aiSnap = human.aiCommittedCarriers[cid];
+
+        if (overrideManual && !pinReason) {
+            // In `mode: override`, keep ONLY `gift` and `[H]`/`MANUAL` carriers pinned.
+            // Any looped, previously human-pinned, GUI-created, GUI-modified, or
+            // pre-existing unowned-by-AI waypoints/loops are flagged for wipe & replanning.
+            const wasManualPin =
+                existingPin != null &&
+                existingPin.reason !== "gift" &&
+                existingPin.reason !== "manual_prefix";
+            if (wasManualPin) {
+                delete human.humanPinnedCarriers[cid];
+            }
+            const needsOverrideWipe =
+                isLooped ||
+                wasManualPin ||
+                (!hasPriorBaseline && hasWaypoints) ||
+                (hasPriorBaseline &&
+                    (!aiSnap ||
+                        !isNaturalProgressionOfAiCommit(
+                            aiSnap,
+                            c,
+                            ticksElapsed,
+                        )));
+            if (needsOverrideWipe) {
+                params.outOverrideCarrierIds?.add(cid);
+                delete human.aiCommittedCarriers[cid];
+            } else if (!hasPriorBaseline && !aiSnap) {
+                human.aiCommittedCarriers[cid] = snapshotCarrier(c, tick);
+            }
+            continue;
+        }
 
         if (!pinReason && !existingPin) {
             if (!hasPriorBaseline) {

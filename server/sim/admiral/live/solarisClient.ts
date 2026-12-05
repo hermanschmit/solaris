@@ -487,6 +487,15 @@ export class SolarisLiveClient {
         );
     }
 
+    async readyTurn(gameId: string, idempotencyKey?: string): Promise<any> {
+        return this.request(
+            "PUT",
+            `/api/game/${gameId}/ready`,
+            {},
+            idempotencyKey,
+        );
+    }
+
     // ---- Real-Time Socket.IO Subscription ----
 
     connectSocket(gameId: string, playerId: string): Promise<void> {

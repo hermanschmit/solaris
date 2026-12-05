@@ -47,6 +47,7 @@ export interface CycleExecutionReport {
     plannedActions: LiveAction[];
     dispatchedCount: number;
     abortedOnConflict: boolean;
+    autoReadied?: boolean;
     replanTriggered: boolean;
     alerts: LiveAlert[];
     diplomacy: DiplomaticPolicy;
@@ -516,6 +517,7 @@ export class LiveAdmiralDaemon {
                 tick,
                 lastProcessedTick: tick,
                 graceTicks: this.config.carrierGraceTicks,
+                overrideManual: effectiveMode === "override",
             });
 
             const cancelActions = buildPeaceCancellationActions({
@@ -535,7 +537,8 @@ export class LiveAdmiralDaemon {
 
             if (
                 cancelActions.length > 0 &&
-                effectiveMode === "autonomous" &&
+                (effectiveMode === "autonomous" ||
+                    effectiveMode === "override") &&
                 !galaxy.state.locked
             ) {
                 const dispatchedSet = new Set(
@@ -675,12 +678,14 @@ export class LiveAdmiralDaemon {
                 expectTech,
                 isCycleStart: false,
                 forceReevaluate: true,
+                overrideManual: effectiveMode === "override",
                 onAlert: (a) => this.emitAlert(a),
             });
 
             if (
                 resCoord.actions.length > 0 &&
-                effectiveMode === "autonomous" &&
+                (effectiveMode === "autonomous" ||
+                    effectiveMode === "override") &&
                 !galaxy.state.locked
             ) {
                 const dispatchedSet = new Set(
@@ -823,15 +828,19 @@ export class LiveAdmiralDaemon {
         });
 
         // 4. Shared-seat carrier pin detection (`humanPinnedCarriers`).
+        const overrideManual = effectiveMode === "override";
         const ownCarriers = hyd.shadowGame.galaxy.carriers.filter(
             (c) => c.ownedByPlayerId?.toString() === this.myPlayerId,
         );
+        const overrideCarrierIds = new Set<string>();
         const pinnedCarrierIds = updateCarrierPins({
             ownCarriers,
             human: this.persisted.human,
             tick,
             lastProcessedTick: this.persisted.lastProcessedTick,
             graceTicks: this.config.carrierGraceTicks,
+            overrideManual,
+            outOverrideCarrierIds: overrideCarrierIds,
         });
 
         // If `mode: paused`, persist updated SeatMemory/tech levels and stop cleanly!
@@ -910,7 +919,18 @@ export class LiveAdmiralDaemon {
         }
 
         const prodTicks = hyd.shadowGame.settings.galaxy.productionTicks || 20;
-        const isCycleStart = tick % prodTicks === 1;
+        const isTurnBased =
+            hyd.shadowGame.settings.gameTime?.gameType === "turnBased";
+        const turnJumps = isTurnBased
+            ? Math.max(
+                  1,
+                  Number(hyd.shadowGame.settings.gameTime?.turnJumps ?? 1),
+              )
+            : 1;
+        const isCycleStart =
+            turnJumps > 1
+                ? tick % prodTicks < turnJumps
+                : tick % prodTicks === 1;
         const allBannedStarSpecs = [
             ...(hyd.shadowGame.settings.specialGalaxy.specialistBans?.star ??
                 []),
@@ -970,6 +990,7 @@ export class LiveAdmiralDaemon {
             policyChoice: chosenDecision.research ?? null,
             expectTech,
             isCycleStart,
+            overrideManual,
             onAlert: recordAlert,
         });
 
@@ -991,6 +1012,7 @@ export class LiveAdmiralDaemon {
             researchActions: resCoord.actions,
             diplomacy,
             pinnedCarrierIds,
+            overrideCarrierIds: overrideManual ? overrideCarrierIds : undefined,
             cashReserveCredits: cashReserve,
             scheduledActionCredits: scheduledReserve,
             allowEmergencyDefenseReserveDip:
@@ -1004,9 +1026,9 @@ export class LiveAdmiralDaemon {
             recordAlert(a);
         }
 
-        // 9. Handle Operating Mode (`advisor` | `approval` | `autonomous`).
+        // 9. Handle Operating Mode (`advisor` | `approval` | `autonomous` | `override`).
         let shouldDispatch = false;
-        if (effectiveMode === "autonomous") {
+        if (effectiveMode === "autonomous" || effectiveMode === "override") {
             shouldDispatch = true;
         } else if (
             effectiveMode === "approval" &&
@@ -1019,6 +1041,8 @@ export class LiveAdmiralDaemon {
 
         let dispatchedCount = 0;
         let abortedOnConflict = false;
+        let deferredByDeadline = false;
+        let autoReadied = false;
         let remapped = new Map<string, string>();
         let conflictError: string | undefined;
 
@@ -1049,6 +1073,7 @@ export class LiveAdmiralDaemon {
             });
             dispatchedCount = batchRes.dispatchedCount;
             abortedOnConflict = batchRes.abortedOnConflict;
+            deferredByDeadline = batchRes.deferredByDeadline;
             conflictError = batchRes.conflictError;
             remapped = batchRes.remappedCarrierIds;
 
@@ -1073,6 +1098,54 @@ export class LiveAdmiralDaemon {
                     human: this.persisted.human,
                     tick,
                 });
+            }
+        }
+
+        // Optional Turn-Based Auto-Ready (`auto_ready: true` / `--auto-ready`):
+        // - Only fires in `autonomous` or `override` mode on active turn-based games
+        //   after clean dispatch (no conflict / deadline deferral).
+        // - In `autonomous` (hybrid) mode, skips auto-readying if an `urgent` alert
+        //   was emitted this tick so the human can react/negotiate first.
+        // - In `override` (fire-and-forget) mode, clicks Ready even on urgent alerts.
+        const autoReady =
+            directives.autoReady ?? this.config.autoReady ?? false;
+        if (
+            autoReady &&
+            isTurnBased &&
+            (effectiveMode === "autonomous" || effectiveMode === "override") &&
+            !abortedOnConflict &&
+            !deferredByDeadline &&
+            !galaxy.state.locked &&
+            !galaxy.state.paused &&
+            Boolean(galaxy.state.startDate) &&
+            !galaxy.state.endDate &&
+            !hyd.myPlayer.ready
+        ) {
+            const hasUrgentAlert = cycleAlerts.some(
+                (a) => a.severity === "urgent",
+            );
+            if (effectiveMode === "autonomous" && hasUrgentAlert) {
+                recordAlert({
+                    timestamp: new Date().toISOString(),
+                    tick,
+                    severity: "info",
+                    code: "AUTO_READY_SKIPPED",
+                    message:
+                        "Skipped auto-ready in autonomous mode due to an urgent alert this tick (switch to mode: override for fire-and-forget).",
+                });
+            } else {
+                const readyKey = `${this.config.gameId}-t${tick}-ready`;
+                if (
+                    !this.persisted.human.dispatchedIdempotencyKeys.includes(
+                        readyKey,
+                    )
+                ) {
+                    await this.client.readyTurn(this.config.gameId, readyKey);
+                    this.persisted.human.dispatchedIdempotencyKeys.push(
+                        readyKey,
+                    );
+                    autoReadied = true;
+                }
             }
         }
 
@@ -1110,6 +1183,7 @@ export class LiveAdmiralDaemon {
             plannedActions: recorded.actions,
             dispatchedCount,
             abortedOnConflict,
+            autoReadied,
             replanTriggered: false,
             alerts: cycleAlerts,
             diplomacy,

@@ -248,6 +248,7 @@ export function coordinateResearch(params: {
     expectTech?: string[];
     isCycleStart: boolean;
     forceReevaluate?: boolean;
+    overrideManual?: boolean;
     onAlert?: (alert: LiveAlert) => void;
 }): ResearchCoordinationResult {
     const { engine, game, me, technologies, human, maskPlan, receivedTechs } =
@@ -320,7 +321,9 @@ export function coordinateResearch(params: {
         prevAiNowLeveledUp &&
         (expectedNextQueue.includes(curNow) || expectedNextQueue.length === 0);
 
-    if (isNaturalQueueAdvance) {
+    if (params.overrideManual) {
+        human.humanResearchPin = null;
+    } else if (isNaturalQueueAdvance) {
         // Sync baseline so subsequent read-only/advisor ticks don't misclassify
         // this natural queue advancement as a manual GUI click.
         human.lastAiResearch.now = curNow;

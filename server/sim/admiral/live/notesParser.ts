@@ -14,6 +14,7 @@ const VALID_MODES = new Set<OperatingMode>([
     "advisor",
     "approval",
     "autonomous",
+    "override",
 ]);
 const VALID_TECHS = new Set<string>(RESEARCH_TYPES_NOT_RANDOM);
 
@@ -234,7 +235,7 @@ export function parseNotesDirectives(
                 const v = unquote(rawVal).toLowerCase() as OperatingMode;
                 if (!VALID_MODES.has(v)) {
                     warnings.push(
-                        `Invalid mode '${rawVal}' in AI Notes (expected paused | advisor | approval | autonomous).`,
+                        `Invalid mode '${rawVal}' in AI Notes (expected paused | advisor | approval | autonomous | override).`,
                     );
                     fatalError = true;
                 } else {
@@ -334,6 +335,26 @@ export function parseNotesDirectives(
                     fatalError = true;
                 } else {
                     parsed.neutralBorder = mapped;
+                }
+                break;
+            }
+            case "auto_ready":
+            case "autoready": {
+                const v = unquote(rawVal).toLowerCase();
+                if (v === "true" || v === "yes" || v === "on" || v === "1") {
+                    parsed.autoReady = true;
+                } else if (
+                    v === "false" ||
+                    v === "no" ||
+                    v === "off" ||
+                    v === "0"
+                ) {
+                    parsed.autoReady = false;
+                } else {
+                    warnings.push(
+                        `Invalid auto_ready '${rawVal}' in AI Notes (expected true | false).`,
+                    );
+                    fatalError = true;
                 }
                 break;
             }
