@@ -109,3 +109,23 @@ python3 sim/admiral/eval/analyze_invasions.py "/tmp/la/net/*.jsonl"
 ```
 
 Raw logs from this run are in the project folder (`notes/logistics-audit/runs.tgz`). Caveats: the harness attributes ships to the phase that launched them, and a carrier that passes several stars in one tick is credited at the last one. The "target taken within 3 cycles" check only looks at ownership at cycle boundaries.
+## Follow-up: how noisy is the border target? (5 Dec)
+
+Recorded with `AUDIT_WANT=1`. On every tick this re-derives `_executeLogistics`' fill target for each border star from the arguments it is given. Data: 4 AdmiralNet games (758 border stars, 74k border-star ticks) and 2 executor-only games (fog on).
+
+| | net | std |
+|---|---|---|
+| Median tick-to-tick change in want | 0.4% | 0% |
+| Ticks where want moves >10% / >25% | 9% / 3% | 12% / 7% |
+| Median / p90 distance from a 20-tick EMA | 7% / 28% | 3% / 48% |
+| Sink on/off switches per 100 border-star ticks: raw / EMA5 / EMA20 | 1.9 / 1.7 / 1.5 | 2.4 / 1.8 / 1.5 |
+| Border star loses >50% of its ships in one tick, per 100 ticks | 1.7 | 1.3 |
+| Share of want from the 25 × desire term (median) | 18% | 38% |
+
+The target is mostly steady, with occasional big jumps. The jumps happen when an enemy fleet comes into reach or out of view, or a nearby star changes hands. A 20-tick average would cut sink on/off switching by about 20–35%. Border stars being drained in a single tick (invasion launches) happens about as often as a switch. So averaging helps a little, but most of the churn comes from the fill-then-drain conflict and from the border itself moving. Caveat: these are untrained heads. A trained net that re-scores `attackDesire` more sharply each cycle would add jumps at cycle boundaries; today the median change at a boundary is 0.2%.
+
+## Follow-up: what "optimal" means here
+
+It is not NP-hard, because the problem is deliberately narrow. For each window: take the net change in ships per own star that the executor actually produced. Then find the cheapest flow that produces the same change, with cost = ships × shortest-path travel ticks. That is the classic transportation problem, a linear program solved exactly (HiGHS via scipy). Its constraint matrix is totally unimodular, so with integer supplies there is an integer optimum. Runtime is milliseconds for 60 stars.
+
+What it leaves out is exactly what makes the real thing hard: a fixed cost per carrier launched (fixed-charge transportation is NP-hard), carriers picking up at several stars on one route (`collectAll`, a pickup-and-delivery routing problem), arrival deadlines and ships produced while carriers are in flight. So the number is a **lower bound on ship-ticks for the same net effect**, not a better plan that could actually be executed. A practical executor would solve the LP (or a time-expanded min-cost flow, still polynomial), then round it into launches with simple rules. It does not need to solve the NP-hard version exactly.

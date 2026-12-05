@@ -89,6 +89,44 @@ export function attachAudit(env: AdmiralEnv) {
     wrapPhase("_evacuateStar", "evacuate");
     wrapPhase("_rerouteCarriersAfterWarpGate", "reroute");
 
+    // Optional: re-derive the logistics fill target ("want") of every border sink each tick,
+    // with the same formula as _executeLogistics, from the arguments it receives.
+    if (process.env.AUDIT_WANT === "1") {
+        const origLog = exec._executeLogistics;
+        exec._executeLogistics = async (...a: any[]) => {
+            const [g, player, ownIdx, doomed, , garrisonTarget, hostileBorder, nearby, committed, , , , distMatrix, hsDist, enemyRange, decision] = a;
+            const stars = g.galaxy.stars;
+            const S = stars.length;
+            const minEnemyDist = new Float32Array(S).fill(Infinity);
+            for (const u of ownIdx) for (let t = 0; t < S; t++) {
+                if (!exec._isEnemy(g, player, stars[t].ownedByPlayerId)) continue;
+                const d = distMatrix[u * S + t];
+                if (d < minEnemyDist[u]) minEnemyDist[u] = d;
+            }
+            for (const u of ownIdx) {
+                if (doomed.has(u)) continue;
+                if (!(hostileBorder[u] || minEnemyDist[u] <= hsDist)) continue;
+                let maxDesire = 0;
+                let strike = nearby[u];
+                for (let t = 0; t < S; t++) {
+                    const eOwner = stars[t].ownedByPlayerId;
+                    if (!exec._isEnemy(g, player, eOwner)) continue;
+                    const eRange = enemyRange.get(eOwner!.toString()) ?? 0;
+                    if (distMatrix[u * S + t] <= Math.max(hsDist, eRange)) {
+                        const d = decision.attackDesire?.[t] ?? 1.0;
+                        if (d > maxDesire) maxDesire = d;
+                        if (distMatrix[u * S + t] > eRange) strike += stars[t].ships ?? 0;
+                    }
+                }
+                const want = Math.max(garrisonTarget[u], 20 + strike * 0.65 + 25 * maxDesire);
+                const current = Math.floor(stars[u].shipsActual ?? stars[u].ships ?? 0) + (committed.get(u) ?? 0);
+                emit({ type: "want", seat: curSeat, tick: g.state.tick, star: u, want: Math.round(want),
+                    current, strike: Math.round(strike), desire: Math.round(maxDesire * 100) / 100 });
+            }
+            return origLog(...a);
+        };
+    }
+
     const origLaunch = exec._launchShips.bind(exec);
     exec._launchShips = async (g: any, player: any, srcIdx: number, shipsToSend: number, waypoints: any[], ...rest: any[]) => {
         const r = await origLaunch(g, player, srcIdx, shipsToSend, waypoints, ...rest);
