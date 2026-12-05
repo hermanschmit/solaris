@@ -1,0 +1,35 @@
+# Admiral 72-Hour Autonomous Optimization Campaign Log
+
+- **Server:** `root@45.63.75.134` (Vultr VX1, 32 dedicated AMD EPYC vCPUs, 125 GiB RAM, `/dev/shm/admiral_work` 63 GiB tmpfs)
+- **Branch:** `admiral-72h-campaign` (branched from `origin/sim-engine` at `8b8115d5e`)
+- **Start:** `START_EPOCH=1796496479` (`2026-12-05T18:47:59Z`) | **Final Consolidation Cutoff (Hour 65):** `1796730479` | **Hard Deadline (Hour 72):** `1796755679`
+- **Primary Objective:** Mirror-paired (`--swap-seats`) against frozen static `v1` baseline (`runA_ema490.pt` + `--opponent-baseline v1`): minimize `admiral_mean_place` / maximize `place_advantage`; within `|Δ place| <= 0.10`, rank strictly by higher **Win Rate** (`team win % = 3 * per-seat win %`).
+- **Held-Out Validation Budget (`950000`–`950059`, 120 games):** **1 / 5 used** (Anchor #1).
+
+---
+
+## Phase 0 — Anchor Scoreboard (`940000`–`940039`, 40 Pairs = 80 Games vs. Static `v1` `runA_ema490.pt`)
+
+| Candidate | Type | Commit | Seed Bank | Mean Place | Opp MeanPl | PlAdv (`±SE`) | Per-Seat Win% | Team Win% | Opp Team Win% | Top-3% | Status |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `runA_ema490.pt` | Single | `8b8115d5e` | `940000`–`940039` | 4.325 | 4.325 | `+0.000 ± 0.000` | 16.7% | 50.0% | 50.0% | 48.8% | **ANCHOR** |
+| `runB_ema700.pt` | Single | `8b8115d5e` | `940000`–`940039` | 4.267 | 4.162 | `-0.104 ± 0.122` | 15.4% | 46.2% | 53.8% | 46.7% | Baseline |
+| `distill_ABBB_A.pt` | Single | `8b8115d5e` | `940000`–`940039` | 4.263 | 4.254 | `-0.008 ± 0.103` | 14.2% | 42.5% | 57.5% | 48.8% | Baseline |
+| `distill_BAAA_AB.pt` | Single | `8b8115d5e` | `940000`–`940039` | 4.292 | 4.271 | `-0.021 ± 0.107` | 16.7% | 50.0% | 50.0% | 48.3% | Baseline |
+| `runC_ema200.pt` | Single | `8b8115d5e` | `940000`–`940039` | 4.421 | 4.112 | `-0.308 ± 0.111` | 13.3% | 40.0% | 60.0% | 46.2% | Baseline |
+| `mix_ABBB_A` (`A+B`) | Hybrid | `8b8115d5e` | `940000`–`940039` | 4.312 | 4.246 | `-0.067 ± 0.117` | 17.1% | 51.2% | 48.8% | 46.2% | Tested |
+| `mix_ABBB_AB` (`A+B`) | Hybrid | `8b8115d5e` | `940000`–`940039` | 4.333 | 4.283 | `-0.050 ± 0.093` | 16.2% | 48.8% | 51.2% | 47.5% | Tested |
+| **`mix_BAAA_AB` (`B-A-A-A-AB`)** | Hybrid | `8b8115d5e` | `940000`–`940039` | 4.267 | 4.383 | **`+0.117 ± 0.104`** | **18.3%** | **55.0%** | 45.0% | 49.6% | **KEPT (Lex #1)** |
+| **`mix_CAAA_AC` (`C-A-A-A-AC`)** | Hybrid | `8b8115d5e` | `940000`–`940039` | **4.188** | 4.350 | **`+0.162 ± 0.089`** | 15.0% | 45.0% | 55.0% | **51.2%** | **KEPT (PlAdv #1)** |
+| `mix_CAAC_AC` (`C-A-A-C-AC`) | Hybrid | `8b8115d5e` | `940000`–`940039` | 4.333 | 4.296 | `-0.037 ± 0.105` | 17.1% | 51.2% | 48.8% | 48.3% | Discarded |
+| `mix_C_on_ABBB_A` | Hybrid | `8b8115d5e` | `940000`–`940039` | 4.362 | 4.138 | `-0.225 ± 0.138` | 14.2% | 42.5% | 57.5% | 45.8% | Discarded |
+
+### Held-Out Validation Bank (`950000`–`950059`, 60 Pairs = 120 Games vs. Static `v1` `runA_ema490.pt`)
+
+| Eval # | Candidate | Config | Mean Place | Opp MeanPl | PlAdv (`±SE`) | Per-Seat Win% | Team Win% | Top-3% | Notes |
+| :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **1/5** | `runA_ema490.pt` | `DEFAULT` | 4.233 | 4.233 | `+0.000 ± 0.000` | 16.7% | 50.0% | 49.2% | Starting single-backbone anchor (`17.4 games/min` @ 28w) |
+
+### Key Phase 0 Takeaways
+1. **Run A's `B-K-M` (Budget, Knobs, Macro) is the anchor:** Every variant that replaced Run A's `budget_head` or `macro` drifted negative (`-0.037` to `-0.308`), confirming `EXPERIMENTS_AND_LESSONS.md` Trap #6.
+2. **Spatial + Fog mixing (`S` + `F`) gives strong immediate lift:** `mix_CAAA_AC` jumped `+0.470` over pure `runC_ema200` to `+0.162 ± 0.089` (`+1.82σ`), and `mix_BAAA_AB` hit `55.0%` team win rate (`+0.117 ± 0.104`). Both are prime distillation targets after we tune `TacticalExecutorConfig`.

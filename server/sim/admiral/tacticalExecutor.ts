@@ -33,6 +33,7 @@ import { DependencyContainer } from "../../services/types/DependencyContainer";
 
 const SPEC_LIEUTENANT = 2; // +1 weapons, -1 hyperspace (cost 2)
 const SPEC_COLONEL = 3; // +2 weapons, -1 hyperspace, x0.75 speed (cost 3)
+const SPEC_SMUGGLER = 5; // x2 speed, -1 weapons, -1 hyperspace (cost 5)
 const SPEC_EXPLORER = 6; // +3 hyperspace, x1.5 speed, -3 weapons (cost 3)
 const SPEC_INFILTRATOR = 9; // -1 enemy weapons, no range/speed penalty (cost 3)
 const SPEC_PATHFINDER = 14; // +1 hyperspace, 0 weapons penalty (cost 1)
@@ -138,6 +139,14 @@ export interface TacticalExecutorConfig {
     // Combat & border deterrence
     borderGuardCap: number;
     borderGuardFrac: number;
+
+    // Axis 1 additive upgrades (exact no-op defaults: false / 0)
+    stripNegativeWeaponCarriers: boolean;
+    smugglerFerryMinShips: number;
+    smugglerFerryMinEta: number;
+    rivalKnockoutBonus: number;
+    frontierFurthestFirstBonus: number;
+    voronoiBorderGuardScale: number;
 }
 
 export const DEFAULT_TACTICAL_EXECUTOR_CONFIG: TacticalExecutorConfig = {
@@ -163,6 +172,13 @@ export const DEFAULT_TACTICAL_EXECUTOR_CONFIG: TacticalExecutorConfig = {
 
     borderGuardCap: 22,
     borderGuardFrac: 0.15,
+
+    stripNegativeWeaponCarriers: false,
+    smugglerFerryMinShips: 0,
+    smugglerFerryMinEta: 0,
+    rivalKnockoutBonus: 0,
+    frontierFurthestFirstBonus: 0,
+    voronoiBorderGuardScale: 0,
 };
 
 export interface TacticalExecutionOptions {
@@ -1629,7 +1645,46 @@ export class TacticalExecutor {
         }
         const star = game.galaxy.stars[srcIdx];
         const idle = idleCarriersAt.get(srcIdx);
-        let carrier: Carrier | undefined = idle?.shift();
+        let carrier: Carrier | undefined;
+        if (this.cfg.stripNegativeWeaponCarriers && idle && idle.length > 1) {
+            const lastDestId = waypoints[waypoints.length - 1].destination.toString();
+            const destStar = game.galaxy.stars.find(
+                (s) => s._id.toString() === lastDestId,
+            );
+            const isEnemyDest =
+                destStar != null &&
+                this._isEnemy(game, player, destStar.ownedByPlayerId);
+            if (isEnemyDest) {
+                const safeIdx = idle.findIndex((c) => {
+                    if (c.specialistId == null) return true;
+                    const spec = this.container.specialistService.getByIdCarrier(
+                        c.specialistId,
+                    );
+                    return Number(spec?.modifiers?.local?.weapons ?? 0) >= 0;
+                });
+                if (safeIdx >= 0) {
+                    carrier = idle.splice(safeIdx, 1)[0];
+                }
+            }
+        }
+        if (!carrier) {
+            carrier = idle?.shift();
+        }
+        if (
+            this.cfg.stripNegativeWeaponCarriers &&
+            carrier &&
+            carrier.specialistId != null
+        ) {
+            const spec = this.container.specialistService.getByIdCarrier(
+                carrier.specialistId,
+            );
+            if (Number(spec?.modifiers?.local?.weapons ?? 0) < 0) {
+                const lastWp = waypoints[waypoints.length - 1];
+                if (lastWp.action === "nothing") {
+                    lastWp.action = "dropAll";
+                }
+            }
+        }
 
         if (!carrier) {
             if (
@@ -2667,6 +2722,12 @@ export class TacticalExecutor {
                 if (ratio <= 1.15) frontierMult = this.cfg.frontierNearMult;
                 else if (ratio <= 1.5) frontierMult = this.cfg.frontierMidMult;
                 else if (ratio >= 2.2) frontierMult = this.cfg.backlinePenalty;
+                if (this.cfg.frontierFurthestFirstBonus > 0 && ratio <= 1.5) {
+                    frontierMult *=
+                        1 +
+                        this.cfg.frontierFurthestFirstBonus *
+                            Math.min(1.5, myMinDist / Math.max(1, hsDist));
+                }
             }
 
             // #4: Star-quality weighting — prioritize Binary Stars and high natural-resource
@@ -3026,7 +3087,11 @@ export class TacticalExecutor {
                             {
                                 source: stars[fromIdx]._id,
                                 destination: stars[bestTarget]._id,
-                                action: "nothing",
+                                action:
+                                    this.cfg.stripNegativeWeaponCarriers &&
+                                    car.specialistId === SPEC_EXPLORER
+                                        ? "dropAll"
+                                        : "nothing",
                                 actionShips: 0,
                                 delayTicks: 0,
                             },
@@ -3710,6 +3775,55 @@ export class TacticalExecutor {
         const baseMargin = decision.attackMargin ?? 3.2;
         const directTickCap = Math.min(maxAttackTicks, 26);
 
+        // Optional single-rival knockout concentration (exact no-op when 0).
+        const enemyStarCount = new Map<string, number>();
+        const committedByEnemy = new Map<string, number>();
+        let medianEnemyStars = 0;
+        if (this.cfg.rivalKnockoutBonus > 0) {
+            for (let i = 0; i < S; i++) {
+                const owner = stars[i].ownedByPlayerId;
+                if (!this._isEnemy(game, player, owner)) continue;
+                const k = owner!.toString();
+                enemyStarCount.set(k, (enemyStarCount.get(k) ?? 0) + 1);
+                const comm = committedTargets.get(i) ?? 0;
+                if (comm > 0) {
+                    committedByEnemy.set(k, (committedByEnemy.get(k) ?? 0) + comm);
+                }
+            }
+            const counts = Array.from(enemyStarCount.values()).sort((a, b) => a - b);
+            if (counts.length > 0) {
+                medianEnemyStars = counts[Math.floor(counts.length / 2)];
+            }
+        }
+
+        // Optional topology-aware border deterrence scaling (exact no-op when 0).
+        let borderGuardScale = 1.0;
+        if (this.cfg.voronoiBorderGuardScale > 0) {
+            const activeFronts = new Set<string>();
+            for (const u of ownStarIndices) {
+                for (let e = 0; e < S; e++) {
+                    const eOwner = stars[e].ownedByPlayerId;
+                    if (!this._isEnemy(game, player, eOwner)) continue;
+                    const ePid = eOwner!.toString();
+                    if (activeFronts.has(ePid)) continue;
+                    const eRange = enemyRangeByPid.get(ePid) ?? 0;
+                    if (distMatrix[u * S + e] <= Math.max(hsDist, eRange)) {
+                        activeFronts.add(ePid);
+                    }
+                }
+            }
+            const nFronts = activeFronts.size;
+            if (nFronts >= 3) {
+                borderGuardScale =
+                    1 + this.cfg.voronoiBorderGuardScale * Math.min(2, nFronts - 2);
+            } else if (nFronts <= 1) {
+                borderGuardScale = Math.max(
+                    0.4,
+                    1 - 0.5 * this.cfg.voronoiBorderGuardScale,
+                );
+            }
+        }
+
         const targets: {
             target: number;
             score: number;
@@ -3764,7 +3878,24 @@ export class TacticalExecutor {
             );
             if ((committedTargets.get(t) ?? 0) >= baseRequired) continue;
 
-            const value = this._starStrategicValue(stars[t]) * desire;
+            let value = this._starStrategicValue(stars[t]) * desire;
+            if (this.cfg.rivalKnockoutBonus > 0 && stars[t].ownedByPlayerId) {
+                const ePid = stars[t].ownedByPlayerId!.toString();
+                const eStars = enemyStarCount.get(ePid) ?? medianEnemyStars;
+                let bleed = 0;
+                if (medianEnemyStars > 0 && eStars <= medianEnemyStars * 0.75) {
+                    bleed += Math.min(
+                        1.0,
+                        (medianEnemyStars - eStars) / Math.max(1, medianEnemyStars),
+                    );
+                }
+                if ((committedByEnemy.get(ePid) ?? 0) > 0) {
+                    bleed += 0.5;
+                }
+                if (bleed > 0) {
+                    value *= 1 + this.cfg.rivalKnockoutBonus * Math.min(1.5, bleed);
+                }
+            }
             const costFactor = Math.max(5, baseRequired) * Math.sqrt(minEta);
             targets.push({
                 target: t,
@@ -3822,8 +3953,12 @@ export class TacticalExecutor {
                         }
                     }
                     guard = Math.min(
-                        this.cfg.borderGuardCap,
-                        Math.ceil(otherEnemyShips * this.cfg.borderGuardFrac),
+                        Math.round(this.cfg.borderGuardCap * borderGuardScale),
+                        Math.ceil(
+                            otherEnemyShips *
+                                this.cfg.borderGuardFrac *
+                                borderGuardScale,
+                        ),
                     );
                 }
                 const reserve = Math.max(lockedShips[l.src], guard);
@@ -4452,6 +4587,60 @@ export class TacticalExecutor {
                 busyLogisticsStars.add(src);
                 for (const m of sweptIndices) {
                     busyLogisticsStars.add(m);
+                }
+                if (
+                    this.cfg.smugglerFerryMinShips > 0 &&
+                    res.carrier &&
+                    res.carrier.specialistId == null &&
+                    decision.autoCarrierSpecialist !== false &&
+                    res.shipsSent >= this.cfg.smugglerFerryMinShips &&
+                    ownGraph.ticks[src * S + bestSink] >=
+                        this.cfg.smugglerFerryMinEta &&
+                    this._canAffordCarrierSpecialist(
+                        game,
+                        player,
+                        SPEC_SMUGGLER,
+                    )
+                ) {
+                    const reducedHsDist =
+                        this.container.distanceService.getHyperspaceDistance(
+                            game,
+                            Math.max(
+                                1,
+                                (player.research.hyperspace.level ?? 1) - 1,
+                            ),
+                        );
+                    let allHopsWithinReduced = true;
+                    for (const wp of waypoints) {
+                        const a = stars.findIndex(
+                            (s) => s._id.toString() === wp.source.toString(),
+                        );
+                        const b = stars.findIndex(
+                            (s) =>
+                                s._id.toString() === wp.destination.toString(),
+                        );
+                        if (
+                            a < 0 ||
+                            b < 0 ||
+                            distMatrix[a * S + b] > reducedHsDist
+                        ) {
+                            allHopsWithinReduced = false;
+                            break;
+                        }
+                    }
+                    if (allHopsWithinReduced) {
+                        try {
+                            await this.container.specialistHireService.hireCarrierSpecialist(
+                                game,
+                                player,
+                                res.carrier._id,
+                                SPEC_SMUGGLER,
+                                this.container.statisticsService,
+                            );
+                        } catch (e: any) {
+                            if (!(e instanceof ValidationError)) throw e;
+                        }
+                    }
                 }
             }
         }
