@@ -63,18 +63,79 @@ SEARCH_SPACE: dict[str, tuple[str, float, float, float]] = {
     # Combat & border deterrence
     "borderGuardCap": ("int", 8, 45, 22),
     "borderGuardFrac": ("float", 0.05, 0.35, 0.15),
+    # Ship-count targets on own stars (see docs/admiral/LOGISTICS_AUDIT.md)
+    "garrisonBaseCap": ("int", 15, 80, 40),
+    "garrisonBaseFrac": ("float", 0.05, 0.4, 0.2),
+    "logisticsFillBase": ("int", 0, 50, 20),
+    "logisticsFillStrikeFrac": ("float", 0.2, 1.2, 0.65),
+    "logisticsFillDesireShips": ("float", 0.0, 60.0, 25.0),
+    "logisticsHubWant": ("int", 0, 100, 40),
+    "logisticsStockpileMin": ("int", 2, 20, 8),
+    "logisticsStockpileProdFrac": ("float", 0.2, 1.5, 0.7),
+    "logisticsFillEmaAlpha": ("float", 0.05, 1.0, 1.0),
+    "invasionKeepFillFrac": ("float", 0.0, 1.0, 0.0),
 }
+
+# Named subsets for --params.
+PARAM_GROUPS = {
+    "ship_targets": [
+        "borderGuardCap",
+        "borderGuardFrac",
+        "garrisonBaseCap",
+        "garrisonBaseFrac",
+        "logisticsFillBase",
+        "logisticsFillStrikeFrac",
+        "logisticsFillDesireShips",
+        "logisticsHubWant",
+        "logisticsStockpileMin",
+        "logisticsStockpileProdFrac",
+        "logisticsFillEmaAlpha",
+        "invasionKeepFillFrac",
+    ],
+}
+
+# Parameters held at their defaults when --params narrows the search.
+FIXED: dict = {}
+
+
+def restrict_search_space(spec: str | None) -> None:
+    """Search only the named parameters (comma list and/or PARAM_GROUPS names)."""
+    global SEARCH_SPACE, FIXED
+    if not spec:
+        return
+    keys: list[str] = []
+    for tok in spec.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if tok in PARAM_GROUPS:
+            keys += PARAM_GROUPS[tok]
+        elif tok in SEARCH_SPACE:
+            keys.append(tok)
+        else:
+            raise SystemExit(f"unknown parameter or group: {tok}")
+    full = SEARCH_SPACE
+    FIXED = {
+        k: (int(v[3]) if v[0] == "int" else float(v[3]))
+        for k, v in full.items()
+        if k not in keys
+    }
+    SEARCH_SPACE = {k: full[k] for k in full if k in keys}
 
 
 def default_config() -> dict:
-    return {
-        k: (int(v[3]) if v[0] == "int" else float(v[3]))
-        for k, v in SEARCH_SPACE.items()
-    }
+    out = dict(FIXED)
+    out.update(
+        {
+            k: (int(v[3]) if v[0] == "int" else float(v[3]))
+            for k, v in SEARCH_SPACE.items()
+        }
+    )
+    return out
 
 
 def _round_config(raw: dict) -> dict:
-    out = {}
+    out = dict(FIXED)
     for k, (kind, lo, hi, _) in SEARCH_SPACE.items():
         val = float(raw[k])
         val = min(max(val, lo), hi)
@@ -325,7 +386,15 @@ def main() -> None:
     parser.add_argument("--max-ticks", type=int, default=3000)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out-dir", default="data/tuner_run")
+    parser.add_argument(
+        "--params",
+        default=None,
+        help="Search only these parameters (comma list, or a group: "
+        + ", ".join(PARAM_GROUPS)
+        + "); the rest stay at their defaults.",
+    )
     args = parser.parse_args()
+    restrict_search_space(args.params)
     if args.opponent_baseline == "none":
         args.opponent_baseline = None
 
