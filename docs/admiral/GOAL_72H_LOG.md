@@ -33,3 +33,33 @@
 ### Key Phase 0 Takeaways
 1. **Run A's `B-K-M` (Budget, Knobs, Macro) is the anchor:** Every variant that replaced Run A's `budget_head` or `macro` drifted negative (`-0.037` to `-0.308`), confirming `EXPERIMENTS_AND_LESSONS.md` Trap #6.
 2. **Spatial + Fog mixing (`S` + `F`) gives strong immediate lift:** `mix_CAAA_AC` jumped `+0.470` over pure `runC_ema200` to `+0.162 ± 0.089` (`+1.82σ`), and `mix_BAAA_AB` hit `55.0%` team win rate (`+0.117 ± 0.104`). Both are prime distillation targets after we tune `TacticalExecutorConfig`.
+
+---
+
+## Phase 1 — Stage 1A: Axis 6 Zero-Head Attribution Audit (`runA_ema490.pt`, `940000`–`940039`, 80 Mirror Games)
+
+| Ablated Head (Reverted to Domain Prior) | Mean Place | PlAdv vs Full `runA` (`±SE`) | Team Win% | Implied Neural Lift | Takeaway |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`budget`** | 4.392 | **`-0.171 ± 0.103`** | 50.0% | **`+0.171`** | **#1 crown-jewel head** — must anchor during PPO! |
+| **`spec`** | 4.383 | **`-0.121 ± 0.074`** | 48.8% | **`+0.121`** | **#2 high-value head (`+1.63σ`)** — do NOT prune! |
+| `frontier` | 4.346 | `-0.046 ± 0.069` | 53.8% | `+0.046` | Modest placement lift; trades slight win% |
+| `posture` | 4.325 | `+0.000 ± 0.000` | 50.0% | `0.000` | Inactive (exact prior) |
+| `target` | 4.325 | `+0.000 ± 0.000` | 50.0% | `0.000` | Inactive (exact prior) |
+| `research` | 4.325 | `+0.013 ± 0.072` | 50.0% | `-0.013` | Zero lift over prior — prime target for contextual `Specialists` tech override (`BACKLOG.md` #3) |
+| `knobs` | 4.312 | `+0.017 ± 0.115` | 48.8% | `-0.017` | Zero lift over prior |
+| `belief` | 4.312 | `+0.046 ± 0.102` | **56.2%** | `-0.046` | Prior conservation tracker slightly outperforms neural `belief_head` on win rate (`56.2%`) |
+
+---
+
+## Phase 1 — Stage 1B: Axis 1 Parameterized `TacticalExecutor` Screen (`runA_ema490.pt`, `940000`–`940039`, 80 Mirror Games)
+
+| Config Preset | Mean Place | Opp MeanPl | PlAdv (`±SE`) | Team Win% | Opp Team Win% | Status |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `axis1_strip.json` (`stripNegativeWeaponCarriers=true`) | 4.304 | 4.312 | `+0.008 ± 0.045` | 50.0% | 50.0% | Kept |
+| `axis1_smuggler.json` (`strip` + `smuggler 80/14`) | 4.304 | 4.312 | `+0.008 ± 0.045` | 50.0% | 50.0% | Needs `Specialists` tech |
+| `axis1_knockout.json` (`rivalKnockoutBonus=0.5`) | 4.317 | 4.279 | `-0.037 ± 0.089` | **55.0%** | 45.0% | High closing win% |
+| `axis1_frontier.json` (`frontierFurthestFirstBonus=0.45`) | 4.354 | 4.287 | `-0.067 ± 0.087` | 53.8% | 46.2% | High closing win% |
+| `axis1_voronoi.json` (`voronoiBorderGuardScale=0.35`) | 4.287 | 4.279 | `-0.008 ± 0.055` | 53.8% | 46.2% | Improved mean_pl & win% |
+| **`axis1_combo.json`** *(all 5 combined)* | **4.100** | 4.388 | **`+0.288 ± 0.088`** | **53.8%** | 46.2% | **KEPT (`+3.27σ` BREAKTHROUGH!)** |
+
+

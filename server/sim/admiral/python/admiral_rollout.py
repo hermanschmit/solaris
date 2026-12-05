@@ -176,6 +176,7 @@ def play_admiral_game(
     ai_configs: dict[int, dict] | None = None,
     cycle_only: bool = True,
     env: AdmiralEnv | None = None,
+    executor_config: dict | None = None,
 ) -> dict[str, np.ndarray]:
     """Play one training rollout game with the learner `AdmiralNet` in
     `learner_seats`, against any combination of frozen `Admiral` and frozen
@@ -247,6 +248,11 @@ def play_admiral_game(
             },
             ai_configs=presets.builtin_configs(all_agent_seats, ai_configs),
             cycle_only=bool(cycle_only),
+            executor_configs=(
+                {int(s): dict(executor_config) for s in learner_seats}
+                if executor_config
+                else None
+            ),
         )
         static = bd.Static(env.header())
         n_techs = len(static.techs)
@@ -699,7 +705,22 @@ def play_eval_game(
 
 
 def _rollout_worker(args):
-    if len(args) == 10:
+    executor_config = None
+    if len(args) == 11:
+        (
+            out_dir,
+            seed,
+            seats,
+            checkpoint,
+            max_ticks,
+            learner_seats,
+            opponents,
+            record_path,
+            ai_configs,
+            cycle_only,
+            executor_config,
+        ) = args
+    elif len(args) == 10:
         (
             out_dir,
             seed,
@@ -738,6 +759,7 @@ def _rollout_worker(args):
         record=record_path,
         ai_configs=ai_configs,
         cycle_only=cycle_only,
+        executor_config=executor_config,
     )
     tmp = str(path) + ".tmp.npz"
     np.savez(tmp, **arrays)
@@ -749,18 +771,34 @@ def _async_rollout_worker(args):
     """Continuous async rollout worker: loads `checkpoint` (typically
     `ckpt_latest.pt`, reloaded automatically whenever its mtime changes), plays
     one game, writes `<out_dir>/r<seed>.npz`, and returns metadata."""
-    (
-        out_dir,
-        seed,
-        seats,
-        checkpoint,
-        max_ticks,
-        learner_seats,
-        opponents,
-        record_path,
-        ai_configs,
-        cycle_only,
-    ) = args
+    executor_config = None
+    if len(args) == 11:
+        (
+            out_dir,
+            seed,
+            seats,
+            checkpoint,
+            max_ticks,
+            learner_seats,
+            opponents,
+            record_path,
+            ai_configs,
+            cycle_only,
+            executor_config,
+        ) = args
+    else:
+        (
+            out_dir,
+            seed,
+            seats,
+            checkpoint,
+            max_ticks,
+            learner_seats,
+            opponents,
+            record_path,
+            ai_configs,
+            cycle_only,
+        ) = args
     path = Path(out_dir) / f"r{seed}.npz"
     arrays = play_admiral_game(
         seed=seed,
@@ -772,6 +810,7 @@ def _async_rollout_worker(args):
         record=record_path,
         ai_configs=ai_configs,
         cycle_only=cycle_only,
+        executor_config=executor_config,
     )
     tmp = str(path) + ".tmp.npz"
     np.savez(tmp, **arrays)
