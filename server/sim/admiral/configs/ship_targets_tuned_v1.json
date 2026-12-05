@@ -1,0 +1,14 @@
+{
+  "borderGuardCap": 22,
+  "borderGuardFrac": 0.0698,
+  "garrisonBaseCap": 34,
+  "garrisonBaseFrac": 0.3684,
+  "logisticsFillBase": 10,
+  "logisticsFillStrikeFrac": 0.6521,
+  "logisticsFillDesireShips": 55.8724,
+  "logisticsHubWant": 2,
+  "logisticsStockpileMin": 13,
+  "logisticsStockpileProdFrac": 1.4352,
+  "logisticsFillEmaAlpha": 0.2688,
+  "invasionKeepFillFrac": 0.5485
+}

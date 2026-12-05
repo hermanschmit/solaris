@@ -129,3 +129,47 @@ The target is mostly steady, with occasional big jumps. The jumps happen when an
 It is not NP-hard, because the problem is deliberately narrow. For each window: take the net change in ships per own star that the executor actually produced. Then find the cheapest flow that produces the same change, with cost = ships × shortest-path travel ticks. That is the classic transportation problem, a linear program solved exactly (HiGHS via scipy). Its constraint matrix is totally unimodular, so with integer supplies there is an integer optimum. Runtime is milliseconds for 60 stars.
 
 What it leaves out is exactly what makes the real thing hard: a fixed cost per carrier launched (fixed-charge transportation is NP-hard), carriers picking up at several stars on one route (`collectAll`, a pickup-and-delivery routing problem), arrival deadlines and ships produced while carriers are in flight. So the number is a **lower bound on ship-ticks for the same net effect**, not a better plan that could actually be executed. A practical executor would solve the LP (or a time-expanded min-cost flow, still polynomial), then round it into launches with simple rules. It does not need to solve the NP-hard version exactly.
+
+## Follow-up: ship-count targets exposed and tuned (5 Dec)
+
+**What changed in the executor.** The hard-coded targets are now `TacticalExecutorConfig` fields. Their defaults are the old literals, so nothing changes unless a config is passed: three 400-tick standard games gave byte-identical audit logs before and after, and the 15 Admiral specs pass.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `garrisonBaseCap`, `garrisonBaseFrac` | 40, 0.2 | Baseline border garrison `min(cap, ceil(frac × enemy ships in range))` |
+| `logisticsFillBase`, `logisticsFillStrikeFrac`, `logisticsFillDesireShips` | 20, 0.65, 25 | Front-star fill target `base + frac × strike ships + desireShips × attackDesire` |
+| `logisticsHubWant` | 40 | Fill target on advance perimeter hubs |
+| `logisticsStockpileMin`, `logisticsStockpileProdFrac` | 8, 0.7 | An interior star without an idle carrier ships only once it holds `max(min, ceil(frac × production per cycle))` |
+| `logisticsFillEmaAlpha` | 1.0 (off) | EMA weight on the newest fill target |
+| `invasionKeepFillFrac` | 0 (off) | Invasion launchers keep at least this fraction of their fill target, so invasions stop draining border stars below what logistics refills them to |
+
+Fill targets are computed once per tick and shared by invasions and logistics. `tune_tactical_executor.py` has the new fields and a `--params` option (group `ship_targets`, which also includes `borderGuardCap`/`borderGuardFrac`) to search only those while holding the rest at defaults.
+
+**Tuning run.** Optuna TPE ran 16 trials. Each was 8 mirrored seed pairs (seeds 940000+), with promising trials extended to 16. The game was 10-player standard with a 600-tick limit. Learner and opponent were both untrained AdmiralNet; the opponent used the frozen v1 executor. No trained Admiral checkpoint was available in this environment. On the tuning seeds, defaults scored −0.21 places. All 15 other trials scored between +0.06 and +0.77; the best was trial 2, at +0.77 ± 0.22.
+
+**Held-out check** (16 new seed pairs from 950000, 32 games per variant, same seeds for every variant):
+
+| Variant | Place advantage vs v1 | Admiral mean place |
+|---|---|---|
+| Defaults | −0.01 ± 0.14 | 4.28 |
+| `invasionKeepFillFrac` 0.6 only | +0.27 ± 0.18 | 3.98 |
+| `logisticsFillEmaAlpha` 0.4 only | +0.04 ± 0.16 | 4.21 |
+| Both | +0.18 ± 0.23 | 4.05 |
+| **Best tuned** (`sim/admiral/configs/ship_targets_tuned_v1.json`) | **+0.46 ± 0.23** | 3.96 |
+
+The invasion floor (stop draining border stars) carries most of the gain. The fill-target EMA alone does nothing measurable, which matches the noise measurement above. The best tuned config's other changes push the same way: hub target 40 → 2, a higher garrison fraction, a larger stockpile before an interior star ships, a weaker invasion guard, and more weight on `attackDesire`. Win rate did not move (12.5% vs 13.5%), so the gain is in placement, not wins. At about 1.7 standard errors, it is suggestive but not settled.
+
+**Legibility with the tuned config** (logistics audit, the same 8 AdmiralNet games as section 2):
+
+| | Defaults | Tuned |
+|---|---|---|
+| Carrier launches per seat per cycle | 19.1 | 15.2 |
+| …of which invasions | 8.2 | 4.3 |
+| Ships in flight, cycles 10–19 | 45% | 28% |
+| Receivers that become senders next cycle | 25% | 18% |
+| Destination-star overlap cycle to cycle (Jaccard) | 0.24 | 0.32 |
+| Invasion ships on launches whose target wasn't taken | 41% | 33% |
+| Routing vs min-cost, 1 / 5 cycles | 1.07 / 1.18 | 1.03 / 1.10 |
+
+**Caveats.** Both sides were untrained nets, so these are the executor's priors. A trained checkpoint changes `attackDesire` and budget, and the tuned `logisticsFillDesireShips` (56) amplifies `attackDesire`. Re-run the held-out check with a trained Admiral and `--opponent-baseline v1` before changing defaults. Command:
+`python3 sim/admiral/eval/ablate_executor_config.py out.jsonl variants.json --checkpoint <admiral.pt> --opponent <admiral.pt> --pairs 32`.
