@@ -978,10 +978,16 @@ def train(args):
             p_b.requires_grad_(False)
         print("Froze model.backbone parameters (block-wise PPO)", flush=True)
 
+    if int(getattr(args, "learner_threads", 0)) > 0:
+        torch.set_num_threads(int(args.learner_threads))
+        print(f"Set PPO learner torch.set_num_threads({args.learner_threads})", flush=True)
+
     freeze_groups_str = str(getattr(args, "freeze_groups", "") or "").strip()
     if freeze_groups_str:
         group_prefixes = {
             "spatial": ("frontier_head.", "posture_head.", "target_none_head.", "target_emp_head."),
+            "posture": ("posture_head.",),
+            "target": ("target_none_head.", "target_emp_head."),
             "budget": ("budget_head.",),
             "knobs": ("knob_head.",),
             "macro": ("research_keep_head.", "research_tech_head.", "spec_head.", "spec_star_head."),
@@ -1405,7 +1411,8 @@ def main():
     p.add_argument("--anchor-ckpt", default=None, help="Optional frozen Admiral checkpoint for budget_head KL anchoring.")
     p.add_argument("--anchor-budget-kl", type=float, default=0.0, help="Dirichlet simplex KL penalty toward anchor budget_head.")
     p.add_argument("--freeze-backbone", action="store_true", help="Freeze model.backbone for block-wise head PPO.")
-    p.add_argument("--freeze-groups", default="", help="Comma-separated head groups to freeze: spatial,budget,knobs,macro,belief.")
+    p.add_argument("--freeze-groups", default="", help="Comma-separated head groups to freeze: spatial,posture,target,budget,knobs,macro,belief.")
+    p.add_argument("--learner-threads", type=int, default=0, help="PyTorch intra-op threads for main PPO learner process (workers stay at 1).")
 
     # Internal flags used when spawning non-blocking background evaluation
     p.add_argument("--internal-eval-ckpt", default=None, help=argparse.SUPPRESS)
