@@ -412,9 +412,9 @@ class AdmiralSearchPlanner:
         n_plans: int = 4,
         n_worlds: int = 2,
         lookahead_ticks: int | None = None,
-        sample_temperature: float = 1.15,
-        structured_plans: bool = True,
-        greedy_bonus: float = 0.015,
+        sample_temperature: float = 0.85,
+        structured_plans: bool = False,
+        greedy_bonus: float = 0.0,
     ):
         self.agent = model_or_agent
         self.n_plans = max(2, int(n_plans))

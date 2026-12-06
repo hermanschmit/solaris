@@ -472,8 +472,8 @@ def play_eval_game(
     opponent_baseline: str | None = None,
     executor_config: dict | None = None,
     opponent_executor_config: dict | None = None,
-    search_structured: bool = True,
-    search_greedy_bonus: float = 0.015,
+    search_structured: bool = False,
+    search_greedy_bonus: float = 0.0,
     search_temperature: float = 0.85,
     send_beliefs: bool = True,
 ) -> dict[int, int]:
@@ -965,8 +965,8 @@ def evaluate_suite(
     opponent_baseline: str | None = None,
     executor_config: dict | None = None,
     opponent_executor_config: dict | None = None,
-    search_structured: bool = True,
-    search_greedy_bonus: float = 0.015,
+    search_structured: bool = False,
+    search_greedy_bonus: float = 0.0,
     search_temperature: float = 0.85,
     send_beliefs: bool = True,
 ) -> dict:
@@ -1146,15 +1146,20 @@ def main():
     parser.add_argument("--search-plans", type=int, default=4)
     parser.add_argument("--search-worlds", type=int, default=2)
     parser.add_argument(
+        "--search-structured",
+        action="store_true",
+        help="Enable structured Greedy/Strike/Eco heuristic plans (default: pure stochastic sampling).",
+    )
+    parser.add_argument(
         "--no-search-structured",
         action="store_true",
-        help="Disable structured Greedy/Strike/Eco plans (use pure stochastic sampling for plans 1..M-1).",
+        help="Disable structured heuristic plans (now the default; kept for CLI compatibility).",
     )
     parser.add_argument(
         "--search-greedy-bonus",
         type=float,
-        default=0.015,
-        help="Plan-0 hysteresis bonus for AdmiralSearchPlanner (default: 0.015).",
+        default=0.0,
+        help="Plan-0 hysteresis bonus for AdmiralSearchPlanner (default: 0.0).",
     )
     parser.add_argument(
         "--search-temperature",
@@ -1194,7 +1199,7 @@ def main():
         use_search=args.search,
         search_plans=args.search_plans,
         search_worlds=args.search_worlds,
-        search_structured=not args.no_search_structured,
+        search_structured=bool(args.search_structured and not args.no_search_structured),
         search_greedy_bonus=args.search_greedy_bonus,
         search_temperature=args.search_temperature,
         send_beliefs=not args.no_beliefs,
