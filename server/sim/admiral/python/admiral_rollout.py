@@ -472,6 +472,10 @@ def play_eval_game(
     opponent_baseline: str | None = None,
     executor_config: dict | None = None,
     opponent_executor_config: dict | None = None,
+    search_structured: bool = True,
+    search_greedy_bonus: float = 0.015,
+    search_temperature: float = 0.85,
+    send_beliefs: bool = True,
 ) -> dict[int, int]:
     """Evaluate `Admiral` on `seed`'s evaluation seats against built-in AI,
     personas, or a head-to-head `opponent` checkpoint (`Commander` OR `Admiral`!).
@@ -598,11 +602,21 @@ def play_eval_game(
                 else:
                     _, m_b = load_any_checkpoint_cached(checkpoint_b, n_techs)
             main_agent = AdmiralAgent(
-                m, static, sample=False, model_b=m_b, head_mix=head_mix
+                m,
+                static,
+                sample=False,
+                model_b=m_b,
+                head_mix=head_mix,
+                send_beliefs=send_beliefs,
             )
             if use_search:
                 planner = AdmiralSearchPlanner(
-                    main_agent, n_plans=search_plans, n_worlds=search_worlds
+                    main_agent,
+                    n_plans=search_plans,
+                    n_worlds=search_worlds,
+                    sample_temperature=search_temperature,
+                    structured_plans=search_structured,
+                    greedy_bonus=search_greedy_bonus,
                 )
 
         rival_agent = None
@@ -951,6 +965,10 @@ def evaluate_suite(
     opponent_baseline: str | None = None,
     executor_config: dict | None = None,
     opponent_executor_config: dict | None = None,
+    search_structured: bool = True,
+    search_greedy_bonus: float = 0.015,
+    search_temperature: float = 0.85,
+    send_beliefs: bool = True,
 ) -> dict:
     persona_pool = PERSONA_POOLS[personas_name] if personas_name else None
     rec_root = Path(record_dir) if record_dir else None
@@ -988,6 +1006,10 @@ def evaluate_suite(
                     "opponent_baseline": opponent_baseline,
                     "executor_config": executor_config,
                     "opponent_executor_config": opponent_executor_config,
+                    "search_structured": search_structured,
+                    "search_greedy_bonus": search_greedy_bonus,
+                    "search_temperature": search_temperature,
+                    "send_beliefs": send_beliefs,
                 }
             )
 
@@ -1124,6 +1146,28 @@ def main():
     parser.add_argument("--search-plans", type=int, default=4)
     parser.add_argument("--search-worlds", type=int, default=2)
     parser.add_argument(
+        "--no-search-structured",
+        action="store_true",
+        help="Disable structured Greedy/Strike/Eco plans (use pure stochastic sampling for plans 1..M-1).",
+    )
+    parser.add_argument(
+        "--search-greedy-bonus",
+        type=float,
+        default=0.015,
+        help="Plan-0 hysteresis bonus for AdmiralSearchPlanner (default: 0.015).",
+    )
+    parser.add_argument(
+        "--search-temperature",
+        type=float,
+        default=0.85,
+        help="Sampling temperature for stochastic search plans (default: 0.85).",
+    )
+    parser.add_argument(
+        "--no-beliefs",
+        action="store_true",
+        help="Disable sending neural belief logits to TacticalExecutor (use deterministic tracker only).",
+    )
+    parser.add_argument(
         "--record-dir",
         default=None,
         help="Optional directory to write tagged SBD1 g<seed>.sbd recordings for empirical profiling.",
@@ -1150,6 +1194,10 @@ def main():
         use_search=args.search,
         search_plans=args.search_plans,
         search_worlds=args.search_worlds,
+        search_structured=not args.no_search_structured,
+        search_greedy_bonus=args.search_greedy_bonus,
+        search_temperature=args.search_temperature,
+        send_beliefs=not args.no_beliefs,
         record_dir=args.record_dir,
         swap_seats=args.swap_seats,
     )
