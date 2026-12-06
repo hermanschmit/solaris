@@ -82,6 +82,22 @@
 | **`runA_ema490` + `DEFAULT` + `--search 3x1`** | **`940000`–`940039` (80g)** | **4.088** | 4.483 | **`+0.396 ± 0.163`** | **67.5%** | **NEW DEV LEADER (`+2.43σ`, 54–26 wins, ~0.9s/tick!)** |
 | `runA_ema490` + `axis1_combo` + `structSearch 3x1` | `940k` / `920k` (160g) | 4.158 / 4.162 | 4.429 / 4.225 | `+0.271` / `+0.062` | 56.2% / 53.8% | 160g avg: `+0.167 ± 0.071` (`+2.35σ`), `55.0%` win |
 
+---
+
+## Phase 3 — Stage 3B & 3C: Synchronous Zero-Staleness Budget-Anchored League PPO (`PPO_SYNC1`, 160 iters, 14.06h)
+
+Config: `--init-ckpt runA_ema490.pt --anchor-ckpt runA_ema490.pt --anchor-budget-kl 0.40 --freeze-groups posture,target --workers 28 --games-per-iter 28 --learner-threads 28 --lr 1.5e-5 --lr-trunk 4e-6 --snapshot-every 20 --seed 2000`. Zero staleness, `kl_budget = 0.00014–0.0029`, monotonic neural improvement through iter 160.
+
+| Candidate | Bank | Mean Place | Opp MeanPl | PlAdv (`±SE`) | Team Win% | 160g Pooled / Status |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `pposync1_ema40` + `DEFAULT` | `940k` / `920k` | 4.237 / 4.350 | 4.317 / 4.054 | `+0.079` / `-0.296` | 46.2% / 42.5% | `4.294`, `-0.108 ± 0.074`, `44.4%` |
+| `pposync1_ema80` + `DEFAULT` | `940k` / `920k` | 4.342 / 4.183 | 4.233 / 4.258 | `-0.108` / `+0.075` | 53.8% / 53.8% | `4.263`, `-0.017 ± 0.072`, `53.8%` |
+| `pposync1_ema120` + `DEFAULT` | `940k` / `920k` | 4.142 / 4.142 | 4.317 / 4.237 | `+0.175` / `+0.096` | 57.5% / 55.0% | `4.142`, `+0.136 ± 0.078`, `56.2%` |
+| **`pposync1_ema160` (`pposync1_best.pt`) + `DEFAULT`** | **`940k` / `920k`** | **4.125 / 4.125** | 4.396 / 4.325 | **`+0.271` / `+0.200`** | **57.5% / 53.8%** | **`4.125`, `+0.236 ± 0.075 (+3.15σ)`, `55.6%` (ZERO SEARCH!)** |
+| `pposync1_soup_top3` (`ema80/120/160`) + `DEFAULT` | `940k` / `920k` | 4.229 / 4.121 | 4.275 / 4.275 | `+0.046` / `+0.154` | 56.2% / 53.8% | `4.175`, `+0.100 ± 0.070`, `55.0%` (diluted by `ema80`) |
+| **`pposync1_best` + `axis1_combo`** | **`940k` / `920k`** | 4.196 / **4.125** | 4.400 / 4.333 | **`+0.204` / `+0.208`** | **58.8% / 57.5%** | **`4.160`, `+0.206 ± 0.068 (+3.03σ)`, `58.1%` (93–67, ZERO SEARCH!)** |
+| **`pposync1_best` + `axis1_combo` + `structSearch 3x1`** | **`940k` / `920k`** | **4.121 / 4.092** | 4.463 / 4.321 | **`+0.342` / `+0.229`** | **58.8% / 57.5%** | **NEW 160G LEADER: `4.106`, `+0.286 ± 0.073 (+3.92σ)`, `58.1%`!** |
+
 
 
 
