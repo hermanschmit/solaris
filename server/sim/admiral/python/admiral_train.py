@@ -965,7 +965,9 @@ def train(args):
 
     anchor_model: AdmiralNet | None = None
     if getattr(args, "anchor_ckpt", None) and float(getattr(args, "anchor_budget_kl", 0.0)) > 0.0:
-        anchor_model, _ = load_admiral_checkpoint(args.anchor_ckpt, n_techs=n_techs, device=device)
+        anchor_model = load_admiral_model(
+            n_techs, args.anchor_ckpt, d=args.d_model, n_layers=args.n_layers
+        ).to(device)
         anchor_model.eval()
         for p_a in anchor_model.parameters():
             p_a.requires_grad_(False)

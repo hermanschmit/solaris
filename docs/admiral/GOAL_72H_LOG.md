@@ -60,6 +60,21 @@
 | `axis1_knockout.json` (`rivalKnockoutBonus=0.5`) | 4.317 | 4.279 | `-0.037 ± 0.089` | **55.0%** | 45.0% | High closing win% |
 | `axis1_frontier.json` (`frontierFurthestFirstBonus=0.45`) | 4.354 | 4.287 | `-0.067 ± 0.087` | 53.8% | 46.2% | High closing win% |
 | `axis1_voronoi.json` (`voronoiBorderGuardScale=0.35`) | 4.287 | 4.279 | `-0.008 ± 0.055` | 53.8% | 46.2% | Improved mean_pl & win% |
-| **`axis1_combo.json`** *(all 5 combined)* | **4.100** | 4.388 | **`+0.288 ± 0.088`** | **53.8%** | 46.2% | **KEPT (`+3.27σ` BREAKTHROUGH!)** |
+| **`axis1_combo.json`** *(all 5 combined)* | **4.100** | 4.388 | **`+0.288 ± 0.088`** | **53.8%** | 46.2% | **KEPT (`+3.27σ` on `940k`)** |
+| `axis1_combo.json` (`920000`–`920039`) | 4.200 | 4.383 | **`+0.183 ± 0.102`** | **53.8%** | 46.2% | **KEPT (`+3.52σ` 160-game avg)** |
+| `axis1_combo_spec.json` (`Specialists` tech) | 4.175 | 4.367 | `+0.192 ± 0.097` | **55.0%** | 45.0% | Kept preset |
+| `evo_runA_v1.json` (`940k` / `920k`) | 4.125 / 4.246 | 4.337 / 4.267 | `+0.212` / `+0.021` | 55.0% / 50.0% | 45.0% / 50.0% | Discarded (overfit `940k`) |
+
+---
+
+## Phase 2 — Stage 2A & 2B: Axis 3 Distillation, `no_belief`, Axis 5 `--search` & Held-Out #2/5
+
+| Candidate | Bank | Mean Place | Opp MeanPl | PlAdv (`±SE`) | Team Win% | Status |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `distill_CAAA_AC.pt` + `axis1_combo` | `940k` / `920k` | 4.379 / 4.167 | 4.192 / 4.217 | `-0.188` / `+0.050` | 42.5% / 48.8% | Discarded |
+| `runA_noBelief` + `axis1_combo` | `940k` / `920k` | 4.225 / 4.237 | 4.392 / 4.279 | `+0.167` / `+0.042` | **56.2% / 57.5%** | Insight: high win% (`56.9%` avg) |
+| **`runA_ema490` + `axis1_combo` + `--search 4x2`** | `940000`–`940015` (32g) | **4.104** | 4.562 | **`+0.458 ± 0.212`** | **68.8%** | **MAJOR BREAKTHROUGH (Axis 5)** |
+| **Held-Out #2/5:** `runA_ema490` + `axis1_combo` | **`950000`–`950059` (120g)** | **4.211** | 4.214 | `+0.003 ± 0.067` | **52.5%** | **NEW HELD-OUT INCUMBENT** |
+
 
 
