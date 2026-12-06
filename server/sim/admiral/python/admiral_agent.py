@@ -408,17 +408,48 @@ class AdmiralSearchPlanner:
 
     def __init__(
         self,
-        agent: AdmiralAgent,
+        model_or_agent: AdmiralAgent,
         n_plans: int = 4,
         n_worlds: int = 2,
         lookahead_ticks: int | None = None,
         sample_temperature: float = 1.15,
+        structured_plans: bool = True,
+        greedy_bonus: float = 0.015,
     ):
-        self.agent = agent
+        self.agent = model_or_agent
         self.n_plans = max(2, int(n_plans))
         self.n_worlds = max(1, int(n_worlds))
         self.lookahead_ticks = lookahead_ticks
         self.sample_temperature = float(sample_temperature)
+        self.structured_plans = bool(structured_plans)
+        self.greedy_bonus = float(greedy_bonus)
+
+    @staticmethod
+    def _perturb_plan(base_plan: dict, mode: str) -> dict:
+        plan = dict(base_plan)
+        if mode == "strike":
+            if "attackDesire" in plan and plan["attackDesire"] is not None:
+                plan["attackDesire"] = [float(x) * 1.30 for x in plan["attackDesire"]]
+            if "attackMargin" in plan and plan["attackMargin"] is not None:
+                plan["attackMargin"] = max(1.15, float(plan["attackMargin"]) * 0.88)
+            if "budgetSplit" in plan and plan["budgetSplit"] is not None and len(plan["budgetSplit"]) == 5:
+                b = list(map(float, plan["budgetSplit"]))
+                b[1] += 0.05  # industry
+                b[3] += 0.04  # warpGate
+                s = sum(b) or 1.0
+                plan["budgetSplit"] = [x / s for x in b]
+        elif mode == "eco_fortify":
+            if "garrisonTarget" in plan and plan["garrisonTarget"] is not None:
+                plan["garrisonTarget"] = [float(x) * 1.30 for x in plan["garrisonTarget"]]
+            if "attackMargin" in plan and plan["attackMargin"] is not None:
+                plan["attackMargin"] = min(4.5, float(plan["attackMargin"]) * 1.15)
+            if "budgetSplit" in plan and plan["budgetSplit"] is not None and len(plan["budgetSplit"]) == 5:
+                b = list(map(float, plan["budgetSplit"]))
+                b[0] += 0.04  # science
+                b[2] += 0.05  # economy
+                s = sum(b) or 1.0
+                plan["budgetSplit"] = [x / s for x in b]
+        return plan
 
     @torch.no_grad()
     def decide(self, env, obs: dict, seat: int, seed: int = 1) -> dict:
@@ -467,9 +498,22 @@ class AdmiralSearchPlanner:
                 act_0, belief_np, act_0_b, belief_b, self.agent.head_mix
             )
 
-        candidates_act = [act_0]
+        base_plan = decode_admiral_decision(
+            static,
+            frame,
+            seat,
+            act_0,
+            belief_logits=belief_np,
+            tracker=tracker,
+            send_beliefs=self.agent.send_beliefs,
+        )
+        plans = [base_plan]
 
-        n_extra = self.n_plans - 1
+        if self.structured_plans and self.n_plans >= 3:
+            plans.append(self._perturb_plan(base_plan, "strike"))
+            plans.append(self._perturb_plan(base_plan, "eco_fortify"))
+
+        n_extra = self.n_plans - len(plans)
         if n_extra > 0:
             batch_m = _to_torch_batch([np_in] * n_extra, self.agent.device)
             samp_res = self.agent.model.act_or_evaluate(
@@ -495,20 +539,17 @@ class AdmiralSearchPlanner:
                     cand_a, _, _ = mix_admiral_outputs(
                         cand_a, None, cand_b, None, self.agent.head_mix
                     )
-                candidates_act.append(cand_a)
-
-        plans = [
-            decode_admiral_decision(
-                static,
-                frame,
-                seat,
-                act_dict,
-                belief_logits=belief_np,
-                tracker=tracker,
-                send_beliefs=self.agent.send_beliefs,
-            )
-            for act_dict in candidates_act
-        ]
+                plans.append(
+                    decode_admiral_decision(
+                        static,
+                        frame,
+                        seat,
+                        cand_a,
+                        belief_logits=belief_np,
+                        tracker=tracker,
+                        send_beliefs=self.agent.send_beliefs,
+                    )
+                )
 
         rng = np.random.default_rng(int(seed) * 1009 + tick * 37 + seat)
         worlds = tracker.sample_belief_worlds(
@@ -569,6 +610,7 @@ class AdmiralSearchPlanner:
             fog_vals = 0.5 * fog_vals + 0.5 * leaf_out_b["fog_value"].detach().cpu().numpy()
         combined = fog_vals + 0.25 * np.asarray(leaf_share, dtype=np.float32)
         scores = combined.reshape(len(plans), len(worlds)).mean(axis=1)
+        scores[0] += self.greedy_bonus
 
         best_idx = int(np.argmax(scores))
         return plans[best_idx]
