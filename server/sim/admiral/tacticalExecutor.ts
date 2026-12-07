@@ -177,6 +177,9 @@ export interface TacticalExecutorConfig {
     // Apply the factor to claims (neutral stars) and/or invasions (enemy stars).
     holdApplyClaims: boolean;
     holdApplyInvasions: boolean;
+    // Skip claim / invasion targets whose factor is below this (0 = never skip).
+    // The factor alone only reorders targets; this turns it into a gate.
+    holdSkipBelow: number;
 }
 
 export const DEFAULT_TACTICAL_EXECUTOR_CONFIG: TacticalExecutorConfig = {
@@ -223,6 +226,7 @@ export const DEFAULT_TACTICAL_EXECUTOR_CONFIG: TacticalExecutorConfig = {
     holdMinMult: 0.15,
     holdApplyClaims: true,
     holdApplyInvasions: true,
+    holdSkipBelow: 0,
 };
 
 export interface TacticalExecutionOptions {
@@ -2841,6 +2845,7 @@ export class TacticalExecutor {
             if ((committedTargets.get(t) ?? 0) > 0) continue;
             const desire = decision.attackDesire?.[t] ?? 1.0;
             if (desire <= 0) continue;
+            if (holdMult && holdMult[t] < this.cfg.holdSkipBelow) continue;
 
             let bestEta = Infinity;
             let myMinDist = Infinity;
@@ -3933,6 +3938,7 @@ export class TacticalExecutor {
                 continue;
             const desire = decision.attackDesire?.[t] ?? 1.0;
             if (desire <= 0) continue;
+            if (holdMult && holdMult[t] < this.cfg.holdSkipBelow) continue;
 
             const launchers: { src: number; eta: number }[] = [];
             let minEta = Infinity;
