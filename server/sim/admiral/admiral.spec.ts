@@ -684,6 +684,61 @@ describe("Admiral stack", () => {
             expect(launched[0].ships).toBeGreaterThanOrEqual(2);
         });
 
+        it("scores holdability: penalizes stars nearer the enemy than our industry, with no own neighbours, or with enemies nearby", async () => {
+            const env = new AdmiralEnv();
+            await env.reset({ admiralSeats: [0], seed: 29, fog: false });
+            const game = env.game;
+            const p0 = game.galaxy.players[0];
+            const p1 = game.galaxy.players[1];
+            const ly = game.constants?.distances?.lightYear || 50;
+            const isP0 = (s: any) =>
+                s.ownedByPlayerId?.toString() === p0._id.toString();
+            const home = game.galaxy.stars.find(isP0)!;
+            const enemy = game.galaxy.stars.find(
+                (s) => s.ownedByPlayerId?.toString() === p1._id.toString(),
+            )!;
+            const [inner, outer] = game.galaxy.stars.filter(
+                (s) => !s.ownedByPlayerId,
+            );
+            game.galaxy.stars.forEach((s, k) => {
+                if (![home, enemy, inner, outer].includes(s)) {
+                    s.location = { x: 9000, y: 9000 + 10 * k };
+                    if (isP0(s)) s.ownedByPlayerId = null;
+                }
+            });
+            home.location = { x: 0, y: 0 };
+            home.infrastructure.industry = 5;
+            inner.location = { x: 1.0 * ly, y: 0 }; // 1 LY from home, 5 from enemy
+            outer.location = { x: 4.0 * ly, y: 0 }; // 4 LY from home, 2 from enemy
+            enemy.location = { x: 6.0 * ly, y: 0 };
+
+            const ex: any = env.tacticalExecutor;
+            const S = game.galaxy.stars.length;
+            const own = [game.galaxy.stars.indexOf(home)];
+            const iIn = game.galaxy.stars.indexOf(inner);
+            const iOut = game.galaxy.stars.indexOf(outer);
+            const dist = ex._pairDistances(game);
+            const hs = 2.5 * ly;
+            const cfg = (over: any) => {
+                ex.cfg = { ...ex.cfg, holdCentroidWeight: 0, holdExposureWeight: 0, holdSupportWeight: 0, holdThreatWeight: 0, holdThreatRadiusHops: 2, holdMinMult: 0.15, ...over };
+                return ex._holdabilityMultipliers(game, p0, own, dist, hs);
+            };
+
+            expect(cfg({})).toBeNull();
+            const exp = cfg({ holdExposureWeight: 1 });
+            expect(exp[iIn]).toBeCloseTo(1, 6);
+            expect(exp[iOut]).toBeCloseTo(2 / 4, 6); // dEnemy / dOwnIndustry
+            const sup = cfg({ holdSupportWeight: 1 });
+            expect(sup[iIn]).toBeCloseTo(2 / 4, 6); // home is within range
+            expect(sup[iOut]).toBeCloseTo(1 / 4, 6); // no own neighbour
+            const cen = cfg({ holdCentroidWeight: 1 });
+            expect(cen[iIn]).toBeCloseTo(1 / (1 + 1 / 2.5), 6);
+            expect(cen[iOut]).toBeCloseTo(1 / (1 + 4 / 2.5), 6);
+            const thr = cfg({ holdThreatWeight: 1, holdThreatRadiusHops: 1.5 });
+            expect(thr[iIn]).toBeCloseTo(1, 6); // enemy 5 LY away, radius 3.75
+            expect(thr[iOut]).toBeCloseTo(1 / 2, 6); // one enemy star 2 LY away
+        });
+
         it("hires 1-token Mineral Extractor before costly bulk upgrades when discount >= 150 cr and respects specialistReserveTokens", async () => {
             const env = new AdmiralEnv();
             await env.reset({ admiralSeats: [0], seed: 31, fog: false });

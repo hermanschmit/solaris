@@ -1,0 +1,4 @@
+{"threat": {"holdThreatWeight": 0.5},
+ "threat-strong": {"holdThreatWeight": 1.0},
+ "exposure-strong": {"holdExposureWeight": 2.0, "holdMinMult": 0.05},
+ "all": {"holdExposureWeight": 1.0, "holdSupportWeight": 1.0, "holdThreatWeight": 0.5}}

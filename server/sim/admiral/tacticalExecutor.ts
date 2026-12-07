@@ -157,6 +157,26 @@ export interface TacticalExecutorConfig {
     // Invasion launchers keep at least this fraction of their logistics fill target (0 = off),
     // so invasions stop draining border stars below what logistics is refilling them to.
     invasionKeepFillFrac: number;
+
+    // Holdability of a claim / invasion target (all weights 0 = off). Each term
+    // multiplies the star's score by a factor in (0, 1]:
+    //   centroid:  (1 + d(star, industry-weighted centroid of own stars) / hsRange) ^ -w
+    //   exposure:  (dOwnProducer / dEnemy) ^ -w when an enemy star is nearer than
+    //              our nearest industry star, else 1
+    //   support:   ((min(own stars within hsRange, 3) + 1) / 4) ^ w
+    //              (allied stars count too when holdAllySupport is set)
+    //   threat:    (1 + enemy stars within holdThreatRadiusHops * hsRange) ^ -w
+    // The product is floored at holdMinMult.
+    holdCentroidWeight: number;
+    holdExposureWeight: number;
+    holdSupportWeight: number;
+    holdThreatWeight: number;
+    holdThreatRadiusHops: number;
+    holdAllySupport: boolean;
+    holdMinMult: number;
+    // Apply the factor to claims (neutral stars) and/or invasions (enemy stars).
+    holdApplyClaims: boolean;
+    holdApplyInvasions: boolean;
 }
 
 export const DEFAULT_TACTICAL_EXECUTOR_CONFIG: TacticalExecutorConfig = {
@@ -193,6 +213,16 @@ export const DEFAULT_TACTICAL_EXECUTOR_CONFIG: TacticalExecutorConfig = {
     logisticsStockpileProdFrac: 0.7,
     logisticsFillEmaAlpha: 1.0,
     invasionKeepFillFrac: 0,
+
+    holdCentroidWeight: 0,
+    holdExposureWeight: 0,
+    holdSupportWeight: 0,
+    holdThreatWeight: 0,
+    holdThreatRadiusHops: 2,
+    holdAllySupport: true,
+    holdMinMult: 0.15,
+    holdApplyClaims: true,
+    holdApplyInvasions: true,
 };
 
 export interface TacticalExecutionOptions {
@@ -2621,6 +2651,108 @@ export class TacticalExecutor {
         return builtWarpGates;
     }
 
+    // Holdability factor per star (see TacticalExecutorConfig.hold*). Returns
+    // null when every hold weight is 0, so the default path does no extra work.
+    private _holdabilityMultipliers(
+        game: Game,
+        player: Player,
+        ownStarIndices: number[],
+        distMatrix: Float64Array,
+        hsDist: number,
+    ): Float64Array | null {
+        const wC = this.cfg.holdCentroidWeight;
+        const wE = this.cfg.holdExposureWeight;
+        const wS = this.cfg.holdSupportWeight;
+        const wT = this.cfg.holdThreatWeight;
+        if (wC <= 0 && wE <= 0 && wS <= 0 && wT <= 0) return null;
+        const stars = game.galaxy.stars;
+        const S = stars.length;
+        const hs = Math.max(1e-6, hsDist);
+
+        // Own stars that make ships (industry > 0); fall back to all own stars.
+        let producers = ownStarIndices.filter(
+            (u) => (stars[u].infrastructure?.industry ?? 0) > 0,
+        );
+        if (!producers.length) producers = ownStarIndices;
+
+        let cx = 0;
+        let cy = 0;
+        let wsum = 0;
+        for (const u of producers) {
+            const w = Math.max(1, stars[u].infrastructure?.industry ?? 0);
+            cx += w * stars[u].location.x;
+            cy += w * stars[u].location.y;
+            wsum += w;
+        }
+        cx /= wsum;
+        cy /= wsum;
+
+        const enemyStars: number[] = [];
+        // Own stars, plus allied stars when holdAllySupport is set.
+        const friendly: number[] = [...ownStarIndices];
+        for (let i = 0; i < S; i++) {
+            const owner = stars[i].ownedByPlayerId;
+            if (this._isEnemy(game, player, owner)) {
+                enemyStars.push(i);
+            } else if (
+                this.cfg.holdAllySupport &&
+                owner &&
+                owner.toString() !== player._id.toString() &&
+                this._isAllied(game, player, owner)
+            ) {
+                friendly.push(i);
+            }
+        }
+        const threatDist = this.cfg.holdThreatRadiusHops * hsDist;
+
+        const out = new Float64Array(S);
+        const minMult = this.cfg.holdMinMult;
+        for (let t = 0; t < S; t++) {
+            let m = 1;
+            if (wC > 0) {
+                const dx = stars[t].location.x - cx;
+                const dy = stars[t].location.y - cy;
+                m *= Math.pow(1 + Math.sqrt(dx * dx + dy * dy) / hs, -wC);
+            }
+            if (wE > 0 && enemyStars.length) {
+                let dF = Infinity;
+                for (const u of producers) {
+                    if (u === t) continue;
+                    const d = distMatrix[u * S + t];
+                    if (d < dF) dF = d;
+                }
+                let dE = Infinity;
+                for (const e of enemyStars) {
+                    if (e === t) continue;
+                    const d = distMatrix[e * S + t];
+                    if (d < dE) dE = d;
+                }
+                if (Number.isFinite(dF) && Number.isFinite(dE) && dF > dE) {
+                    m *= Math.pow(dF / Math.max(1e-6, dE), -wE);
+                }
+            }
+            if (wS > 0) {
+                let n = 0;
+                for (const u of friendly) {
+                    if (u !== t && distMatrix[u * S + t] <= hsDist) {
+                        n++;
+                        if (n >= 3) break;
+                    }
+                }
+                m *= Math.pow((n + 1) / 4, wS);
+            }
+            if (wT > 0) {
+                let n = 0;
+                for (const e of enemyStars) {
+                    if (e !== t && distMatrix[e * S + t] <= threatDist) n++;
+                }
+                m *= Math.pow(1 + n, -wT);
+            }
+            out[t] = Math.max(minMult, m);
+        }
+        return out;
+    }
+
     private _starStrategicValue(star: Star): number {
         const nr = star.naturalResources ?? {
             economy: 0,
@@ -2692,6 +2824,16 @@ export class TacticalExecutor {
             }
         }
 
+        const holdMult = this.cfg.holdApplyClaims
+            ? this._holdabilityMultipliers(
+                  game,
+                  player,
+                  ownStarIndices,
+                  distMatrix,
+                  hsDist,
+              )
+            : null;
+
         const candidates: { target: number; score: number }[] = [];
         for (let t = 0; t < S; t++) {
             if (stars[t].ownedByPlayerId || sds.isDeadStar(stars[t])) continue;
@@ -2749,7 +2891,8 @@ export class TacticalExecutor {
                     (this._starStrategicValue(stars[t]) *
                         desire *
                         frontierMult *
-                        qualityMult) /
+                        qualityMult *
+                        (holdMult ? holdMult[t] : 1)) /
                     Math.pow(Math.max(1, bestEta), 0.8),
             });
         }
@@ -3775,6 +3918,16 @@ export class TacticalExecutor {
             launchers: { src: number; eta: number }[];
         }[] = [];
 
+        const holdMult = this.cfg.holdApplyInvasions
+            ? this._holdabilityMultipliers(
+                  game,
+                  player,
+                  ownStarIndices,
+                  distMatrix,
+                  hsDist,
+              )
+            : null;
+
         for (let t = 0; t < S; t++) {
             if (!this._isEnemy(game, player, stars[t].ownedByPlayerId))
                 continue;
@@ -3822,7 +3975,10 @@ export class TacticalExecutor {
             );
             if ((committedTargets.get(t) ?? 0) >= baseRequired) continue;
 
-            const value = this._starStrategicValue(stars[t]) * desire;
+            const value =
+                this._starStrategicValue(stars[t]) *
+                desire *
+                (holdMult ? holdMult[t] : 1);
             const costFactor = Math.max(5, baseRequired) * Math.sqrt(minEta);
             targets.push({
                 target: t,

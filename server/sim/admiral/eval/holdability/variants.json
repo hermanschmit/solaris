@@ -1,0 +1,4 @@
+{"centroid": {"holdCentroidWeight": 1.0},
+ "exposure": {"holdExposureWeight": 1.0},
+ "support": {"holdSupportWeight": 1.0},
+ "exposure+support": {"holdExposureWeight": 1.0, "holdSupportWeight": 1.0}}
