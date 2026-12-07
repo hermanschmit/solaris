@@ -112,6 +112,21 @@ Config: `--init-ckpt runA_ema490.pt --anchor-ckpt runA_ema490.pt --anchor-budget
 | **Guardrail Commander (`pposync1_best` + `axis1_combo`, 0 search)** | `910000`–`910039` (80g) | **3.858** | 4.562 | **`+0.704 ± 0.177`** | **70.0%** | **PASS** (crushed `runA` `+0.408 / 66.2%` by `+0.30` PlAdv!) |
 | **Held-Out #3/5: `pposync1_best` + `axis1_combo` + `search 3x1`** | **`950000`–`950059` (120g)** | **4.011** | **4.411** | **`+0.400 ± 0.121`** | **65.8% (`79–41`)** | **NEW HELD-OUT CHAMPION (`+3.31σ`, +13.3% win over #2!)** |
 
+---
+
+## Phase 4 — Stage 4C & 4D: `PPO_SYNC2` (180 iters co-trained on `axis1_combo.json`, 16.56h)
+
+Config: `--init-ckpt pposync1_best.pt --anchor-ckpt runA_ema490.pt --anchor-budget-kl 0.40 --executor-config axis1_combo.json --freeze-groups posture,target --commander-ckpt runA,runB,runC,commander,pposync1_best --workers 28 --games-per-iter 28 --learner-threads 28 --lr 1.2e-5 --lr-trunk 3e-6 --seed 4000`. All Stage 4D evals below are **ZERO SEARCH** (single-pass neural + `axis1_combo.json`):
+
+| Candidate (Zero Search) | Bank | Mean Place | Opp MeanPl | PlAdv (`±SE`) | Team Win% | 160g Pooled / Status |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `pposync2_ema60` + `axis1_combo` | `940k` / `920k` | 4.175 / 4.008 | 4.396 / 4.412 | `+0.221` / `+0.404` | 52.5% / 53.8% | `4.092`, `+0.312 ± 0.097 (+3.21σ)`, `53.1%` |
+| `pposync2_ema100` + `axis1_combo` | `940k` / `920k` | 4.188 / 4.042 | 4.338 / 4.354 | `+0.150` / `+0.312` | 51.2% / 52.5% | `4.115`, `+0.231 ± 0.075 (+3.07σ)`, `51.9%` |
+| `pposync2_ema140` + `axis1_combo` | `940k` / `920k` | 4.179 / 4.058 | 4.375 / 4.342 | `+0.196` / `+0.283` | 52.5% / 55.0% | `4.119`, `+0.240 ± 0.073 (+3.27σ)`, `53.7%` |
+| **`pposync2_ema180` + `axis1_combo`** | **`940k` / `920k`** | 4.142 / **3.992** | 4.438 / 4.392 | **`+0.296` / `+0.400`** | **56.2% / 53.8%** | **`4.067`, `+0.348 ± 0.078 (+4.49σ)`, `55.0%` (sub-4.0 on `920k`, ZERO SEARCH!)** |
+| **`pposync2_soup_late3` (`140/160/180`) + `axis1_combo`** | **`940k` / `920k`** | **4.079 / 4.029** | 4.404 / 4.433 | **`+0.325` / `+0.404`** | 52.5% / **56.2%** | **NEW ZERO-SEARCH RECORD: `4.054`, `+0.365 ± 0.070 (+5.22σ)`, `54.4%`!** |
+
+
 
 
 
