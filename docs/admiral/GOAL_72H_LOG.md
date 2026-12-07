@@ -126,6 +126,41 @@ Config: `--init-ckpt pposync1_best.pt --anchor-ckpt runA_ema490.pt --anchor-budg
 | **`pposync2_ema180` + `axis1_combo`** | **`940k` / `920k`** | 4.142 / **3.992** | 4.438 / 4.392 | **`+0.296` / `+0.400`** | **56.2% / 53.8%** | **`4.067`, `+0.348 ± 0.078 (+4.49σ)`, `55.0%` (sub-4.0 on `920k`, ZERO SEARCH!)** |
 | **`pposync2_soup_late3` (`140/160/180`) + `axis1_combo`** | **`940k` / `920k`** | **4.079 / 4.029** | 4.404 / 4.433 | **`+0.325` / `+0.404`** | 52.5% / **56.2%** | **NEW ZERO-SEARCH RECORD: `4.054`, `+0.365 ± 0.070 (+5.22σ)`, `54.4%`!** |
 
+---
+
+## Phase 5A & 5B: `PPO_SYNC2` + Unstructured Lookahead Search (`3x1` / `4x1`), Guardrails & Held-Out #4/5 (Hours 48.0–51.7)
+
+Stacking Axis 1 (`axis1_combo.json`) + Axis 4 (`PPO_SYNC2` / `pposync2_soup_late3`) + Axis 5 (unstructured stochastic lookahead `--search 3x1` / `4x1`) produced a massive super-additive jump on the 160-game pooled dev bank (`940k` + `920k`, vs static `v1` `runA_ema490.pt`):
+
+| Candidate (`axis1_combo.json`) | Search | Bank | Mean Place | PlAdv (`±SE`) | Team Win% | 160g Pooled Summary |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `pposync2_ema180` | `3x1 (T=0.85)` | `940k` + `920k` | 3.935 | `+0.579 ± 0.120 (+4.81σ)` | 63.1% | Strong sub-4.0 baseline |
+| `pposync2_soup_late3` | `3x1 (T=0.85)` | `940k` + `920k` | 3.919 | `+0.625 ± 0.093 (+6.74σ)` | 62.5% | `920k`: `3.758`, `+0.850 ± 0.129` |
+| **`pposync2_ema180`** | **`4x1 (T=0.85)`** | `940k` / `920k` | **3.979 / 3.763** | `+0.646±0.168` / `+0.783±0.116` | **65.0% / 66.2%** | **`3.871`, `+0.715 ± 0.102 (+7.00σ)`, `65.6% (105–55)`** |
+| **`pposync2_ema180`** | **`4x1 (T=1.00)`** | `940k` / `920k` | **3.979 / 3.767** | `+0.642±0.137` / `+0.883±0.128` | 65.0% / 65.0% | **`3.873`, `+0.763 ± 0.094 (+8.14σ!)`, `65.0% (104–56)`** |
+
+### Mandatory Non-Regression Guardrails (`pposync2_ema180.pt + axis1_combo.json`, 0 search)
+- **Built-in AI Sanity (`900000`–`900039`, 40g):** `mean_place = 2.375` (`<= 2.55`), **`100.0%` team win** (`>= 97.5%`) — **PASS**.
+- **Commander Benchmark (`910000`–`910039`, 80g swapped vs `commander_ema1117.pt`):** `mean_place = 3.754` (opp `4.508`), **`PlAdv = +0.754 ± 0.157 (+4.80σ)`**, **`65.0%` team win** — **PASS** (beats `runA_ema490`'s `+0.408`).
+
+### Held-Out Validation #4 / 5 (`950000`–`950059`, 120 Mirror Games vs Static `v1` `runA_ema490.pt`)
+- **Candidate:** `pposync2_ema180.pt + axis1_combo.json + --search 4x1 (T=0.85)`
+- **Result:** **`admiral_mean_place = 3.931`** (opp `4.533`), **`PlAdv = +0.603 ± 0.116 (+5.20σ)`**, **`team_win = 63.3% (76–44)`** — **NEW HELD-OUT CHAMPION!**
+- **Held-Out Progression (`950000`–`950059`, 120g):**
+  1. `#1/5` Anchor (`runA_ema490 + DEFAULT`, 0 search): `4.233 | +0.000 | 50.0%`
+  2. `#2/5` Axis 1 (`runA_ema490 + axis1_combo`, 0 search): `4.211 | +0.003 ± 0.067 | 52.5%`
+  3. `#3/5` Phase 3+4 (`pposync1_best + axis1_combo + 3x1`): `4.011 | +0.400 ± 0.121 (+3.31σ) | 65.8%`
+  4. **`#4/5` Phase 5 (`pposync2_ema180 + axis1_combo + 4x1`):** **`3.931 | +0.603 ± 0.116 (+5.20σ) | 63.3%`**
+  5. `#5/5` Reserved strictly for **Hour 65 Championship Finals**.
+
+---
+
+## Phase 5C & 5D: `PPO_SYNC3` (100 Synchronous Iters, 7-Member Elite League) — In Progress (Hours 51.7–64.5)
+- Launched `/opt/admiral/run_phase5c_ppo3.py` in `tmux:admiral` at `2026-12-07T22:28:24Z` (Hour 51.7).
+- Config: `--init-ckpt data/champions/pposync2_ema180.pt`, `--anchor-ckpt data/baselines/runA_ema490.pt --anchor-budget-kl 0.40`, `--executor-config data/configs/axis1_combo.json`, `--freeze-groups posture,target`, 7-member elite league (`runA, runB, runC, commander, pposync1_best, pposync2_ema180, pposync2_soup_late3`), `--lr 8e-6 --lr-trunk 2e-6`, `--iters 100`, `--seed 6000`.
+- Auto-chains into Stage 5D (~Hours 61.0–64.5): zero-search sweep (`ema_{40,60,80,100}` + `pposync3_soup_late3`), `--search 4x1 (T=0.85, T=1.0)` on `pposync3_best`, and `--search 4x1 (T=0.85)` on `pposync2_soup_late3`.
+
+
 
 
 
