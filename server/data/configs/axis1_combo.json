@@ -1,0 +1,8 @@
+{
+  "stripNegativeWeaponCarriers": true,
+  "smugglerFerryMinShips": 80,
+  "smugglerFerryMinEta": 14,
+  "rivalKnockoutBonus": 0.5,
+  "frontierFurthestFirstBonus": 0.45,
+  "voronoiBorderGuardScale": 0.35
+}

@@ -1,0 +1,194 @@
+{
+  "campaign": "admiral-72h-campaign",
+  "generated_utc": "2026-12-08T12:47:31Z",
+  "branch": "admiral-72h-campaign",
+  "champion": "data/champions/pposync3_best.pt",
+  "artifacts": [
+    {
+      "file": "data/champions/pposync3_best.pt",
+      "role": "ULTIMATE_72H_CHAMPION (PPO_SYNC3 ema_100)",
+      "recommended_config": "data/configs/axis1_combo.json (promoted to DEFAULT_TACTICAL_EXECUTOR_CONFIG)",
+      "recommended_live_search": "--search --search-plans 3 --search-worlds 1 (+2.78s/decision on 1 thread / 2 vCPUs)",
+      "recommended_max_search": "--search --search-plans 4 --search-worlds 1 (+3.64s/decision on 1 thread)",
+      "metrics_vs_static_v1_runA": {
+        "heldout_950k_120g_search4x1": {
+          "mean_place": 3.869,
+          "opp_mean_place": 4.492,
+          "pladv": 0.622,
+          "se": 0.104,
+          "z": 5.96,
+          "team_win_pct": 65.8
+        },
+        "dev_160g_pooled_zero_search": {
+          "mean_place": 4.029,
+          "pladv": 0.49,
+          "se": 0.091,
+          "z": 5.36,
+          "team_win_pct": 62.5
+        },
+        "dev_160g_pooled_search4x1_T085": {
+          "mean_place": 3.935,
+          "pladv": 0.644,
+          "se": 0.107,
+          "z": 6.02,
+          "team_win_pct": 66.3
+        },
+        "dev_160g_pooled_search4x1_T100": {
+          "mean_place": 3.956,
+          "pladv": 0.596,
+          "se": 0.101,
+          "z": 5.91,
+          "team_win_pct": 66.3
+        }
+      },
+      "guardrails_zero_search": {
+        "builtin_ai_900k_40g": {
+          "mean_place": 2.35,
+          "team_win_pct": 100.0,
+          "status": "PASS"
+        },
+        "commander_910k_80g": {
+          "mean_place": 3.696,
+          "opp_mean_place": 4.629,
+          "pladv": 0.933,
+          "se": 0.151,
+          "team_win_pct": 66.2,
+          "status": "PASS"
+        }
+      },
+      "h2h_vs_pposync2_ema180_160g_zero_search": {
+        "mean_place": 4.213,
+        "pladv": 0.044,
+        "se": 0.061,
+        "team_win_pct": 53.7
+      },
+      "bytes": 13655954,
+      "sha256": "ad6c34c38f0fc7389d15128bdf00aa2a1eceb8a8064a26b75886857d08bddb52"
+    },
+    {
+      "file": "data/champions/pposync2_ema180.pt",
+      "role": "RUNNER_UP_CHAMPION (PPO_SYNC2 ema_180)",
+      "metrics_vs_static_v1_runA": {
+        "heldout_950k_120g_search4x1": {
+          "mean_place": 3.931,
+          "opp_mean_place": 4.533,
+          "pladv": 0.603,
+          "se": 0.116,
+          "z": 5.2,
+          "team_win_pct": 63.3
+        },
+        "dev_160g_pooled_zero_search": {
+          "mean_place": 4.067,
+          "pladv": 0.348,
+          "se": 0.078,
+          "z": 4.49,
+          "team_win_pct": 55.0
+        },
+        "dev_160g_pooled_search4x1_T085": {
+          "mean_place": 3.871,
+          "pladv": 0.715,
+          "se": 0.102,
+          "z": 7.0,
+          "team_win_pct": 65.6
+        },
+        "dev_160g_pooled_search4x1_T100": {
+          "mean_place": 3.873,
+          "pladv": 0.763,
+          "se": 0.094,
+          "z": 8.14,
+          "team_win_pct": 65.0
+        }
+      },
+      "guardrails_zero_search": {
+        "builtin_ai_900k_40g": {
+          "mean_place": 2.375,
+          "team_win_pct": 100.0,
+          "status": "PASS"
+        },
+        "commander_910k_80g": {
+          "mean_place": 3.754,
+          "opp_mean_place": 4.508,
+          "pladv": 0.754,
+          "se": 0.157,
+          "team_win_pct": 65.0,
+          "status": "PASS"
+        }
+      },
+      "bytes": 13655954,
+      "sha256": "bc483f31429aedd1d3c8b250229d46dee6ea6ec7e814979ab1e7eab4463ab7c8"
+    },
+    {
+      "file": "data/champions/pposync2_soup_late3.pt",
+      "role": "PPO_SYNC2_LATE_SOUP (ema_140/160/180)",
+      "metrics_vs_static_v1_runA": {
+        "dev_160g_pooled_zero_search": {
+          "mean_place": 4.054,
+          "pladv": 0.365,
+          "se": 0.07,
+          "z": 5.22,
+          "team_win_pct": 54.4
+        },
+        "dev_160g_pooled_search3x1": {
+          "mean_place": 3.919,
+          "pladv": 0.625,
+          "se": 0.093,
+          "z": 6.74,
+          "team_win_pct": 62.5
+        },
+        "dev_160g_pooled_search4x1_T085": {
+          "mean_place": 3.902,
+          "pladv": 0.623,
+          "se": 0.096,
+          "z": 6.46,
+          "team_win_pct": 63.1
+        }
+      },
+      "bytes": 13658897,
+      "sha256": "48d3494a2a408f9e19d8d37f774892be5db588d5407749a9ac337bd6b3024c53"
+    },
+    {
+      "file": "data/champions/pposync3_soup_late3.pt",
+      "role": "PPO_SYNC3_LATE_SOUP (ema_60/80/100)",
+      "metrics_vs_static_v1_runA": {
+        "dev_160g_pooled_zero_search": {
+          "mean_place": 4.06,
+          "pladv": 0.352,
+          "se": 0.079,
+          "z": 4.47,
+          "team_win_pct": 55.0
+        }
+      },
+      "bytes": 13658897,
+      "sha256": "d4e6aca8bb161ff7d4dcb04c9666a12f50d6a4f4befc46b6b03726a27a917795"
+    },
+    {
+      "file": "data/champions/pposync1_best.pt",
+      "role": "PHASE3_CHAMPION (PPO_SYNC1 ema_160)",
+      "metrics_vs_static_v1_runA": {
+        "heldout_950k_120g_search3x1": {
+          "mean_place": 4.011,
+          "opp_mean_place": 4.411,
+          "pladv": 0.4,
+          "se": 0.121,
+          "z": 3.31,
+          "team_win_pct": 65.8
+        },
+        "dev_160g_pooled_zero_search": {
+          "mean_place": 4.16,
+          "pladv": 0.206,
+          "se": 0.068,
+          "z": 3.03,
+          "team_win_pct": 58.1
+        }
+      },
+      "bytes": 13655954,
+      "sha256": "078dc580e489c0e4c99496b9de659135d93e82767ef4115b976c7f0601a5075d"
+    },
+    {
+      "file": "data/configs/axis1_combo.json",
+      "role": "WINNING_EXECUTOR_CONFIG (promoted to DEFAULT_TACTICAL_EXECUTOR_CONFIG)",
+      "bytes": 204,
+      "sha256": "f7ff91005565cf680f3e20aa093859021f4a890f6221f51f4f08156781e0c60d"
+    }
+  ]
+}

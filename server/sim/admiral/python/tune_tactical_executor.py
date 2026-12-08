@@ -63,22 +63,44 @@ SEARCH_SPACE: dict[str, tuple[str, float, float, float]] = {
     # Combat & border deterrence
     "borderGuardCap": ("int", 8, 45, 22),
     "borderGuardFrac": ("float", 0.05, 0.35, 0.15),
+    # Axis 1 additive mechanisms (no-op defaults)
+    "stripNegativeWeaponCarriers": ("bool", 0, 1, 0),
+    "smugglerFerryMinShips": ("int", 0, 220, 0),
+    "smugglerFerryMinEta": ("int", 0, 36, 0),
+    "rivalKnockoutBonus": ("float", 0.0, 1.2, 0.0),
+    "frontierFurthestFirstBonus": ("float", 0.0, 1.0, 0.0),
+    "voronoiBorderGuardScale": ("float", 0.0, 0.8, 0.0),
+    "specialistsTechMinScience": ("int", 0, 55, 0),
+    "specialistsTechTargetLevel": ("int", 0, 8, 0),
 }
 
 
 def default_config() -> dict:
-    return {
-        k: (int(v[3]) if v[0] == "int" else float(v[3]))
-        for k, v in SEARCH_SPACE.items()
-    }
+    out = {}
+    for k, (kind, _, _, d) in SEARCH_SPACE.items():
+        if kind == "bool":
+            out[k] = bool(d)
+        elif kind == "int":
+            out[k] = int(d)
+        else:
+            out[k] = float(d)
+    return out
 
 
 def _round_config(raw: dict) -> dict:
     out = {}
-    for k, (kind, lo, hi, _) in SEARCH_SPACE.items():
-        val = float(raw[k])
+    for k, (kind, lo, hi, d) in SEARCH_SPACE.items():
+        if k not in raw:
+            val = float(d)
+        else:
+            val = float(raw[k])
         val = min(max(val, lo), hi)
-        out[k] = int(round(val)) if kind == "int" else round(val, 4)
+        if kind == "bool":
+            out[k] = bool(round(val))
+        elif kind == "int":
+            out[k] = int(round(val))
+        else:
+            out[k] = round(val, 4)
     return out
 
 
@@ -97,7 +119,12 @@ class MirrorEvaluator:
             )
         )
         self.best_full_score = -1e9
+        self.best_full_pl_adv = -1e9
+        self.best_full_win_rate = -1.0
         self.best_config: dict = default_config()
+        if getattr(args, "init_config", None):
+            loaded = json.loads(Path(args.init_config).read_text())
+            self.best_config = _round_config({**default_config(), **loaded})
         self.history: list[dict] = []
         self.out_dir = Path(args.out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
@@ -107,6 +134,8 @@ class MirrorEvaluator:
         return evaluate_suite(
             seeds=seeds,
             checkpoint=self.args.checkpoint,
+            checkpoint_b=getattr(self.args, "checkpoint_b", None),
+            head_mix=getattr(self.args, "head_mix", None),
             opponent=self.args.opponent,
             opponent_baseline=self.args.opponent_baseline,
             executor_config=cfg,
@@ -123,6 +152,20 @@ class MirrorEvaluator:
             )
             return pl_adv + self.args.win_weight * win_adv
         return pl_adv
+
+    def _is_lex_better(self, summary: dict) -> bool:
+        pl_adv = float(summary.get("place_advantage", -1e9))
+        win_rate = float(summary.get("admiral_win_rate", 0.0))
+        band = float(getattr(self.args, "lex_band", 0.10))
+        if self.best_full_pl_adv <= -1e8:
+            return True
+        if pl_adv > self.best_full_pl_adv + band:
+            return True
+        if pl_adv >= self.best_full_pl_adv - band and win_rate > self.best_full_win_rate + 1e-9:
+            return True
+        if abs(win_rate - self.best_full_win_rate) <= 1e-9 and pl_adv > self.best_full_pl_adv:
+            return True
+        return False
 
     def evaluate(self, trial_id: int, raw_cfg: dict) -> tuple[float, dict]:
         cfg = _round_config(raw_cfg)
@@ -169,23 +212,31 @@ class MirrorEvaluator:
             }
             final_score = self.score_of(final_summary)
 
-        if (promoted or not self.extra_seeds) and final_score > self.best_full_score:
-            self.best_full_score = final_score
-            self.best_config = dict(cfg)
-            (self.out_dir / "best_config.json").write_text(
-                json.dumps(self.best_config, indent=2) + "\n"
-            )
+        if (promoted or not self.extra_seeds):
+            if final_score > self.best_full_score:
+                self.best_full_score = final_score
+            if self._is_lex_better(final_summary):
+                self.best_full_pl_adv = max(
+                    self.best_full_pl_adv, float(final_summary["place_advantage"])
+                )
+                self.best_full_win_rate = float(final_summary["admiral_win_rate"])
+                self.best_config = dict(cfg)
+                (self.out_dir / "best_config.json").write_text(
+                    json.dumps(self.best_config, indent=2) + "\n"
+                )
 
         rec = {
             "trial": trial_id,
             "promoted": promoted,
             "score": round(final_score, 4),
             "screen_score": round(score1, 4),
+            "admiral_mean_place": round(float(final_summary["admiral_mean_place"]), 4),
             "place_advantage": round(float(final_summary["place_advantage"]), 4),
             "place_advantage_se": round(
                 float(final_summary["place_advantage_se"]), 4
             ),
             "admiral_win_rate": round(float(final_summary["admiral_win_rate"]), 4),
+            "opponent_win_rate": round(float(final_summary["opponent_win_rate"]), 4),
             "sec": round(time.time() - t0, 1),
             "config": cfg,
         }
@@ -195,6 +246,7 @@ class MirrorEvaluator:
         print(
             f"[trial {trial_id:03d}] promoted={promoted} score={final_score:+.3f} "
             f"PlAdv={rec['place_advantage']:+.3f}±{rec['place_advantage_se']:.3f} "
+            f"mean_pl={rec['admiral_mean_place']:.3f} "
             f"win={rec['admiral_win_rate']*300:.1f}% ({rec['sec']}s)",
             flush=True,
         )
@@ -204,14 +256,21 @@ class MirrorEvaluator:
 def run_optuna(evaluator: MirrorEvaluator, trials: int, seed: int) -> None:
     import optuna
 
-    sampler = optuna.samplers.TPESampler(seed=seed)
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    sampler = optuna.samplers.TPESampler(seed=seed, multivariate=True, n_startup_trials=8)
     study = optuna.create_study(direction="maximize", sampler=sampler)
-    study.enqueue_trial(default_config())
+    init_trial = {
+        k: (int(v) if isinstance(v, bool) else v)
+        for k, v in evaluator.best_config.items()
+    }
+    study.enqueue_trial(init_trial)
 
     def objective(trial):
         cfg = {}
         for k, (kind, lo, hi, _) in SEARCH_SPACE.items():
-            if kind == "int":
+            if kind == "bool":
+                cfg[k] = bool(trial.suggest_int(k, 0, 1))
+            elif kind == "int":
                 cfg[k] = trial.suggest_int(k, int(lo), int(hi))
             else:
                 cfg[k] = trial.suggest_float(k, float(lo), float(hi))
@@ -227,7 +286,7 @@ def run_vizier(evaluator: MirrorEvaluator, trials: int, seed: int) -> None:
     problem = vz.ProblemStatement()
     root = problem.search_space.root
     for k, (kind, lo, hi, _) in SEARCH_SPACE.items():
-        if kind == "int":
+        if kind in ("int", "bool"):
             root.add_int_param(k, int(lo), int(hi))
         else:
             root.add_float_param(k, float(lo), float(hi))
@@ -237,12 +296,12 @@ def run_vizier(evaluator: MirrorEvaluator, trials: int, seed: int) -> None:
     study_config = vz.StudyConfig.from_problem(problem)
     study_config.algorithm = "DEFAULT"
     study = clients.Study.from_study_config(
-        study_config, owner="admiral", study_id=f"tactical_exec_{seed}"
+        study_config, owner="admiral", study_id=f"tactical_exec_{seed}_{int(time.time())}"
     )
 
     for tid in range(trials):
         if tid == 0:
-            cfg = default_config()
+            cfg = dict(evaluator.best_config)
             score, _ = evaluator.evaluate(tid, cfg)
             continue
         suggestions = study.suggest(count=1)
@@ -254,9 +313,10 @@ def run_vizier(evaluator: MirrorEvaluator, trials: int, seed: int) -> None:
 
 def run_evo(evaluator: MirrorEvaluator, trials: int, seed: int) -> None:
     rng = np.random.default_rng(seed)
-    # Trial 0: default baseline config
-    score0, _ = evaluator.evaluate(0, default_config())
-    archive: list[tuple[float, dict]] = [(score0, default_config())]
+    # Trial 0: initial/default config
+    init_cfg = dict(evaluator.best_config)
+    score0, _ = evaluator.evaluate(0, init_cfg)
+    archive: list[tuple[float, dict]] = [(score0, init_cfg)]
 
     for tid in range(1, trials):
         # Pick elite parent from top 3 and apply Gaussian perturbation on 3-6 keys
@@ -265,9 +325,12 @@ def run_evo(evaluator: MirrorEvaluator, trials: int, seed: int) -> None:
         keys = list(SEARCH_SPACE.keys())
         n_mut = int(rng.integers(3, min(7, len(keys) + 1)))
         for k in rng.choice(keys, size=n_mut, replace=False):
-            _, lo, hi, _ = SEARCH_SPACE[k]
-            sigma = 0.18 * (hi - lo)
-            parent[k] = float(parent[k]) + float(rng.normal(0.0, sigma))
+            kind, lo, hi, _ = SEARCH_SPACE[k]
+            if kind == "bool":
+                parent[k] = not bool(parent[k])
+            else:
+                sigma = 0.18 * (hi - lo)
+                parent[k] = float(parent[k]) + float(rng.normal(0.0, sigma))
         score, rec = evaluator.evaluate(tid, parent)
         archive.append((score, rec["config"]))
 
@@ -286,6 +349,27 @@ def main() -> None:
         "--checkpoint",
         default="data/baselines/runA_ema490.pt",
         help="Admiral checkpoint for learner seats.",
+    )
+    parser.add_argument(
+        "--checkpoint-b",
+        default=None,
+        help="Optional Model B checkpoint for 5-gene head mixing.",
+    )
+    parser.add_argument(
+        "--head-mix",
+        default=None,
+        help="Optional 5-gene head-mix spec S-B-K-M-F.",
+    )
+    parser.add_argument(
+        "--init-config",
+        default=None,
+        help="Optional path to a .json TacticalExecutorConfig to warm-start Trial 0.",
+    )
+    parser.add_argument(
+        "--lex-band",
+        type=float,
+        default=0.10,
+        help="Lexicographic placement tie-band (within which higher win rate wins).",
     )
     parser.add_argument(
         "--opponent",

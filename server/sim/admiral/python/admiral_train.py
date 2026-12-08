@@ -632,6 +632,8 @@ def ppo_update(
     device: torch.device,
     epochs: int = 3,
     batch_size: int = 64,
+    anchor_model: AdmiralNet | None = None,
+    anchor_budget_kl: float = 0.0,
 ) -> dict[str, float]:
     """Factored Per-Head PPO + Dual Distributional Critic + Aux Belief Update.
 
@@ -788,12 +790,23 @@ def ppo_update(
                     star_x=b_in["star_x"],
                 )
 
+                anchor_kl_loss = adv.new_zeros(())
+                if anchor_model is not None and anchor_budget_kl > 0.0:
+                    with torch.no_grad():
+                        a_out = anchor_model.forward_policy(b_in)
+                    a_alpha = a_out["budget_alpha"]
+                    p_alpha = p_out["budget_alpha"]
+                    a_mean = (a_alpha / a_alpha.sum(dim=-1, keepdim=True).clamp(min=1e-6)).clamp(min=1e-6)
+                    p_mean = (p_alpha / p_alpha.sum(dim=-1, keepdim=True).clamp(min=1e-6)).clamp(min=1e-6)
+                    anchor_kl_loss = (a_mean * (a_mean.log() - p_mean.log())).sum(dim=-1).mean()
+
                 total_loss = (
                     pol_loss
                     - ent_bonus
                     + TRUTH_VALUE_COEF * truth_val_loss
                     + FOG_VALUE_COEF * fog_val_loss
                     + AUX_BELIEF_COEF * belief_loss
+                    + float(anchor_budget_kl) * anchor_kl_loss
                 )
                 stats_acc["policy_loss"].append(float(pol_loss.item()))
                 stats_acc["fog_val_loss"].append(float(fog_val_loss.item()))
@@ -944,6 +957,51 @@ def train(args):
         save_admiral_checkpoint(run_dir / "ckpt_0.pt", model, optimizer, 0)
         save_admiral_checkpoint(run_dir / "ema_0.pt", ema_model, None, 0)
 
+    exec_cfg: dict | None = None
+    if getattr(args, "executor_config", None):
+        raw_ec = str(args.executor_config).strip()
+        exec_cfg = json.loads(Path(raw_ec).read_text()) if Path(raw_ec).exists() else json.loads(raw_ec)
+        print(f"Loaded executor_config with {len(exec_cfg)} keys for learner rollouts", flush=True)
+
+    anchor_model: AdmiralNet | None = None
+    if getattr(args, "anchor_ckpt", None) and float(getattr(args, "anchor_budget_kl", 0.0)) > 0.0:
+        anchor_model = load_admiral_model(
+            n_techs, args.anchor_ckpt, d=args.d_model, n_layers=args.n_layers
+        ).to(device)
+        anchor_model.eval()
+        for p_a in anchor_model.parameters():
+            p_a.requires_grad_(False)
+        print(f"Loaded budget KL anchor model from {args.anchor_ckpt} (coef={args.anchor_budget_kl})", flush=True)
+
+    if getattr(args, "freeze_backbone", False):
+        for p_b in model.backbone.parameters():
+            p_b.requires_grad_(False)
+        print("Froze model.backbone parameters (block-wise PPO)", flush=True)
+
+    if int(getattr(args, "learner_threads", 0)) > 0:
+        torch.set_num_threads(int(args.learner_threads))
+        print(f"Set PPO learner torch.set_num_threads({args.learner_threads})", flush=True)
+
+    freeze_groups_str = str(getattr(args, "freeze_groups", "") or "").strip()
+    if freeze_groups_str:
+        group_prefixes = {
+            "spatial": ("frontier_head.", "posture_head.", "target_none_head.", "target_emp_head."),
+            "posture": ("posture_head.",),
+            "target": ("target_none_head.", "target_emp_head."),
+            "budget": ("budget_head.",),
+            "knobs": ("knob_head.",),
+            "macro": ("research_keep_head.", "research_tech_head.", "spec_head.", "spec_star_head."),
+            "belief": ("belief_head.",),
+        }
+        frozen_names = []
+        for grp in [g.strip() for g in freeze_groups_str.split(",") if g.strip()]:
+            prefs = group_prefixes.get(grp, ())
+            for name, param in model.named_parameters():
+                if name.startswith(prefs):
+                    param.requires_grad_(False)
+                    frozen_names.append(name)
+        print(f"Froze {len(frozen_names)} tensors in groups: {freeze_groups_str}", flush=True)
+
     league = CompactCrossPlayLeague(run_dir / "league.json")
     league.import_commander_dir(args.commander_dir)
     for extra_c in args.commander_ckpt or []:
@@ -1028,6 +1086,7 @@ def train(args):
                 rec_file,
                 ai_cfgs,
                 True,
+                exec_cfg,
             )
             fut = pool.apply_async(_async_rollout_worker, (job,))
             in_flight.append((g_seed, fut))
@@ -1130,6 +1189,7 @@ def train(args):
                             rec_file,
                             ai_cfgs,
                             True,
+                            exec_cfg,
                         )
                     )
 
@@ -1162,6 +1222,8 @@ def train(args):
                 device=device,
                 epochs=args.epochs,
                 batch_size=args.batch_size,
+                anchor_model=anchor_model,
+                anchor_budget_kl=float(getattr(args, "anchor_budget_kl", 0.0)),
             )
             gpu_sec = time.time() - t_gpu
             update_ema(ema_model, model, decay=EMA_DECAY)
@@ -1345,6 +1407,12 @@ def main():
     p.add_argument("--seed", type=int, default=100)
     p.add_argument("--device", default=None)
     p.add_argument("--keep-rollouts", action="store_true")
+    p.add_argument("--executor-config", default=None, help="Optional TacticalExecutorConfig JSON path or string for learner seats.")
+    p.add_argument("--anchor-ckpt", default=None, help="Optional frozen Admiral checkpoint for budget_head KL anchoring.")
+    p.add_argument("--anchor-budget-kl", type=float, default=0.0, help="Dirichlet simplex KL penalty toward anchor budget_head.")
+    p.add_argument("--freeze-backbone", action="store_true", help="Freeze model.backbone for block-wise head PPO.")
+    p.add_argument("--freeze-groups", default="", help="Comma-separated head groups to freeze: spatial,posture,target,budget,knobs,macro,belief.")
+    p.add_argument("--learner-threads", type=int, default=0, help="PyTorch intra-op threads for main PPO learner process (workers stay at 1).")
 
     # Internal flags used when spawning non-blocking background evaluation
     p.add_argument("--internal-eval-ckpt", default=None, help=argparse.SUPPRESS)
