@@ -175,12 +175,13 @@ export const DEFAULT_TACTICAL_EXECUTOR_CONFIG: TacticalExecutorConfig = {
     borderGuardCap: 22,
     borderGuardFrac: 0.15,
 
-    stripNegativeWeaponCarriers: false,
-    smugglerFerryMinShips: 0,
-    smugglerFerryMinEta: 0,
-    rivalKnockoutBonus: 0,
-    frontierFurthestFirstBonus: 0,
-    voronoiBorderGuardScale: 0,
+    // Axis 1 additive upgrades (promoted from 72h campaign winning axis1_combo.json)
+    stripNegativeWeaponCarriers: true,
+    smugglerFerryMinShips: 80,
+    smugglerFerryMinEta: 14,
+    rivalKnockoutBonus: 0.5,
+    frontierFurthestFirstBonus: 0.45,
+    voronoiBorderGuardScale: 0.35,
     specialistsTechMinScience: 0,
     specialistsTechTargetLevel: 0,
 };

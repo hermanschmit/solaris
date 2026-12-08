@@ -172,12 +172,47 @@ Stacking Axis 1 (`axis1_combo.json`) + Axis 4 (`PPO_SYNC2` / `pposync2_soup_late
 
 ---
 
-## Phase 6: Final Consolidation & Championship Finals — In Progress (Started Hour 64.4)
-- Launched `/opt/admiral/run_phase6_finals.py` in `tmux:admiral` (`11:11Z`, ahead of mandatory Hour 65 cutoff):
-  1. **2-vCPU Live Latency Benchmark (`taskset -c 0,1`)** for single-pass, `--search 3x1`, and `--search 4x1` (`< 3.0s/tick` guardrail).
-  2. **Head-to-Head Finals (`940k`+`920k`, 160g swapped):** `pposync3_best` vs `pposync2_ema180` (both `axis1_combo.json`, 0 search).
-  3. **Guardrails (`pposync3_best + axis1_combo`, 0 search):** Built-in AI (`900k`, 40g) & Commander (`910k`, 80g swapped).
-  4. **FINAL Held-Out Validation #5/5 (`950000`–`950059`, 120g vs static `v1` `runA_ema490.pt`):** `pposync3_best.pt + axis1_combo.json + --search 4x1 (T=0.85)` — direct apples-to-apples comparison against Held-Out #4/5 (`pposync2_ema180 + 4x1`: `3.931 / +0.603±0.116 / 63.3%`).
+## Phase 6: Final Consolidation & Championship Finals — Complete (Hours 64.4–66.1)
+
+### 1. 2-vCPU Live Latency Benchmark (`taskset -c 0,1`, `OMP_NUM_THREADS=1`, `pposync3_best.pt + axis1_combo.json`)
+Measured over 2 full 10-player games (`940000`–`940001`, `~107.5` cycle-start decisions across 3 Admiral seats):
+- **Single-pass (`0` search):** `105.0s` total (`0.976s/decision` upper bound including all 24-tick TS game simulation; actual neural forward pass `< 0.10s`).
+- **`--search 3x1` (Recommended Live `< 3s` Preset):** `+2.779s/decision` search overhead on 1 single PyTorch thread (**PASS `< 3.0s/tick` guardrail**).
+- **`--search 4x1` (Max-Strength Preset):** `+3.644s/decision` search overhead on 1 single PyTorch thread (`~1.8–2.4s/decision` on 2 threads).
+
+### 2. Head-to-Head Championship Finals (`940k` + `920k`, 160 Mirror Games, `--swap-seats`)
+Direct head-to-head (`pposync3_best.pt` vs `pposync2_ema180.pt`, both with `axis1_combo.json`, 0 search):
+- `940k` (80g): `mean_pl = 4.192` (opp `4.346`) | `PlAdv = +0.154 ± 0.090` | `team_win = 52.5%` (opp `47.5%`)
+- `920k` (80g): `mean_pl = 4.233` (opp `4.167`) | `PlAdv = -0.067 ± 0.084` | `team_win = 55.0%` (opp `45.0%`)
+- **160g Pooled H2H:** **`pposync3_best` wins** (`PlAdv = +0.044 ± 0.061`, **`team_win = 53.7%` (86–74)** — winning both banks on Win Rate).
+
+### 3. Mandatory Non-Regression Guardrails (`pposync3_best.pt + axis1_combo.json`, 0 search)
+- **Built-in AI Sanity (`900000`–`900039`, 40g):** **`mean_pl = 2.350`** (`<= 2.55`, best of campaign) | **`100.0%` team win** (`>= 97.5%`) — **PASS**.
+- **Commander Benchmark (`910000`–`910039`, 80g swapped vs `commander_ema1117.pt`):** **`mean_pl = 3.696`** (opp `4.629`) | **`PlAdv = +0.933 ± 0.151 (+6.18σ)`** | **`66.2%` team win** — **PASS** (more than doubles `runA_ema490`'s `+0.408`).
+
+### 4. FINAL Held-Out Validation #5 / 5 (`950000`–`950059`, 120 Mirror Games vs Static `v1` `runA_ema490.pt`)
+- **Ultimate Champion:** **`pposync3_best.pt` + `axis1_combo.json` (now `DEFAULT_TACTICAL_EXECUTOR_CONFIG`) + `--search 4x1 (T=0.85)`**
+- **Result:** **`admiral_mean_place = 3.869`** (opp `4.492`) | **`PlAdv = +0.622 ± 0.104 (+5.96σ)`** | **`team_win = 65.8% (79–41)`** (opp `34.2%`)!
+- **Complete 5-Evaluation Held-Out Progression (`950000`–`950059`, 120g vs Static `v1` `runA_ema490.pt`):**
+
+| Eval # | Candidate | Mean Place | Opp MeanPl | PlAdv (`±SE`) | Significance | Team Win% |
+| :---: | :--- | :---: | :---: | :---: | :---: | :---: |
+| `#1/5` | `runA_ema490` + `DEFAULT` (0 search) | 4.233 | 4.233 | `+0.000` | — | 50.0% |
+| `#2/5` | `runA_ema490` + `axis1_combo` (0 search) | 4.211 | 4.214 | `+0.003 ± 0.067` | `+0.04σ` | 52.5% |
+| `#3/5` | `pposync1_best` + `axis1_combo` + `3x1` | 4.011 | 4.411 | `+0.400 ± 0.121` | `+3.31σ` | 65.8% |
+| `#4/5` | `pposync2_ema180` + `axis1_combo` + `4x1` | 3.931 | 4.533 | `+0.603 ± 0.116` | `+5.20σ` | 63.3% |
+| **`#5/5`** | **`pposync3_best` + `axis1_combo` + `4x1`** | **3.869** | **4.492** | **`+0.622 ± 0.104`** | **`+5.96σ`** | **65.8% (79–41)** |
+
+### 5. Code Promotion, Full Test Suite & Packaging
+- **Executor Promotion:** Promoted the 6 winning `axis1_combo.json` parameters (`stripNegativeWeaponCarriers: true`, `smugglerFerryMinShips: 80`, `smugglerFerryMinEta: 14`, `rivalKnockoutBonus: 0.5`, `frontierFurthestFirstBonus: 0.45`, `voronoiBorderGuardScale: 0.35`) into `DEFAULT_TACTICAL_EXECUTOR_CONFIG` in `server/sim/admiral/tacticalExecutor.ts` while preserving `tacticalExecutorV1.ts`, `admiral_net_v1.py`, and `server/data/baselines/` 100% untouched.
+- **Test Suite (100% Green):**
+  - `npm run check --workspace=server` (`tsc --noEmit`): **PASS (0 errors)**
+  - Jasmine (`admiral.spec.ts`, `simFixes.spec.ts`, `snapshotFixes.spec.ts`, `liveAdmiral.spec.ts`): **40 specs, 0 failures**
+  - Python (`python3 -m unittest sim/admiral/python/test_admiral.py`): **7 tests, OK**
+- **Packaged Deliverables (`45.63.75.134`):**
+  - Tarball: `/root/admiral_72h_champions.tar.gz` (`60 MB`, SHA-256 `b501d64ef2b7e829b44cdb3ec54757977118b0b9ee9bf2584b5238f9fb4088a3`) containing `pposync3_best.pt`, `pposync2_ema180.pt`, `pposync2_soup_late3.pt`, `pposync3_soup_late3.pt`, `pposync1_best.pt`, `axis1_combo.json`, and `CHAMPIONS_MANIFEST.json`.
+  - Manifest tracked in repo: `server/data/champions/CHAMPIONS_MANIFEST.json`.
+
 
 
 
