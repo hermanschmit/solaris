@@ -480,10 +480,10 @@ class LiveRpcServer:
         res_mask = args.get("researchAllowedMask")
         banned_specs = args.get("bannedStarSpecialists")
         contested_stars = args.get("contestedUnownedStars")
-        n_plans = max(2, int(args.get("nPlans", 4)))
-        n_worlds = max(1, int(args.get("nWorlds", 2)))
+        n_plans = max(2, int(args.get("nPlans", 8)))
+        n_worlds = max(1, int(args.get("nWorlds", 3)))
         seed = int(args.get("seed", 1))
-        temp = float(args.get("temperature", 1.15))
+        temp = float(args.get("temperature", 0.85))
 
         np_in = build_admiral_inputs(
             self.static,

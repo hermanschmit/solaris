@@ -83,6 +83,9 @@ async function main() {
                 "  --rps <n>                   Max requests/second (default: 3; use 2 for Two-Hybrid Docker)",
                 "  --grace-ticks <n>           Idle grace ticks for human-created carriers (default: 2)",
                 "  --search                    Enable 1-cycle fog-legal lookahead at cycle start",
+                "  --search-plans <n>          Number of candidate plans for --search (default: 8)",
+                "  --search-worlds <n>         Number of sampled belief worlds for --search (default: 3)",
+                "  --search-temperature <t>    Sampling temperature for --search plans (default: 0.85)",
                 "  --once                      Run a single synchronization/planning pass and exit",
             ].join("\n"),
         );
@@ -141,6 +144,18 @@ async function main() {
             : undefined,
         headMix: args["head-mix"] ? String(args["head-mix"]) : undefined,
         useSearchPlanner: Boolean(args.search),
+        searchPlans:
+            args["search-plans"] !== undefined
+                ? Math.max(2, Number(args["search-plans"]))
+                : undefined,
+        searchWorlds:
+            args["search-worlds"] !== undefined
+                ? Math.max(1, Number(args["search-worlds"]))
+                : undefined,
+        searchTemperature:
+            args["search-temperature"] !== undefined
+                ? Number(args["search-temperature"])
+                : undefined,
         backfillMaxTicks: Number(args["backfill-ticks"] ?? 24),
         enableSockets: !args.once,
         approvalHandler: mode === "approval" ? promptApproval : undefined,

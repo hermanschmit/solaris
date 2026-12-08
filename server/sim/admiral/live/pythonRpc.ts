@@ -138,6 +138,7 @@ export class PythonAdmiralBridge {
         nPlans?: number;
         nWorlds?: number;
         seed?: number;
+        temperature?: number;
     }): Promise<PythonSearchProposal> {
         return this.call("propose_search", params);
     }

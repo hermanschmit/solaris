@@ -71,17 +71,17 @@ SOLARIS_PASSWORD='your-password' \
     --state data/live/state_alpha.db \
     --once
 
-# 2. Continuous Autonomous daemon with 150cr reserve & 1-cycle lookahead search:
+# 2. Continuous Autonomous daemon with 150cr reserve & 1-cycle 8x3 lookahead search:
 SOLARIS_API=http://localhost:3000 \
 SOLARIS_EMAIL=alpha@solaris.local \
 SOLARIS_PASSWORD='your-password' \
   npx tsx server/sim/admiral/live/cli.ts \
     --game <gameId> \
     --mode autonomous \
-    --checkpoint data/admiral3/ema_490.pt \
+    --checkpoint data/champions/pposync3_best.pt \
     --cash-reserve 150 \
     --rps 2 \
-    --search \
+    --search --search-plans 8 --search-worlds 3 --search-temperature 0.85 \
     --state data/live/state_alpha.db
 ```
 
