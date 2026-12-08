@@ -1,78 +1,94 @@
 # Admiral — Autonomous Research & Exploration Axes
 
-This document defines the menu of allowed and encouraged research directions for autonomous `/goal` optimization runs on `Admiral`, complementing [`EVAL_PROTOCOL.md`](./EVAL_PROTOCOL.md), [`EXPERIMENTS_AND_LESSONS.md`](./EXPERIMENTS_AND_LESSONS.md), and [`BACKLOG.md`](./BACKLOG.md).
+This document defines the menu of allowed and encouraged research directions for autonomous `/goal` optimization runs on `Admiral`, complementing [`EVAL_PROTOCOL.md`](./EVAL_PROTOCOL.md), [`EXPERIMENTS_AND_LESSONS.md`](./EXPERIMENTS_AND_LESSONS.md), [`BACKLOG.md`](./BACKLOG.md), and the completed 72-hour campaign log [`GOAL_72H_LOG.md`](./GOAL_72H_LOG.md).
 
 > **Operating Invariants Across All Axes:**
 > 1. **Lexicographic Objective:** Optimize mirror-paired Mean Placement / `place_advantage` (`--opponent data/baselines/runA_ema490.pt --opponent-baseline v1 --swap-seats`) first; treat candidates within `|Δ place| <= 0.10` as tied on placement and rank them strictly by higher **Win Rate**.
 > 2. **Single-Codebase Parameterized Executor Rule:** Never fork competing git branches for `tacticalExecutor.ts` variants. Every new mechanism or heuristic added to `tacticalExecutor.ts` **must** be controlled by new fields in `TacticalExecutorConfig` whose default values in `DEFAULT_TACTICAL_EXECUTOR_CONFIG` are exact no-ops (`false` / `0` / `1.0`), so all competing executor variants are expressed purely as `.json` files.
 
+> **72-Hour Campaign Baseline (Dec 2026, `admiral-72h-campaign`):**
+> Stacking **Axis 1** (`axis1_combo.json`, now promoted into `DEFAULT_TACTICAL_EXECUTOR_CONFIG`) + **Axis 4** (3-generation synchronous zero-staleness budget-anchored League PPO: `pposync3_best.pt`) + **Axis 5** (unstructured stochastic lookahead `--search 4x1`) lifted Held-Out (`950000`–`950059`, 120g vs static `v1` `runA_ema490.pt`) from `4.233 / +0.000 / 50.0%` to **`3.869 / +0.622 ± 0.104 (+5.96σ) / 65.8% team win`**, with zero-search 160g pooled dev reaching **`4.029 / +0.490 ± 0.091 (+5.36σ) / 62.5%`**. Future campaigns should start from `pposync3_best.pt` + the promoted `DEFAULT_TACTICAL_EXECUTOR_CONFIG`.
+
 ---
 
 ## Axis 1 — Additive Parameterized `TacticalExecutor` Upgrades (`server/sim/admiral/tacticalExecutor.ts`)
 
-- Use `compare_sbd_profiles.py` and loss-game trace inspection (seats placing 5th–10th) to design surgical solver mechanisms, **exposing every new mechanism as backwards-compatible `TacticalExecutorConfig` hyperparameters** (defaulting to off/identity in `DEFAULT_TACTICAL_EXECUTOR_CONFIG` until final consolidation):
-  - **Late-Game *Smuggler* Blitz & Mega-Ferries (`BACKLOG.md` #2):** Hire *Smuggler* (`id=5`, `2x` speed) on high-ship rear-to-front ferries or cross-border blitz strikes when `eta_2x` beats defender reinforcement windows (`enableSmugglerRaids`, `smugglerMinShips`, etc.), paired with `stripNegativeWeaponCarrierOnArrival` (`action: "dropAll"` auto-strip on arrival so *Smuggler* `-1`, *Explorer* `-3`, and *Admiral* `-1` never defend counter-attacks).
-  - **Tick-0 Spawn & Basin Topology Scalers (`BACKLOG.md` #4):** Parameterize early defense deterrence, *Mineral Extractor* priority, and expansion aggressiveness by local Voronoi geometry (`voronoiBorderGuardScale`, `binaryBasinTerraformBoost`, border porosity).
-  - **Single-Rival Knockout Concentration:** Add knobs that concentrate Warp-Gate highways and *Siege Breaker* / *Colonel* Time-on-Target strikes onto weakened or bleeding rivals rather than stalling across multiple active borders.
-- **Verification & Registration:** Verify each newly added mechanism has exact `0.0` overhead/drift when set to its default no-op value, screen active settings on `940000`–`940015` -> `940000`–`940039`, and register surviving fields into `tune_tactical_executor.py`.
+- **72h Campaign Status — Explored & Promoted (6 of 8 Knobs):**
+  - **Proven & Promoted into `DEFAULT_TACTICAL_EXECUTOR_CONFIG`** (archived in `server/data/configs/axis1_combo.json`): `stripNegativeWeaponCarriers: true`, `smugglerFerryMinShips: 80`, `smugglerFerryMinEta: 14`, `rivalKnockoutBonus: 0.5`, `frontierFurthestFirstBonus: 0.45`, `voronoiBorderGuardScale: 0.35`. Alone on `runA_ema490` these added `+2.5%` held-out win rate; co-trained with League PPO they unlocked strong synergy.
+  - **Ruled Out (kept at `0`):** Heuristic `specialistsTechMinScience` / `specialistsTechTargetLevel` forcing hurt placement (`axis1_combo_spec.json` regressed vs `axis1_combo.json`).
+- **Remaining Open Directions:**
+  - **Offensive *Smuggler* Cross-Border Blitz Raids (`BACKLOG.md` #2):** Current promoted knobs cover rear-to-front *Smuggler* mega-ferries + arrival stripping; proactive cross-border *Smuggler* strikes when `eta_2x` beats defender reinforcement windows remain unexplored.
+  - **Binary-Basin Terraform Boost & Border Porosity (`BACKLOG.md` #4):** Parameterize early *Mineral Extractor* priority and expansion aggressiveness using local basin geometry beyond `voronoiBorderGuardScale`.
+  - **Synchronized Time-on-Target / Closing-Game Aggression:** Knobs specifically targeting 1st-place conversion (e.g., Warp-Gate highway concentration and multi-carrier arrival sync against the #1/#2 rival in late cycles).
+  - Always verify exact `0.0` drift when new fields are at no-op defaults before registering them in `tune_tactical_executor.py`.
 
 ---
 
 ## Axis 2 — Joint Hyperparameter Optimization via Optuna / Vizier (`tune_tactical_executor.py`)
 
-- Run multi-fidelity Common-Random-Numbers mirror tuning (`--backend optuna` CMA-ES/TPE or `--backend vizier`) jointly over the original 20 `TacticalExecutorConfig` parameters **plus** newly added feature flags/thresholds, saving top distinct winners as named `.json` presets (`server/data/configs/*.json`).
-- Adapt or wrap the tuner objective so trials explicitly optimize the **lexicographic goal** (`place_advantage` first, breaking ties within `0.10` placement by higher `win_rate`).
-- Pit top `.json` presets directly against each other in-process via `--executor-config candA.json --opponent-executor-config candB.json --swap-seats`.
-- Re-tune `TacticalExecutorConfig` after major `AdmiralNet` checkpoint improvements, and pass the strongest `.json` config into PPO rollouts when co-training policy + tuned executor.
+- **72h Campaign Status — Partially Explored (Limited ROI on `runA`):**
+  - **Lessons / Dead Ends:** Univariate Optuna TPE across all 28 `TacticalExecutorConfig` dimensions on `runA_ema490` failed to beat hand-crafted `axis1_combo.json` under noisy 32–80g screens; `google-vizier[jax]` hit a `jax 0.12.1` compatibility issue (non-JAX Vizier worked but lacked GP correlation).
+- **Remaining Open Directions:**
+  - **Correlated CMA-ES on a Compact 8–12D Subset Paired With `pposync3_best.pt`:** Re-tune only the highest-leverage thresholds (`borderGuard*`, `frontier*`, `smuggler*`, `rivalKnockoutBonus`, `siegeBreaker*`) jointly against **`pposync3_best.pt`** (not `runA`) using `--backend optuna` with `CmaEsSampler` and the lexicographic objective (`place_advantage`, tie-breaking within `0.10` by `win_rate`).
+  - Re-evaluate top `.json` presets both zero-search and under `--search 4x1` / `8x3`, and pit presets directly head-to-head via `--executor-config candA.json --opponent-executor-config candB.json --swap-seats`.
 
 ---
 
 ## Axis 3 — 5-Gene Head Mixing & Offline Hybrid Distillation (`head_mix_eval.py`, `admiral_distill.py`)
 
-- Test 5-gene (`S-B-K-M-F`) combinations across Run A (`runA_ema490.pt`), Run B (`runB_ema700.pt`), Run C (`runC_ema200.pt`), and newly trained checkpoints — e.g., pairing Run C's early *Pathfinder* / island-breakout spatial & specialist tempo with Run A's strong Science + Warp-Gate `budget_head` and Run B's survival/closing traits.
-- Distill winning multi-backbone hybrids into fast single-backbone `.pt` checkpoints via `admiral_distill.py`, following `EXPERIMENTS_AND_LESSONS.md` Trap #4 (zero-initialize the final linear layer of swapped `knob_head` + `--head-warmup-epochs 2` + decomposed simplex/concentration `budget_head` loss).
+- **72h Campaign Status — Explored & Superseded by League PPO:**
+  - Distilling the `CAAA_AC` head mix (`distill_CAAA_AC.pt`) produced a clean single-backbone checkpoint, but synchronous budget-anchored League PPO directly from `runA` -> `pposync1` -> `pposync2` -> `pposync3` outperformed offline mixing by a wide margin.
+- **Remaining Open Directions:**
+  - **Cross-Generation Ensemble Distillation:** Distill an ensemble of `pposync3_best.pt` + `pposync2_ema180.pt` (which have complementary placement vs win-rate profiles) or distill multi-world lookahead policies (see Axis 5 Expert Iteration) into a single fast backbone.
 
 ---
 
 ## Axis 4 — `AdmiralNet` Cross-Lineage League PPO, Anchoring & Model Soup (`admiral_train.py`)
 
-- Run targeted cross-lineage League PPO (`admiral_train.py --async-rollouts --workers 42`) against a diverse, high-pressure opponent pool (`runA_ema490.pt`, `runB_ema700.pt`, `runC_ema200.pt`, `commander_ema1117.pt`, plus built-in AI & personas — **never** pure self-play!).
-- Prevent `budget_head` drift (`EXPERIMENTS_AND_LESSONS.md` Trap #6 & `BACKLOG.md` #3):
-  - Use gentle warm-start learning rates (`--lr 2.5e-5 --lr-trunk 6e-6`) when fine-tuning converged or distilled checkpoints.
-  - Optionally add KL anchoring on `budget_head` toward a strong Science/Warp-Gate teacher (`runA_ema490.pt`) and/or add a late-game (`c12+`) logit floor/prior so PPO explores `Specialists` tech once `science >= 35` and `min(W, M) >= 6` without starving Warp Gates or Science.
-- **Decouple Action-Space Credit Assignment (Coordinate / Block-Wise PPO):** Keep **one shared `.sbd`-pretrained Graph Transformer backbone** (do not split into multiple separate encoder subnets, which increases inference cost and risks `admiral2`-style cold-start collapse), and optionally freeze `backbone` + converged head groups while fine-tuning a single head group (`S`, `B`, `K`, or `M`) at a time to cut active RL action dimensionality from ~45 correlated dimensions to 3–5.
-- Evaluate EMA sweeps and checkpoint weight-averaging ("model soup") across top league snapshots.
+- **72h Campaign Status — Explored & Proven Primary Engine:**
+  - **Proven Recipe (3 Consecutive Generations, Still Climbing at Iter 100):**
+    - **Synchronous zero-staleness rollouts** (28 workers / 28 games per iter, `--learner-threads 28` for PyTorch CPU updates).
+    - **Budget-head KL anchoring** (`--anchor-ckpt data/baselines/runA_ema490.pt --anchor-budget-kl 0.40`) to prevent Science/Warp-Gate drift.
+    - **Frozen zero-lift heads** (`--freeze-groups posture,target`) to cut action-space credit-assignment noise.
+    - **Diverse elite league** (`runA`, `runB`, `runC`, `commander`, plus promoted `pposync*` champions — never pure self-play) and gentle decaying LR (`1.2e-5/3e-6` -> `8e-6/2e-6`).
+    - **Late-window Model Soup:** Averaging converged late snapshots (`pposync2_soup_late3` = `ema_140/160/180`) improved zero-search PlAdv when all members were converged, whereas averaging earlier unconverged snapshots diluted performance.
+  - **Ruled Out:** `--async-rollouts` with ~3.0-iter staleness degraded PPO stability vs synchronous zero-staleness updates; never disable beliefs on PPO-trained checkpoints (`--no-beliefs` crashed `-0.419 ± 0.110 / -3.81σ` because PPO learned a critical belief head).
+- **Remaining Open Directions:**
+  - **Continue to `PPO_SYNC4+`:** `PPO_SYNC3` improved monotonically from `ema40` (`+0.363`) -> `ema60` (`+0.410`) -> `ema80` (`+0.438`) -> `ema100` (`+0.490 / 62.5%` zero-search) with zero plateau — another 100–200 synchronous iters from `pposync3_best.pt` (with `pposync3_best` added to the league and `lr 5e-6 / 1.5e-6`) is the highest-confidence next gain.
+  - **1st-Place / Closing-Game Reward Shaping:** Slightly up-weight 1st-place terminal bonus (while keeping rank reward intact) to push team win rate past `70%` without sacrificing mean placement.
+  - **Block-Wise / Coordinate PPO:** Fine-tune `spatial`/`frontier` or `research` heads individually while freezing `budget` + `trunk` to squeeze remaining credit-assignment SNR.
 
 ---
 
 ## Axis 5 — Lookahead Search (`--search`) & Expert Iteration (`admiral_agent.py`)
 
-- Test structured candidate plan diversity inside `AdmiralSearchPlanner` (proposing distinct postures/targets rather than uniform temperature-`1.15` samples) scored by an updated `fog_critic`.
-- If wall-clock ROI beats raw PPO iterations, test Expert Iteration (generating search-selected cycle-start actions across CPU workers and distilling them back into single-pass `AdmiralNet` weights).
+- **72h Campaign Status — Explored & Proven Major Multiplier:**
+  - **Proven & Promoted to Default:** **Unstructured stochastic 1-cycle lookahead** (`structured_plans=False, greedy_bonus=0.0, T=0.85`) beat structured heuristic perturbations by `+0.26–0.31` PlAdv across both executors (`admiral_agent.py` & `admiral_rollout.py`). Scaling `3x1` -> `4x1` added further lift, pushing Held-Out `950k` to **`3.869 / +0.622 ± 0.104 (+5.96σ) / 65.8%`** (`+2.78s` for `3x1` / `+3.64s` for `4x1` on 1 thread at cycle-start ticks).
+  - **Ruled Out:** Structured heuristic plan perturbations (`--search-structured`) fought the learned policy and consistently underperformed unstructured sampling.
+- **Remaining Open Directions (High ROI, Especially for 1-Hour Live Ticks):**
+  - **Multi-World Belief Averaging (`W > 1`):** Current champion used `4x1` (`W=1` single sampled belief world). For live games with 30–120s compute budgets at cycle start, sweep `6x2`, `8x3`, and `12x4` to suppress fog-of-war hallucinations and prevent value-head over-optimization.
+  - **Dual-Critic Leaf Scoring (`model_b`):** `AdmiralSearchAgent` already supports averaging `0.5 * fog_vals_a + 0.5 * fog_vals_b`. Evaluate pairing `pposync3_best.pt` + `pposync2_ema180.pt` as a 2-model leaf critic to stabilize larger `K` (`8–16`).
+  - **Longer Lookahead Horizon (`lookahead_ticks = 36` or `48`):** Test 1.5–2 cycle rollouts so Economy/Science investments and long carrier chains resolve before leaf scoring.
+  - **Expert Iteration (ExIt):** Generate `--search 4x1` / `8x3` cycle-start action targets across CPU workers and distill them back into single-pass `AdmiralNet` weights (turning 3–30s search strength into `< 0.1s` policy strength, then stacking search on top again).
 
 ---
 
 ## Axis 6 — Head Attribution, Action-Space Pruning & Low-Dimensional Macro Policies (`admiral_net.py`, `admiral_agent.py`)
 
-Because `backbone` (~1.27M params) is already compact and `.sbd`-pretrained while simulation CPU ticks dominate wall-clock time, the main training bottleneck is **action-space credit-assignment noise** across 8 simultaneous heads—not input/parameter dimensionality. Before refactoring any head, run a fast falsifiable diagnostic on existing checkpoints (`runA_ema490.pt`, `runB_ema700.pt`, `runC_ema200.pt`):
-
-### 1. Diagnostic Audit (Zero Retraining Required)
-- **Zero-Head / Prior-Only Ablation (`--swap-seats` on `940000`–`940039`):** Zero one head's neural residual at a time (reverting it to its built-in domain prior) to measure actual `place_advantage` and win-rate lift per head.
-- **Input-Group Occlusion & Prior-Flip Audit (Offline `.sbd` States):** Over ~2,000 stratified early/mid/late states, measure per-head output variance, argmax prior-flip rate, KL/L1 shift when shuffling/masking each input block (`star_x`, `edge_x`, `player_x`, `deltas`, `upgradeCosts`, `tech_x`, `time_x`), and Gradient × Input rankings.
-- **No-Graph Macro Surrogate Probe:** For each `g`-only head (`budget`, `knobs`, `posture`, `research`, `spec`), fit a lightweight linear/tree surrogate from ~15–25 explicit macro/tech/time/border-summary scalars (no star graph). Fidelity `> 90%` (`R² > 0.90` or `> 90%` action agreement) empirically confirms that head does not require the 200-star Graph Transformer.
-
-### 2. Targeted Pruning & Simplification (Gated by Audit Results)
-- **Keep on the Shared Graph Transformer:** `frontier`, `target_player`, `belief_logits`, `fog_critic`, and `truth_critic` genuinely require 200-star relational geometry, multi-hop hyperspace corridors, fog conservation, and topological value estimation.
-- **Externalize Prior-Dominated / Low-SNR Heads to `TacticalExecutorConfig` (Optuna/Vizier-Tuned):**
-  - **`spec_star` & `spec`:** Strongest prune candidates. `spec_star` fires rarely (`hired_mask` is false `> 90%` of cycles) and `sp_star_prior` already encodes star placement; `spec` depends on ~4 scalars (`tokens`, `n_own_specs`, `science`, `under_attack`). Replace with parameterized deterministic/threshold rules if zero-head ablation shows `<= 0` lift.
-  - **`knobs` (`attackMargin`, `maxAttackTicks`, `triageThreshold`):** Conceptually identical to the 20 scalar thresholds in `tune_tactical_executor.py`; fold into `TacticalExecutorConfig` (or a 3-phase early/mid/late schedule) if state variance is low.
-- **Replace `research` With a Small-State Contextual MDP / Tech-Tree Policy:** Research is a monotone discrete progression (~15–25 choices/game) with delayed rewards where PPO struggled to explore late-game `Specialists` tech (`BACKLOG.md` #3). Replace with a compact state-conditioned policy over `(own_levels, max_rival_weapons_gap, hs_unlock_2c, science_rate, phase)` (not a context-free Markov chain)—bootstrapped from winning `.sbd` trajectories and tuned via CMA-ES/Optuna/bandit.
-- **Simplify or Stabilize `posture` & `budget`:**
-  - **`posture`:** Since `decode_admiral_decision` uses `posture` solely to rescale `budget`, `knobs`, and `attackDesire`, test either pruning it or adding hysteresis via a regime-switching Markov transition `P(posture_t | posture_{t-1}, macro_state_t)` to prevent cycle-to-cycle whipsawing.
-  - **`budget`:** Empirically high-impact and must remain state-reactive (not a blind Markov chain), but test feeding a compact ~15–25 feature macro vector detached from the moving 512-dim latent `g` so trunk updates cannot induce Warp-Gate/Science drift.
+- **72h Campaign Status — Zero-Head Audit Completed (`head_attribution_audit.py`):**
+  - **Proven Crown-Jewel Heads (DO NOT PRUNE):** `budget` (`-0.171` PlAdv when zeroed) and **`spec` (`-0.121` PlAdv when zeroed)** — refuting the pre-campaign hypothesis that `spec` was a prune candidate!
+  - **Proven Zero-Lift Heads (Safe to Freeze):** `posture` and `target` showed `~0` lift when zeroed and were frozen (`--freeze-groups posture,target`) throughout `PPO_SYNC1`–`PPO_SYNC3`.
+  - **Belief Head Proven Vital:** `--no-beliefs` crashed `-0.419 ± 0.110 (-3.81σ)` on PPO models — keep `belief_logits` enabled and trained.
+- **Remaining Open Directions:**
+  - **Re-Run `head_attribution_audit.py` on `pposync3_best.pt`:** Check how head attribution shifted after 440 total synchronous PPO iterations (especially `frontier`, `knobs`, and `research`).
+  - **Input-Group Occlusion & No-Graph Surrogate Probes:** Still unrun — measure whether `knobs` or `research` can be simplified or detached from the moving 512-dim trunk.
+  - **Contextual MDP / Tech-Tree Policy for `research`:** Still open for late-game `Specialists` tech (`BACKLOG.md` #3) without hard-coded executor forcing.
+  - **Permanent Pruning / Hysteresis for `posture`:** Since `posture` was frozen for all 3 PPO generations with no loss, test removing or simplifying it cleanly.
 
 ---
 
 ## Axis 7 — Additional Directions & Notes
 
-*(Add further research hypotheses, domain heuristics, or constraints below.)*
+- **Live Diplomatic / Multi-Human Play Validation:** Current benchmarks evaluate 3 Admiral seats vs 3 baseline seats + 4 built-in AI seats in non-diplomatic Standard Solaris. Future work should also benchmark 1-Admiral-vs-9-opponents FFA dynamics and live diplomatic hooks (`TacticalDiplomacyHooks`).
+- **Parallelized Live Lookahead:** Currently `env.lookahead_admiral` runs `K × W` 24-tick TypeScript rollouts sequentially in one Node process (`~0.9s` per rollout). Parallelizing across Node worker threads would cut `8x3` latency from `~22s` to `< 4s` on a 6–8 vCPU server.
+
