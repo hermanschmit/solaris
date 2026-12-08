@@ -155,10 +155,30 @@ Stacking Axis 1 (`axis1_combo.json`) + Axis 4 (`PPO_SYNC2` / `pposync2_soup_late
 
 ---
 
-## Phase 5C & 5D: `PPO_SYNC3` (100 Synchronous Iters, 7-Member Elite League) — In Progress (Hours 51.7–64.5)
-- Launched `/opt/admiral/run_phase5c_ppo3.py` in `tmux:admiral` at `2026-12-07T22:28:24Z` (Hour 51.7).
-- Config: `--init-ckpt data/champions/pposync2_ema180.pt`, `--anchor-ckpt data/baselines/runA_ema490.pt --anchor-budget-kl 0.40`, `--executor-config data/configs/axis1_combo.json`, `--freeze-groups posture,target`, 7-member elite league (`runA, runB, runC, commander, pposync1_best, pposync2_ema180, pposync2_soup_late3`), `--lr 8e-6 --lr-trunk 2e-6`, `--iters 100`, `--seed 6000`.
-- Auto-chains into Stage 5D (~Hours 61.0–64.5): zero-search sweep (`ema_{40,60,80,100}` + `pposync3_soup_late3`), `--search 4x1 (T=0.85, T=1.0)` on `pposync3_best`, and `--search 4x1 (T=0.85)` on `pposync2_soup_late3`.
+## Phase 5C & 5D: `PPO_SYNC3` (100 Synchronous Iters, 7-Member Elite League) — Complete (Hours 51.7–64.4)
+- Completed all **100 / 100 synchronous zero-staleness iterations** (`rc=0`, 9.46h, 12-member league by iter 100, `kl_budget=0.00012`) initialized from `pposync2_ema180.pt` with `--anchor-budget-kl 0.40`, `--executor-config data/configs/axis1_combo.json`, `--freeze-groups posture,target`, `--lr 8e-6 --lr-trunk 2e-6`.
+- **Monotonic Zero-Search Breakthrough (160g pooled `940k`+`920k`, `axis1_combo.json`, vs static `v1` `runA_ema490.pt`):**
+
+| Candidate (`axis1_combo.json`) | Search | Mean Place (`940k` / `920k`) | PlAdv (`±SE`) | Team Win% | 160g Pooled Summary |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| `pposync3_ema40` | None | 4.100 / 4.008 | `+0.363 ± 0.081 (+4.49σ)` | 51.2% | `4.054` (matches `pposync2_soup_late3` at iter 40) |
+| `pposync3_ema60` | None | 4.042 / 4.075 | `+0.410 ± 0.074 (+5.56σ)` | 59.4% | `4.058`, `+5.0%` win jump |
+| `pposync3_ema80` | None | 4.133 / 3.938 | `+0.438 ± 0.080 (+5.50σ)` | 60.0% | `4.035`, sub-3.94 on `920k` |
+| **`pposync3_best` (`ema100`)** | **None** | **4.054 / 4.004** | **`+0.490 ± 0.091 (+5.36σ)`** | **62.5%** | **NEW ZERO-SEARCH RECORD (`4.029`, `+0.125` PlAdv & `+8.1%` win over `pposync2_soup_late3`!)** |
+| `pposync3_soup_late3` (`60/80/100`) | None | 4.142 / 3.979 | `+0.352 ± 0.079 (+4.47σ)` | 55.0% | `4.060` (`ema100` outpaced earlier ckpts) |
+| `pposync2_soup_late3` | `4x1 (T=0.85)` | 3.996 / 3.808 | `+0.623 ± 0.096 (+6.46σ)` | 63.1% | `3.902` |
+| **`pposync3_best` (`ema100`)** | **`4x1 (T=0.85)`** | 4.021 / 3.850 | **`+0.644 ± 0.107 (+6.02σ)`** | **66.3%** | **`3.935`, NEW HIGHEST 160G WIN RATE (`106–54`!)** |
+| `pposync3_best` (`ema100`) | `4x1 (T=1.00)` | 3.996 / 3.917 | `+0.596 ± 0.101 (+5.91σ)` | **66.3%** | `3.956`, sub-4.0 on both banks |
+
+---
+
+## Phase 6: Final Consolidation & Championship Finals — In Progress (Started Hour 64.4)
+- Launched `/opt/admiral/run_phase6_finals.py` in `tmux:admiral` (`11:11Z`, ahead of mandatory Hour 65 cutoff):
+  1. **2-vCPU Live Latency Benchmark (`taskset -c 0,1`)** for single-pass, `--search 3x1`, and `--search 4x1` (`< 3.0s/tick` guardrail).
+  2. **Head-to-Head Finals (`940k`+`920k`, 160g swapped):** `pposync3_best` vs `pposync2_ema180` (both `axis1_combo.json`, 0 search).
+  3. **Guardrails (`pposync3_best + axis1_combo`, 0 search):** Built-in AI (`900k`, 40g) & Commander (`910k`, 80g swapped).
+  4. **FINAL Held-Out Validation #5/5 (`950000`–`950059`, 120g vs static `v1` `runA_ema490.pt`):** `pposync3_best.pt + axis1_combo.json + --search 4x1 (T=0.85)` — direct apples-to-apples comparison against Held-Out #4/5 (`pposync2_ema180 + 4x1`: `3.931 / +0.603±0.116 / 63.3%`).
+
 
 
 
