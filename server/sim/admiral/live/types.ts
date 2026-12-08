@@ -259,6 +259,7 @@ export interface LiveDaemonConfig {
     useSearchPlanner?: boolean;
     searchPlans?: number;
     searchWorlds?: number;
+    searchTemperature?: number;
     backfillMaxTicks?: number;
     enableSockets?: boolean;
     approvalHandler?: (actions: LiveAction[], tick: number) => Promise<boolean>;

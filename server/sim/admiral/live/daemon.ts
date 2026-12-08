@@ -949,9 +949,10 @@ export class LiveAdmiralDaemon {
                 researchAllowedMask: maskPlan.allowedMask,
                 bannedStarSpecialists: allBannedStarSpecs,
                 contestedUnownedStars,
-                nPlans: this.config.searchPlans ?? 4,
-                nWorlds: this.config.searchWorlds ?? 2,
+                nPlans: this.config.searchPlans ?? 8,
+                nWorlds: this.config.searchWorlds ?? 3,
                 seed: tick + 1,
+                temperature: this.config.searchTemperature ?? 0.85,
             });
             resLogits = prop.resLogits;
             this.persisted.beliefTracker = prop.trackerState;
