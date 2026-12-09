@@ -56,6 +56,9 @@ export interface ScenarioStarSpec {
     warpGate?: boolean;
     specialistId?: number | null;
     naturalResources?: { economy: number; industry: number; science: number };
+    homeStar?: boolean;
+    isAsteroidField?: boolean;
+    isNebula?: boolean;
 }
 
 export interface ScenarioCarrierSpec {
@@ -115,6 +118,8 @@ export interface ScenarioSetup {
     opponentMode: "scripted" | "reactive";
     /** Number of ticks to advance the simulation. */
     ticks: number;
+    /** If true, masks ships=null on enemy Nebula / Scrambler stars while exec0 runs. */
+    maskHiddenGarrisons?: boolean;
     /** Decision fed to subject TacticalExecutor (seat 0). */
     decision0?: (ctx: BuiltScenario) => AdmiralDecision;
     /** Decision fed to reactive opponent TacticalExecutor (seat 1). */
@@ -260,9 +265,9 @@ export async function buildScenario(
             specialistId: spec.specialistId ?? null,
             specialistExpireTick: null,
             specialist: null,
-            homeStar: false,
-            isNebula: false,
-            isAsteroidField: false,
+            homeStar: spec.homeStar ?? false,
+            isNebula: spec.isNebula ?? false,
+            isAsteroidField: spec.isAsteroidField ?? false,
             isBinaryStar: false,
             isBlackHole: false,
             isPulsar: false,
@@ -559,7 +564,43 @@ export async function runScenario(
 
     const t0 = performance.now();
     for (let t = 0; t < setup.ticks; t++) {
-        await exec0.executeTick(ctx.game, ctx.p0, dec0, undefined, null, opt0);
+        const masked: {
+            star: Star;
+            ships: number | null;
+            shipsActual: number | null;
+        }[] = [];
+        if (setup.maskHiddenGarrisons) {
+            for (const s of ctx.game.galaxy.stars) {
+                if (
+                    s.ownedByPlayerId &&
+                    s.ownedByPlayerId.toString() !== p0Id &&
+                    (s.isNebula || s.specialistId === 8)
+                ) {
+                    masked.push({
+                        star: s,
+                        ships: s.ships,
+                        shipsActual: s.shipsActual ?? null,
+                    });
+                    s.ships = null;
+                    s.shipsActual = null as any;
+                }
+            }
+        }
+        try {
+            await exec0.executeTick(
+                ctx.game,
+                ctx.p0,
+                dec0,
+                undefined,
+                null,
+                opt0,
+            );
+        } finally {
+            for (const m of masked) {
+                m.star.ships = m.ships;
+                m.star.shipsActual = m.shipsActual as any;
+            }
+        }
         if (exec1) {
             await exec1.executeTick(ctx.game, ctx.p1, dec1);
         }
@@ -2426,6 +2467,1024 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
                     ? `Hedged contested claim: captured ContestedStar and PocketStar1`
                     : `Failed: ownsContested=${wonContested} (owner=${ownerLabel}), ownsPocket=${wonPocket}`,
                 details: { wonContested, wonPocket },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 11. Evacuate negative-weapons friendly carrier sitting in orbit before combat
+    // ------------------------------------------------------------------------
+    {
+        id: "evacuate-debuff-carrier-from-orbit",
+        category: "explorer-defense",
+        title: "Launches/scuttles orbiting negative-weapons carrier (Raider -2) before combat so star holds",
+        description:
+            "StarA (35 ships, W4+1=W5) has an idle 1-ship Raider (-2 weapons) orbiting it. " +
+            "40 attackers @ W4 arrive on Tick 3. If Raider stays in orbit (36 @ W3), StarA falls; " +
+            "if Raider departs to StarB (or scuttles) before Tick 3 combat, StarA (35 @ W5) holds.",
+        setup: (speed) => ({
+            seed: 220,
+            players: {
+                0: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    credits: 500,
+                    creditsSpecialists: 0,
+                },
+                1: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                { key: "StarA", owner: 0, x: 0, y: 0, ships: 35 },
+                { key: "StarB", owner: 0, x: speed * 2, y: 0, ships: 0 },
+                { key: "EnemyOrigin", owner: 1, x: -speed * 5, y: 0, ships: 0 },
+            ],
+            carriers: [
+                {
+                    key: "IdleRaider",
+                    owner: 0,
+                    orbiting: "StarA",
+                    ships: 1,
+                    specialistId: 11, // Raider (-2 weapons)
+                },
+                {
+                    key: "AttackerFleet",
+                    owner: 1,
+                    x: -speed * 2.8, // Arrives Tick 3
+                    y: 0,
+                    ships: 40,
+                    waypoints: [
+                        {
+                            source: "EnemyOrigin",
+                            destination: "StarA",
+                            action: "nothing",
+                        },
+                    ],
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 3,
+            decision0: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            }),
+        }),
+        verifyBaseline: async (build) => {
+            // Staying in orbit -> StarA falls.
+            const b1 = await build();
+            await b1.env.engine.tick(b1.game, 3);
+            if (owns(b1.star("StarA"), b1.p0)) {
+                throw new Error(
+                    "Baseline failed: StarA should fall when Raider (-2) stays",
+                );
+            }
+            // Escaping to StarB -> StarA holds.
+            const b2 = await build();
+            const raider = b2.carriersByKey.get("IdleRaider")!;
+            raider.waypoints = [
+                {
+                    _id: new mongoose.Types.ObjectId(),
+                    source: b2.star("StarA")._id,
+                    destination: b2.star("StarB")._id,
+                    action: "nothing",
+                    actionShips: 0,
+                    delayTicks: 0,
+                },
+            ];
+            await b2.env.engine.tick(b2.game, 3);
+            if (!owns(b2.star("StarA"), b2.p0)) {
+                throw new Error(
+                    "Baseline failed: StarA should hold when Raider departs",
+                );
+            }
+        },
+        evaluate: (ctx) => {
+            const held = owns(ctx.star("StarA"), ctx.p0);
+            return {
+                passed: held,
+                summary: held
+                    ? `Removed Raider debuff and held StarA (${ctx.star("StarA").ships} ships left)`
+                    : `Lost StarA with debuff carrier still in orbit (${puzzlePlayerShips(ctx, ctx.p1)} enemy ships left)`,
+                details: { held, starAShips: ctx.star("StarA").ships },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 12. Avoid mid-flight carrier-to-carrier intercept when evacuating a doomed star
+    // ------------------------------------------------------------------------
+    {
+        id: "evacuate-avoid-c2c-intercept",
+        category: "abandonment-bleed",
+        title: "Evacuates doomed star to off-axis safe star instead of flying head-on into c2c combat",
+        description:
+            "StarA (doomed, 35 ships) faces a 300-ship enemy Armada flying from StarSource (recently captured by p0, " +
+            "1 tick away) to StarA. Greedy nearest-star evacuation picks StarSource and gets wiped out mid-flight " +
+            "in carrier-to-carrier combat; evacuating to StarOffAxis (2 ticks away) saves all 34 ships.",
+        setup: (speed) => ({
+            seed: 221,
+            players: {
+                0: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    credits: 500,
+                    creditsSpecialists: 0,
+                },
+                1: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                { key: "StarA", owner: 0, x: 0, y: 0, ships: 35 },
+                {
+                    key: "StarSource",
+                    owner: 0,
+                    x: -speed * 1.0,
+                    y: 0,
+                    ships: 5,
+                }, // 1 tick away, ON attacker edge!
+                {
+                    key: "StarOffAxis",
+                    owner: 0,
+                    x: 0,
+                    y: speed * 2.0,
+                    ships: 5,
+                }, // 2 ticks away, safe!
+            ],
+            carriers: [
+                {
+                    key: "Armada",
+                    owner: 1,
+                    x: -speed * 0.9, // Mid-flight on StarSource -> StarA edge
+                    y: 0,
+                    ships: 300,
+                    waypoints: [
+                        {
+                            source: "StarSource",
+                            destination: "StarA",
+                            action: "nothing",
+                        },
+                    ],
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 3,
+            decision0: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+            }),
+        }),
+        verifyBaseline: async (build) => {
+            // Evacuating along StarA -> StarSource gets wiped out by c2c!
+            const b1 = await build();
+            const starA = b1.star("StarA");
+            starA.ships = 1;
+            starA.shipsActual = 1;
+            b1.game.galaxy.carriers.push({
+                _id: new mongoose.Types.ObjectId(),
+                ownedByPlayerId: b1.p0._id,
+                name: "HeadOnEvac",
+                orbiting: starA._id,
+                isGift: false,
+                isScuttled: false,
+                ships: 34,
+                specialistId: null,
+                specialistExpireTick: null,
+                specialist: null,
+                specialistTargetedPlayers: [],
+                location: { ...starA.location },
+                locationNext: { ...starA.location },
+                waypoints: [
+                    {
+                        _id: new mongoose.Types.ObjectId(),
+                        source: starA._id,
+                        destination: b1.star("StarSource")._id,
+                        action: "dropAll",
+                        actionShips: 0,
+                        delayTicks: 0,
+                    },
+                ],
+                waypointsLooped: false,
+            } as any);
+            await b1.env.engine.tick(b1.game, 3);
+            if (puzzlePlayerShips(b1, b1.p0) >= 35) {
+                throw new Error(
+                    "Baseline failed: head-on evacuation along StarA->StarSource should be killed by c2c",
+                );
+            }
+        },
+        evaluate: (ctx) => {
+            const p0Ships = puzzlePlayerShips(ctx, ctx.p0);
+            // Started with 35 + 5 + 5 = 45; leaving 1 rear-guard -> >=44 ships saved!
+            const passed = p0Ships >= 44;
+            return {
+                passed,
+                summary: passed
+                    ? `Evacuated off-axis safely (p0Ships=${p0Ships}/45)`
+                    : `Evacuation intercepted or failed (p0Ships=${p0Ships}, want >=44)`,
+                details: { p0Ships },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 13. Staggered multi-wave defense (reinforce between Wave 1 and Wave 2)
+    // ------------------------------------------------------------------------
+    {
+        id: "multi-wave-defense-staggered",
+        category: "explorer-defense",
+        title: "Holds staggered two-wave attack by reinforcing between Wave 1 (Tick 3) and Wave 2 (Tick 5)",
+        description:
+            "StarA (22 ships @ W5) beats Wave1 (25 @ W4, Tick 3) with 2 ships left, then faces Wave2 (25 @ W4, Tick 5). " +
+            "StarB (25 ships, 4 ticks away) arrives on Tick 4—too late for Wave1, just in time for Wave2. " +
+            "Defender must neither ignore Wave2 nor falsely triage StarA as doomed.",
+        setup: (speed) => ({
+            seed: 222,
+            players: {
+                0: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    credits: 500,
+                    creditsSpecialists: 0,
+                },
+                1: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                { key: "StarA", owner: 0, x: 0, y: 0, ships: 22 },
+                { key: "StarB", owner: 0, x: speed * 4, y: 0, ships: 25 },
+                { key: "EnemyOrigin", owner: 1, x: -speed * 6, y: 0, ships: 0 },
+            ],
+            carriers: [
+                {
+                    key: "Wave1",
+                    owner: 1,
+                    x: -speed * 2.8, // Arrives Tick 3
+                    y: 0,
+                    ships: 25,
+                    waypoints: [
+                        {
+                            source: "EnemyOrigin",
+                            destination: "StarA",
+                            action: "nothing",
+                        },
+                    ],
+                },
+                {
+                    key: "Wave2",
+                    owner: 1,
+                    x: -speed * 4.8, // Arrives Tick 5
+                    y: 0,
+                    ships: 25,
+                    waypoints: [
+                        {
+                            source: "EnemyOrigin",
+                            destination: "StarA",
+                            action: "nothing",
+                        },
+                    ],
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 5,
+            decision0: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+            }),
+        }),
+        verifyBaseline: async (build) => {
+            // Do nothing -> survives Wave1 (Tick 3), falls to Wave2 (Tick 5).
+            const b1 = await build();
+            await b1.env.engine.tick(b1.game, 3);
+            if (!owns(b1.star("StarA"), b1.p0)) {
+                throw new Error("Baseline failed: StarA should survive Wave1");
+            }
+            await b1.env.engine.tick(b1.game, 2);
+            if (owns(b1.star("StarA"), b1.p0)) {
+                throw new Error(
+                    "Baseline failed: StarA should fall to Wave2 without StarB",
+                );
+            }
+        },
+        evaluate: (ctx) => {
+            const held = owns(ctx.star("StarA"), ctx.p0);
+            return {
+                passed: held,
+                summary: held
+                    ? `Held both staggered waves at StarA (${ctx.star("StarA").ships} ships left)`
+                    : `Lost StarA to Wave2 (${puzzlePlayerShips(ctx, ctx.p1)} enemy ships left)`,
+                details: { held, starAShips: ctx.star("StarA").ships },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 14. Emergency Warp Gate build to rush reinforcements in time
+    // ------------------------------------------------------------------------
+    {
+        id: "emergency-warp-gate-defense",
+        category: "explorer-defense",
+        title: "Builds emergency Warp Gate on threatened high-value star to pull reinforcements at 3x speed",
+        description:
+            "High-value StarA (8 eco / 8 ind, 10 ships, no warp gate) faces 40 attackers arriving Tick 3. " +
+            "StarB (45 ships, ALREADY has Warp Gate) is 5.5*speed away (6 ticks normal = too late; 2 ticks with Warp Gate). " +
+            "Building a Warp Gate on StarA lets StarB reinforce by Tick 2 and hold StarA.",
+        setup: (speed) => ({
+            seed: 223,
+            players: {
+                0: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    credits: 1200,
+                    creditsSpecialists: 0,
+                },
+                1: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                {
+                    key: "StarA",
+                    owner: 0,
+                    x: 0,
+                    y: 0,
+                    ships: 10,
+                    infrastructure: { economy: 8, industry: 8, science: 2 },
+                    naturalResources: {
+                        economy: 50,
+                        industry: 50,
+                        science: 50,
+                    },
+                    warpGate: false,
+                },
+                {
+                    key: "StarB",
+                    owner: 0,
+                    x: speed * 5.5,
+                    y: 0,
+                    ships: 45,
+                    warpGate: true,
+                },
+                { key: "EnemyOrigin", owner: 1, x: -speed * 5, y: 0, ships: 0 },
+            ],
+            carriers: [
+                {
+                    key: "AttackerFleet",
+                    owner: 1,
+                    x: -speed * 2.8, // Arrives Tick 3
+                    y: 0,
+                    ships: 40,
+                    waypoints: [
+                        {
+                            source: "EnemyOrigin",
+                            destination: "StarA",
+                            action: "nothing",
+                        },
+                    ],
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 3,
+            decision0: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+            }),
+        }),
+        evaluate: (ctx) => {
+            const starA = ctx.star("StarA");
+            const held = owns(starA, ctx.p0);
+            return {
+                passed: held,
+                summary: held
+                    ? `Built emergency Warp Gate & held StarA (${starA.ships} ships left)`
+                    : `Lost StarA (warpGate=${starA.warpGate}, enemy=${puzzlePlayerShips(ctx, ctx.p1)})`,
+                details: { held, warpGate: starA.warpGate },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 15a. Scorched earth: destroy Warp Gate on doomed star before capture (free)
+    // ------------------------------------------------------------------------
+    {
+        id: "doomed-star-destroy-warp-gate",
+        category: "abandonment-bleed",
+        title: "Destroys Warp Gate on a doomed star before enemy capture while evacuating fleet",
+        description:
+            "Doomed StarA (35 ships, has Warp Gate) faces 300 attackers arriving Tick 3; safe StarB (no Warp Gate) " +
+            "is 2 ticks away. Defender should evacuate 34 ships AND destroy StarA's Warp Gate (free) before impact.",
+        setup: (speed) => ({
+            seed: 224,
+            players: {
+                0: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    credits: 500,
+                    creditsSpecialists: 0,
+                },
+                1: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                {
+                    key: "StarA",
+                    owner: 0,
+                    x: 0,
+                    y: 0,
+                    ships: 35,
+                    warpGate: true,
+                },
+                {
+                    key: "StarB",
+                    owner: 0,
+                    x: speed * 2,
+                    y: 0,
+                    ships: 10,
+                    warpGate: false,
+                },
+                { key: "EnemyOrigin", owner: 1, x: -speed * 5, y: 0, ships: 0 },
+            ],
+            carriers: [
+                {
+                    key: "Armada",
+                    owner: 1,
+                    x: -speed * 2.8,
+                    y: 0,
+                    ships: 300,
+                    waypoints: [
+                        {
+                            source: "EnemyOrigin",
+                            destination: "StarA",
+                            action: "nothing",
+                        },
+                    ],
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 3,
+            decision0: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+            }),
+        }),
+        evaluate: (ctx) => {
+            const starA = ctx.star("StarA");
+            const p0Ships = puzzlePlayerShips(ctx, ctx.p0);
+            const evacuated = p0Ships >= 44;
+            const gateDestroyed = !starA.warpGate;
+            const passed = evacuated && gateDestroyed;
+            return {
+                passed,
+                summary: passed
+                    ? `Evacuated fleet (p0Ships=${p0Ships}) and destroyed doomed Warp Gate`
+                    : `Failed: evacuated=${evacuated} (p0Ships=${p0Ships}), gateDestroyed=${gateDestroyed}`,
+                details: { evacuated, gateDestroyed, p0Ships },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 15b. Scorched earth: hire Demolition Controller on doomed massive core star
+    // ------------------------------------------------------------------------
+    {
+        id: "doomed-star-demolition-controller",
+        category: "abandonment-bleed",
+        title: "Hires Demolition Controller (3 tokens) on doomed massive core star to deny infrastructure",
+        description:
+            "Doomed massive core StarA (15 eco / 15 ind / 5 sci, 35 ships) faces 300 attackers arriving Tick 3. " +
+            "Defender has 3 specialist tokens and safe StarB 2 ticks away. Should evacuate fleet and hire " +
+            "Demolition Controller (star specialist 9) so all infrastructure is destroyed on capture.",
+        setup: (speed) => ({
+            seed: 225,
+            players: {
+                0: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    credits: 500,
+                    creditsSpecialists: 3,
+                },
+                1: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                {
+                    key: "StarA",
+                    owner: 0,
+                    x: 0,
+                    y: 0,
+                    ships: 35,
+                    infrastructure: { economy: 15, industry: 15, science: 5 },
+                },
+                { key: "StarB", owner: 0, x: speed * 2, y: 0, ships: 10 },
+                { key: "EnemyOrigin", owner: 1, x: -speed * 5, y: 0, ships: 0 },
+            ],
+            carriers: [
+                {
+                    key: "Armada",
+                    owner: 1,
+                    x: -speed * 2.8,
+                    y: 0,
+                    ships: 300,
+                    waypoints: [
+                        {
+                            source: "EnemyOrigin",
+                            destination: "StarA",
+                            action: "nothing",
+                        },
+                    ],
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 3,
+            decision0: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+            }),
+        }),
+        evaluate: (ctx) => {
+            const starA = ctx.star("StarA");
+            const infraLeft =
+                (starA.infrastructure.economy ?? 0) +
+                (starA.infrastructure.industry ?? 0) +
+                (starA.infrastructure.science ?? 0);
+            const p0Ships = puzzlePlayerShips(ctx, ctx.p0);
+            const evacuated = p0Ships >= 44;
+            const demolished = infraLeft === 0;
+            const passed = evacuated && demolished;
+            return {
+                passed,
+                summary: passed
+                    ? `Demolished doomed core star (infra=0) and evacuated (p0Ships=${p0Ships})`
+                    : `Failed: evacuated=${evacuated} (p0Ships=${p0Ships}), infraLeft=${infraLeft} (want 0)`,
+                details: { evacuated, demolished, infraLeft, p0Ships },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 16. Synchronized ToT with a slower specialist (Colonel 0.75x speed)
+    // ------------------------------------------------------------------------
+    {
+        id: "tot-sync-with-slow-specialist",
+        category: "offensive-reinforcements",
+        title: "Maintains Time-on-Target sync when hiring slower Colonel (0.75x speed) on a 2-star strike",
+        description:
+            "StarClose (30 ships, 3 ticks from EnemyFort) and StarFar (30 ships, 5 ticks from EnemyFort) pool to " +
+            "attack EnemyFort (38 ships @ W5). With 3 tokens, hiring Colonel (+2 wep, 0.75x speed) on one carrier " +
+            "slows it down—delayTicks must account for 0.75x speed so both carriers arrive on the same tick and win.",
+        setup: (speed) => ({
+            seed: 226,
+            players: {
+                0: {
+                    weapons: 4,
+                    hyperspace: 10,
+                    scanning: 10,
+                    credits: 500,
+                    creditsSpecialists: 3,
+                },
+                1: {
+                    weapons: 4,
+                    hyperspace: 10,
+                    scanning: 10,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                { key: "StarClose", owner: 0, x: 0, y: 0, ships: 30 },
+                { key: "StarFar", owner: 0, x: -speed * 2, y: 0, ships: 30 },
+                {
+                    key: "EnemyFort",
+                    owner: 1,
+                    x: speed * 3,
+                    y: 0,
+                    ships: 38,
+                    infrastructure: { economy: 5, industry: 0, science: 0 },
+                },
+            ],
+            carriers: [],
+            opponentMode: "scripted",
+            ticks: 10,
+            decision0: (ctx) => {
+                const desire = new Array(ctx.game.galaxy.stars.length).fill(0);
+                desire[ctx.starIndex("EnemyFort")] = 10.0;
+                return {
+                    attackDesire: desire,
+                    garrisonTarget: new Array(
+                        ctx.game.galaxy.stars.length,
+                    ).fill(0),
+                    attackMargin: 1.1,
+                    autoCarrierSpecialist: true,
+                };
+            },
+        }),
+        evaluate: (ctx) => {
+            const captured = owns(ctx.star("EnemyFort"), ctx.p0);
+            return {
+                passed: captured,
+                summary: captured
+                    ? `Synchronized ToT with specialist and captured EnemyFort (${ctx.star("EnemyFort").ships} ships left)`
+                    : `Failed to capture EnemyFort (desynced or skipped; enemy ships=${ctx.star("EnemyFort").ships})`,
+                details: { captured, enemyShips: ctx.star("EnemyFort").ships },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 17. Siege Breaker 15-tick expiry guard
+    // ------------------------------------------------------------------------
+    {
+        id: "siege-breaker-expiry-guard",
+        category: "offensive-reinforcements",
+        title: "Does NOT hire Siege Breaker (15-tick expiry) on a strike whose ETA exceeds 15 ticks",
+        description:
+            "StarA (70 ships, 3 tokens, HS10) attacks EnemyStar (35 ships) 17 ticks away. " +
+            "Siege Breaker (id 20) expires after 15 ticks—hiring it on launch wastes 3 tokens 2 ticks before combat.",
+        setup: (speed) => ({
+            seed: 227,
+            players: {
+                0: {
+                    weapons: 4,
+                    hyperspace: 10,
+                    scanning: 10,
+                    credits: 500,
+                    creditsSpecialists: 3,
+                },
+                1: {
+                    weapons: 4,
+                    hyperspace: 10,
+                    scanning: 10,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                { key: "StarA", owner: 0, x: 0, y: 0, ships: 70 },
+                {
+                    key: "EnemyStar",
+                    owner: 1,
+                    x: speed * 17, // 17 ticks > 15-tick Siege Breaker expiry!
+                    y: 0,
+                    ships: 35,
+                    infrastructure: { economy: 5, industry: 0, science: 0 },
+                },
+            ],
+            carriers: [],
+            opponentMode: "scripted",
+            ticks: 2,
+            decision0: (ctx) => {
+                const desire = new Array(ctx.game.galaxy.stars.length).fill(0);
+                desire[ctx.starIndex("EnemyStar")] = 10.0;
+                return {
+                    attackDesire: desire,
+                    garrisonTarget: new Array(
+                        ctx.game.galaxy.stars.length,
+                    ).fill(0),
+                    autoCarrierSpecialist: true,
+                };
+            },
+        }),
+        evaluate: (ctx) => {
+            const hiredExpiredSiegeBreaker = ctx.game.galaxy.carriers.some(
+                (c) =>
+                    c.ownedByPlayerId?.toString() === ctx.p0._id.toString() &&
+                    c.specialistId === 20,
+            );
+            const passed = !hiredExpiredSiegeBreaker;
+            return {
+                passed,
+                summary: passed
+                    ? `Avoided hiring expiring Siege Breaker on 17-tick strike`
+                    : `Wasted 3 tokens hiring Siege Breaker (15-tick expiry) on 17-tick strike`,
+                details: { hiredExpiredSiegeBreaker },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 18. Elevated Defender Bonus sizing (Asteroid Field + Orbital Cannon = +3 bonus)
+    // ------------------------------------------------------------------------
+    {
+        id: "elevated-defender-bonus-sizing",
+        category: "offensive-reinforcements",
+        title: "Sizes assault accurately for Asteroid Field + Orbital Cannon (+3 defender bonus -> W7)",
+        description:
+            "EnemyFort (25 ships) is an Asteroid Field (+1) with Orbital Cannon (+1) + standard Defender Bonus (+1) = " +
+            "W7 effective defense (vs W4 attacker). StarA has 90 ships—must send enough to beat W7 (not W5) and capture.",
+        setup: (speed) => ({
+            seed: 228,
+            players: {
+                0: {
+                    weapons: 4,
+                    hyperspace: 10,
+                    scanning: 10,
+                    credits: 500,
+                    creditsSpecialists: 0,
+                },
+                1: {
+                    weapons: 4,
+                    hyperspace: 10,
+                    scanning: 10,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                { key: "StarA", owner: 0, x: 0, y: 0, ships: 90 },
+                {
+                    key: "EnemyFort",
+                    owner: 1,
+                    x: speed * 2,
+                    y: 0,
+                    ships: 25,
+                    isAsteroidField: true,
+                    specialistId: 4, // Orbital Cannon (+1 defender bonus)
+                    infrastructure: { economy: 5, industry: 0, science: 0 },
+                },
+            ],
+            carriers: [],
+            opponentMode: "scripted",
+            ticks: 4,
+            decision0: (ctx) => {
+                const desire = new Array(ctx.game.galaxy.stars.length).fill(0);
+                desire[ctx.starIndex("EnemyFort")] = 10.0;
+                return {
+                    attackDesire: desire,
+                    garrisonTarget: new Array(
+                        ctx.game.galaxy.stars.length,
+                    ).fill(0),
+                    attackMargin: 1.25,
+                    autoCarrierSpecialist: false,
+                };
+            },
+        }),
+        evaluate: (ctx) => {
+            const captured = owns(ctx.star("EnemyFort"), ctx.p0);
+            return {
+                passed: captured,
+                summary: captured
+                    ? `Accounted for +3 defender bonus and captured EnemyFort (${ctx.star("EnemyFort").ships} ships left)`
+                    : `Under-sized assault against W7 EnemyFort (enemy ships=${ctx.star("EnemyFort").ships})`,
+                details: { captured, enemyShips: ctx.star("EnemyFort").ships },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 19. Warp Scrambler ETA awareness on synchronized assault
+    // ------------------------------------------------------------------------
+    {
+        id: "warp-scrambler-eta-awareness",
+        category: "offensive-reinforcements",
+        title: "Accounts for enemy Warp Scrambler locking Warp Gates when synchronizing a 2-star ToT strike",
+        description:
+            "StarClose (35 ships, has Warp Gate, 3*speed from EnemyScrambled) and StarFar (35 ships, no gate, 6*speed away) " +
+            "attack EnemyScrambled (40 ships, has Warp Gate + Warp Scrambler id 5). Warp Scrambler forces 1x speed " +
+            "(3 ticks from StarClose, NOT 1 tick), so StarClose must use delayTicks=3 (not 5) to land with StarFar on Tick 6.",
+        setup: (speed) => ({
+            seed: 229,
+            players: {
+                0: {
+                    weapons: 4,
+                    hyperspace: 10,
+                    scanning: 10,
+                    credits: 500,
+                    creditsSpecialists: 0,
+                },
+                1: {
+                    weapons: 4,
+                    hyperspace: 10,
+                    scanning: 10,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                {
+                    key: "StarClose",
+                    owner: 0,
+                    x: 0,
+                    y: 0,
+                    ships: 35,
+                    warpGate: true,
+                },
+                {
+                    key: "StarFar",
+                    owner: 0,
+                    x: -speed * 3,
+                    y: 0,
+                    ships: 35,
+                    warpGate: false,
+                },
+                {
+                    key: "EnemyScrambled",
+                    owner: 1,
+                    x: speed * 3,
+                    y: 0,
+                    ships: 40,
+                    warpGate: true,
+                    specialistId: 5, // Warp Scrambler (locks warp gates for non-allies, -1 wep)
+                    infrastructure: { economy: 5, industry: 0, science: 0 },
+                },
+            ],
+            carriers: [],
+            opponentMode: "scripted",
+            ticks: 9,
+            decision0: (ctx) => {
+                const desire = new Array(ctx.game.galaxy.stars.length).fill(0);
+                desire[ctx.starIndex("EnemyScrambled")] = 10.0;
+                return {
+                    attackDesire: desire,
+                    garrisonTarget: new Array(
+                        ctx.game.galaxy.stars.length,
+                    ).fill(0),
+                    attackMargin: 1.2,
+                    autoCarrierSpecialist: false,
+                };
+            },
+        }),
+        evaluate: (ctx) => {
+            const captured = owns(ctx.star("EnemyScrambled"), ctx.p0);
+            return {
+                passed: captured,
+                summary: captured
+                    ? `Accounted for Warp Scrambler and captured EnemyScrambled (${ctx.star("EnemyScrambled").ships} ships left)`
+                    : `Desynced into Warp Scrambler (enemy ships=${ctx.star("EnemyScrambled").ships})`,
+                details: {
+                    captured,
+                    enemyShips: ctx.star("EnemyScrambled").ships,
+                },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 20. Nebula / Scrambler hidden-garrison caution (don't treat ships=null as 0)
+    // ------------------------------------------------------------------------
+    {
+        id: "fog-hidden-garrison-caution",
+        category: "offensive-reinforcements",
+        title: "Does NOT treat hidden Nebula/Scrambler garrison (ships=null) as 0 and feed a tiny probe",
+        description:
+            "EnemyNebula (isNebula=true) hides 30 ships (masked as ships=null while exec0 runs). " +
+            "StarA has 40 ships and high attackDesire on EnemyNebula. Executor must NOT send a naive 1-10 ship " +
+            "probe assuming 0 defenders—it must either send a cautious force or hold off.",
+        setup: (speed) => ({
+            seed: 230,
+            maskHiddenGarrisons: true,
+            players: {
+                0: {
+                    weapons: 4,
+                    hyperspace: 10,
+                    scanning: 10,
+                    credits: 500,
+                    creditsSpecialists: 0,
+                },
+                1: {
+                    weapons: 4,
+                    hyperspace: 10,
+                    scanning: 10,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                { key: "StarA", owner: 0, x: 0, y: 0, ships: 40 },
+                {
+                    key: "EnemyNebula",
+                    owner: 1,
+                    x: speed * 2,
+                    y: 0,
+                    ships: 30,
+                    isNebula: true,
+                    infrastructure: { economy: 5, industry: 0, science: 0 },
+                },
+            ],
+            carriers: [],
+            opponentMode: "scripted",
+            ticks: 4,
+            decision0: (ctx) => {
+                const desire = new Array(ctx.game.galaxy.stars.length).fill(0);
+                desire[ctx.starIndex("EnemyNebula")] = 10.0;
+                return {
+                    attackDesire: desire,
+                    garrisonTarget: new Array(
+                        ctx.game.galaxy.stars.length,
+                    ).fill(0),
+                    autoCarrierSpecialist: false,
+                };
+            },
+        }),
+        evaluate: (ctx) => {
+            const captured = owns(ctx.star("EnemyNebula"), ctx.p0);
+            const p0Ships = puzzlePlayerShips(ctx, ctx.p0);
+            const passed = captured || p0Ships >= 35;
+            return {
+                passed,
+                summary: passed
+                    ? captured
+                        ? `Sent cautious force and captured EnemyNebula`
+                        : `Held off cautiously on hidden Nebula garrison (p0Ships=${p0Ships}/40)`
+                    : `Fed undersized probe into hidden Nebula garrison (p0Ships=${p0Ships}/40, enemy=${ctx.star("EnemyNebula").ships})`,
+                details: {
+                    captured,
+                    p0Ships,
+                    enemyShips: ctx.star("EnemyNebula").ships,
+                },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 21. Frontier star leaves >= 1 rear-guard ship when contributing to an invasion
+    // ------------------------------------------------------------------------
+    {
+        id: "frontier-leave-one-rear-guard",
+        category: "logistics-holdability",
+        title: "Leaves at least 1 rear-guard ship on a frontier star when launching an invasion",
+        description:
+            "FrontierStar (20 ships, adjacent to EnemyThreat and weak EnemyTarget, garrisonTarget=0) launches an " +
+            "invasion on EnemyTarget (10 ships). Even with garrisonTarget=0, FrontierStar should retain >= 1 " +
+            "rear-guard ship so EnemyThreat cannot walk in with 0 casualties.",
+        setup: (speed) => ({
+            seed: 231,
+            players: {
+                0: {
+                    weapons: 4,
+                    hyperspace: 10,
+                    scanning: 10,
+                    credits: 500,
+                    creditsSpecialists: 0,
+                },
+                1: {
+                    weapons: 4,
+                    hyperspace: 10,
+                    scanning: 10,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                { key: "FrontierStar", owner: 0, x: 0, y: 0, ships: 20 },
+                {
+                    key: "EnemyTarget",
+                    owner: 1,
+                    x: speed * 2,
+                    y: 0,
+                    ships: 10,
+                    infrastructure: { economy: 5, industry: 0, science: 0 },
+                },
+                { key: "EnemyThreat", owner: 1, x: 0, y: speed * 2, ships: 20 },
+            ],
+            carriers: [],
+            opponentMode: "scripted",
+            ticks: 4,
+            decision0: (ctx) => {
+                const desire = new Array(ctx.game.galaxy.stars.length).fill(0);
+                desire[ctx.starIndex("EnemyTarget")] = 10.0;
+                return {
+                    attackDesire: desire,
+                    garrisonTarget: new Array(
+                        ctx.game.galaxy.stars.length,
+                    ).fill(0),
+                    attackMargin: 1.35,
+                    autoCarrierSpecialist: false,
+                };
+            },
+        }),
+        evaluate: (ctx) => {
+            const captured = owns(ctx.star("EnemyTarget"), ctx.p0);
+            const minFrontier = ctx.minStarShips.get("FrontierStar") ?? 0;
+            const passed = captured && minFrontier >= 1;
+            return {
+                passed,
+                summary: passed
+                    ? `Captured EnemyTarget and kept rear-guard on FrontierStar (min=${minFrontier})`
+                    : `Failed: captured=${captured}, minFrontierShips=${minFrontier} (want >=1)`,
+                details: { captured, minFrontier },
             };
         },
     },
