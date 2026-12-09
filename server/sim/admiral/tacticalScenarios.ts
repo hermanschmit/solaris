@@ -1,0 +1,1642 @@
+// Synthetic tactical scenario ("puzzle") harness for TacticalExecutor.
+//
+// Builds minimal, deterministic, zero-noise SimEngine games (3-8 stars) to
+// test whether TacticalExecutor recognizes specific defensive and offensive
+// tactics under Solaris's exact tick, movement, waypoint, combat, and
+// specialist rules:
+//
+//   1. Explorer defensive rush + drop-and-escape (or scuttle) before combat
+//   2. Controlled abandonment of doomed stars (leave 1 ship to bleed)
+//   3. Generalized defensive specialist deployment (Lieutenant, Orbital Cannon,
+//      Colonel, Infiltrator, General, Destroyer, Saboteur, War Machine) +
+//      no-waste check on unwinnable stars
+//   4. Offensive assault vs evident enemy reinforcements in range (reactive
+//      defender), including overwhelm and dual-target feint exceptions
+//
+// Run as a standalone scorecard from server/:
+//   LOGGING_LEVEL=fatal npx tsx sim/admiral/tacticalScenarios.ts
+
+import "../env";
+import mongoose from "mongoose";
+import { Game } from "../../services/types/Game";
+import { Player } from "../../services/types/Player";
+import { Star } from "../../services/types/Star";
+import { Carrier } from "../../services/types/Carrier";
+import { AdmiralEnv } from "./admiralEnv";
+import {
+    AdmiralDecision,
+    TacticalExecuteOptions,
+    TacticalExecutor,
+    TacticalExecutorConfig,
+} from "./tacticalExecutor";
+import { buildDiplomaticPolicy } from "./live/diplomaticPolicy";
+
+export interface ScenarioStarSpec {
+    key: string;
+    owner: 0 | 1 | null;
+    x: number;
+    y: number;
+    ships: number;
+    infrastructure?: { economy: number; industry: number; science: number };
+    warpGate?: boolean;
+    specialistId?: number | null;
+    naturalResources?: { economy: number; industry: number; science: number };
+}
+
+export interface ScenarioCarrierSpec {
+    key: string;
+    owner: 0 | 1;
+    ships: number;
+    /** Star key if orbiting; omit if in transit. */
+    orbiting?: string;
+    /** Explicit coordinates if in transit (defaults to orbiting star location). */
+    x?: number;
+    y?: number;
+    specialistId?: number | null;
+    waypoints?: {
+        source: string;
+        destination: string;
+        action?:
+            | "nothing"
+            | "collectAll"
+            | "dropAll"
+            | "collect"
+            | "drop"
+            | "collectAllBut"
+            | "dropAllBut"
+            | "garrison";
+        actionShips?: number;
+        delayTicks?: number;
+    }[];
+}
+
+export interface ScenarioPlayerSpec {
+    credits?: number;
+    creditsSpecialists?: number;
+    weapons?: number;
+    hyperspace?: number;
+    scanning?: number;
+    manufacturing?: number;
+    terraforming?: number;
+    specialists?: number;
+}
+
+export interface ScenarioDiplomacySpec {
+    p0ToP1: "allies" | "neutral" | "enemies";
+    p1ToP0: "allies" | "neutral" | "enemies";
+}
+
+export interface ScenarioSetup {
+    seed?: number;
+    tick?: number;
+    players?: { 0?: ScenarioPlayerSpec; 1?: ScenarioPlayerSpec };
+    diplomacy?: ScenarioDiplomacySpec;
+    stars: ScenarioStarSpec[];
+    carriers?: ScenarioCarrierSpec[];
+    /**
+     * "scripted": opponent (seat 1) has fixed initial carriers/waypoints only.
+     * "reactive": opponent (seat 1) also runs TacticalExecutor each tick.
+     */
+    opponentMode: "scripted" | "reactive";
+    /** Number of ticks to advance the simulation. */
+    ticks: number;
+    /** Decision fed to subject TacticalExecutor (seat 0). */
+    decision0?: (ctx: BuiltScenario) => AdmiralDecision;
+    /** Decision fed to reactive opponent TacticalExecutor (seat 1). */
+    decision1?: (ctx: BuiltScenario) => AdmiralDecision;
+    /** Optional TacticalExecuteOptions (e.g., diplomacy hooks) for seat 0. */
+    options0?: (ctx: BuiltScenario) => TacticalExecuteOptions;
+    /** Optional TacticalExecutorConfig overrides for seat 0. */
+    executorConfig0?: Partial<TacticalExecutorConfig>;
+}
+
+export interface BuiltScenario {
+    env: AdmiralEnv;
+    game: Game;
+    p0: Player;
+    p1: Player;
+    starsByKey: Map<string, Star>;
+    starIndexByKey: Map<string, number>;
+    carriersByKey: Map<string, Carrier>;
+    speed: number;
+    star(key: string): Star;
+    starIndex(key: string): number;
+}
+
+export interface ScenarioEvaluation {
+    passed: boolean;
+    summary: string;
+    details?: Record<string, any>;
+}
+
+export interface TacticalScenario {
+    id: string;
+    category:
+        | "explorer-defense"
+        | "abandonment-bleed"
+        | "defensive-specialist"
+        | "offensive-reinforcements"
+        | "diplomacy-logistics";
+    title: string;
+    description: string;
+    setup: (speed: number) => ScenarioSetup;
+    /**
+     * Optional sanity check run before the subject executor to verify that the
+     * puzzle's own mechanics work as intended (e.g., do-nothing loses).
+     */
+    verifyBaseline?: (build: () => Promise<BuiltScenario>) => Promise<void>;
+    evaluate: (ctx: BuiltScenario) => ScenarioEvaluation;
+}
+
+export async function buildScenario(
+    setup: ScenarioSetup,
+): Promise<BuiltScenario> {
+    const env = new AdmiralEnv();
+    // Create a clean standard game with no admiralSeats so GameTickService._playAI
+    // does not auto-run TacticalExecutor; we invoke it explicitly each tick.
+    await env.reset({
+        admiralSeats: [],
+        seed: setup.seed ?? 101,
+        fog: false,
+    });
+
+    const game = env.game;
+    const speed = game.settings.specialGalaxy.carrierSpeed;
+
+    // Prevent conquest win-checks from ending tiny synthetic maps prematurely.
+    game.state.starsForVictory = 999;
+    game.state.tick = setup.tick ?? 1;
+    game.settings.specialGalaxy.defenderBonus = "enabled";
+    game.settings.specialGalaxy.specialistBans = { star: [], carrier: [] };
+
+    const p0 = game.galaxy.players[0];
+    const p1 = game.galaxy.players[1];
+
+    // Mark ALL players as externally controlled so the built-in AI never interferes,
+    // and mark seats 2..N defeated.
+    for (let i = 0; i < game.galaxy.players.length; i++) {
+        const p = game.galaxy.players[i];
+        p.userId = new mongoose.Types.ObjectId();
+        if (i >= 2) {
+            p.defeated = true;
+            p.defeatedDate = new Date();
+        }
+    }
+
+    const applyPlayerSpec = (p: Player, spec?: ScenarioPlayerSpec) => {
+        p.credits = spec?.credits ?? 500;
+        p.creditsSpecialists = spec?.creditsSpecialists ?? 0;
+        p.research.weapons.level = spec?.weapons ?? 4;
+        p.research.hyperspace.level = spec?.hyperspace ?? 6;
+        p.research.scanning.level = spec?.scanning ?? 10;
+        p.research.manufacturing.level = spec?.manufacturing ?? 1;
+        p.research.terraforming.level = spec?.terraforming ?? 1;
+        p.research.specialists.level = spec?.specialists ?? 1;
+    };
+    applyPlayerSpec(p0, setup.players?.[0]);
+    applyPlayerSpec(p1, setup.players?.[1]);
+
+    if (setup.diplomacy) {
+        game.settings.diplomacy.enabled = "enabled";
+        p0.diplomacy = [
+            { playerId: p1._id, status: setup.diplomacy.p0ToP1 } as any,
+        ];
+        p1.diplomacy = [
+            { playerId: p0._id, status: setup.diplomacy.p1ToP0 } as any,
+        ];
+    }
+
+    // Reuse clean template Star objects from the generated galaxy so every
+    // Mongoose/Solaris field is populated, then trim galaxy.stars to exact size.
+    const templateStars = game.galaxy.stars.slice(0, setup.stars.length);
+    const starsByKey = new Map<string, Star>();
+    const starIndexByKey = new Map<string, number>();
+
+    const syntheticStars: Star[] = setup.stars.map((spec, idx) => {
+        const base = templateStars[idx];
+        const star: Star = {
+            ...base,
+            _id: new mongoose.Types.ObjectId(),
+            name: spec.key,
+            ownedByPlayerId:
+                spec.owner === 0 ? p0._id : spec.owner === 1 ? p1._id : null,
+            location: { x: spec.x, y: spec.y },
+            ships: spec.ships,
+            shipsActual: spec.ships,
+            infrastructure: spec.infrastructure
+                ? { ...spec.infrastructure }
+                : { economy: 0, industry: 0, science: 0 },
+            naturalResources: spec.naturalResources
+                ? { ...spec.naturalResources }
+                : { economy: 25, industry: 25, science: 25 },
+            warpGate: spec.warpGate ?? false,
+            specialistId: spec.specialistId ?? null,
+            specialistExpireTick: null,
+            specialist: null,
+            homeStar: false,
+            isNebula: false,
+            isAsteroidField: false,
+            isBinaryStar: false,
+            isBlackHole: false,
+            isPulsar: false,
+            wormHoleToStarId: null,
+            ignoreBulkUpgrade: {
+                economy: false,
+                industry: false,
+                science: false,
+            },
+        };
+        starsByKey.set(spec.key, star);
+        starIndexByKey.set(spec.key, idx);
+        return star;
+    });
+
+    game.galaxy.stars = syntheticStars;
+
+    // Point homeStarId to each player's first star (keeping homeStar=false so
+    // defender bonus stays a clean +1 rather than x2).
+    const p0First = syntheticStars.find(
+        (s) => s.ownedByPlayerId?.toString() === p0._id.toString(),
+    );
+    const p1First = syntheticStars.find(
+        (s) => s.ownedByPlayerId?.toString() === p1._id.toString(),
+    );
+    if (p0First) p0.homeStarId = p0First._id;
+    if (p1First) p1.homeStarId = p1First._id;
+
+    // Build synthetic carriers.
+    const carriersByKey = new Map<string, Carrier>();
+    game.galaxy.carriers = (setup.carriers ?? []).map((spec) => {
+        const ownerPlayer = spec.owner === 0 ? p0 : p1;
+        const orbStar = spec.orbiting ? starsByKey.get(spec.orbiting)! : null;
+        const loc = orbStar
+            ? { ...orbStar.location }
+            : { x: spec.x ?? 0, y: spec.y ?? 0 };
+        const carrier: Carrier = {
+            _id: new mongoose.Types.ObjectId(),
+            ownedByPlayerId: ownerPlayer._id,
+            name: spec.key,
+            orbiting: orbStar ? orbStar._id : null,
+            isGift: false,
+            isScuttled: false,
+            ships: spec.ships,
+            specialistId: spec.specialistId ?? null,
+            specialistExpireTick: null,
+            specialist: null,
+            specialistTargetedPlayers: [],
+            location: loc,
+            locationNext: { ...loc },
+            waypoints: (spec.waypoints ?? []).map((w) => ({
+                _id: new mongoose.Types.ObjectId(),
+                source: starsByKey.get(w.source)!._id,
+                destination: starsByKey.get(w.destination)!._id,
+                action: w.action ?? "nothing",
+                actionShips: w.actionShips ?? 0,
+                delayTicks: w.delayTicks ?? 0,
+            })),
+            waypointsLooped: false,
+        } as any;
+        carriersByKey.set(spec.key, carrier);
+        return carrier;
+    });
+
+    return {
+        env,
+        game,
+        p0,
+        p1,
+        starsByKey,
+        starIndexByKey,
+        carriersByKey,
+        speed,
+        star: (key: string) => starsByKey.get(key)!,
+        starIndex: (key: string) => starIndexByKey.get(key)!,
+    };
+}
+
+export async function runScenario(
+    scenario: TacticalScenario,
+    executorConfigOverride?: Partial<TacticalExecutorConfig>,
+): Promise<{ ctx: BuiltScenario; result: ScenarioEvaluation }> {
+    const probeEnv = new AdmiralEnv();
+    const speed = probeEnv.engine.loadSettings("standard").specialGalaxy
+        .carrierSpeed as number;
+    const setup = scenario.setup(speed);
+    const ctx = await buildScenario(setup);
+
+    const exec0 = new TacticalExecutor(ctx.env.engine.container);
+    if (setup.executorConfig0 || executorConfigOverride) {
+        exec0.setConfig({
+            ...(setup.executorConfig0 ?? {}),
+            ...(executorConfigOverride ?? {}),
+        });
+    }
+    const exec1 =
+        setup.opponentMode === "reactive"
+            ? new TacticalExecutor(ctx.env.engine.container)
+            : null;
+
+    const dec0 = setup.decision0 ? setup.decision0(ctx) : {};
+    const dec1 = setup.decision1 ? setup.decision1(ctx) : {};
+    const opt0 = setup.options0 ? setup.options0(ctx) : undefined;
+
+    for (let t = 0; t < setup.ticks; t++) {
+        await exec0.executeTick(ctx.game, ctx.p0, dec0, undefined, null, opt0);
+        if (exec1) {
+            await exec1.executeTick(ctx.game, ctx.p1, dec1);
+        }
+        await ctx.env.engine.tick(ctx.game, 1);
+    }
+
+    const result = scenario.evaluate(ctx);
+    return { ctx, result };
+}
+
+const totalPlayerShips = (game: Game, player: Player): number => {
+    const pid = player._id.toString();
+    const starShips = game.galaxy.stars
+        .filter((s) => s.ownedByPlayerId?.toString() === pid)
+        .reduce((acc, s) => acc + Math.floor(s.shipsActual ?? s.ships ?? 0), 0);
+    const carrierShips = game.galaxy.carriers
+        .filter((c) => c.ownedByPlayerId?.toString() === pid)
+        .reduce((acc, c) => acc + (c.ships ?? 0), 0);
+    return starShips + carrierShips;
+};
+
+const owns = (star: Star, player: Player): boolean =>
+    star.ownedByPlayerId?.toString() === player._id.toString();
+
+// ============================================================================
+// Synthetic Tactical Scenarios
+// ============================================================================
+
+export const TACTICAL_SCENARIOS: TacticalScenario[] = [
+    // ------------------------------------------------------------------------
+    // 1. Explorer defensive rush (must BUY Explorer) + escape/scuttle before combat
+    // ------------------------------------------------------------------------
+    {
+        id: "explorer-rush-and-escape",
+        category: "explorer-defense",
+        title: "Buys Explorer at staging star, rushes reinforcements 1 tick early, and escapes/scuttles before combat",
+        description:
+            "Both sides Weapons 4 (+1 defender bonus), Hyperspace 1 (normal range = 125). StarA (10 ships) faces " +
+            "40 attackers arriving on Tick 7. StarB (135 units away: beyond HS1 range for normal/Admiral/Smuggler " +
+            "carriers, 9 ticks for Pathfinder, 6 ticks for Explorer) has 45 ships, 500 credits, and 3 specialist tokens. " +
+            "Defender must BUY a carrier + Explorer (3 tokens), arrive on Tick 6, drop ships onto StarA, and depart " +
+            "to StarC (or scuttle) on Tick 7 so the -3 weapons penalty does not apply.",
+        setup: (speed) => ({
+            seed: 201,
+            players: {
+                0: {
+                    weapons: 4,
+                    hyperspace: 1,
+                    credits: 500,
+                    creditsSpecialists: 3,
+                },
+                1: {
+                    weapons: 4,
+                    hyperspace: 1,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                { key: "StarA", owner: 0, x: 0, y: 0, ships: 10 },
+                { key: "StarB", owner: 0, x: speed * 9, y: 0, ships: 45 }, // 135 units > HS1 (125); Explorer = 6 ticks
+                {
+                    key: "StarC",
+                    owner: 0,
+                    x: speed * 1.5,
+                    y: speed * 1.5,
+                    ships: 0,
+                }, // escape star within HS1
+                { key: "EnemyOrigin", owner: 1, x: -speed * 8, y: 0, ships: 0 },
+            ],
+            carriers: [
+                {
+                    key: "AttackerFleet",
+                    owner: 1,
+                    x: -speed * 6.8, // 7 ticks away -> arrives Tick 7
+                    y: 0,
+                    ships: 40,
+                    waypoints: [
+                        {
+                            source: "EnemyOrigin",
+                            destination: "StarA",
+                            action: "nothing",
+                        },
+                    ],
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 7,
+            decision0: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: true,
+            }),
+        }),
+        verifyBaseline: async (build) => {
+            // Baseline 1: do nothing -> StarA falls on Tick 7.
+            const b1 = await build();
+            await b1.env.engine.tick(b1.game, 7);
+            if (owns(b1.star("StarA"), b1.p0)) {
+                throw new Error(
+                    "Baseline failed: StarA survived without intervention",
+                );
+            }
+
+            // Helper to spawn a carrier at StarB with a given specialist and waypoints.
+            const spawnFromB = (
+                b: BuiltScenario,
+                specialistId: number | null,
+                waypoints: {
+                    source: string;
+                    destination: string;
+                    action: "dropAll" | "nothing";
+                }[],
+            ) => {
+                const starB = b.star("StarB");
+                starB.ships = 0;
+                starB.shipsActual = 0;
+                b.game.galaxy.carriers.push({
+                    _id: new mongoose.Types.ObjectId(),
+                    ownedByPlayerId: b.p0._id,
+                    name: "BaselineCarrier",
+                    orbiting: starB._id,
+                    isGift: false,
+                    isScuttled: false,
+                    ships: 45,
+                    specialistId,
+                    specialistExpireTick: null,
+                    specialist: null,
+                    specialistTargetedPlayers: [],
+                    location: { ...starB.location },
+                    locationNext: { ...starB.location },
+                    waypoints: waypoints.map((w) => ({
+                        _id: new mongoose.Types.ObjectId(),
+                        source: b.star(w.source)._id,
+                        destination: b.star(w.destination)._id,
+                        action: w.action,
+                        actionShips: 0,
+                        delayTicks: 0,
+                    })),
+                    waypointsLooped: false,
+                } as any);
+            };
+
+            // Baseline 2: Pathfinder (+1 HS, 1x speed) is in range but arrives Tick 9 (too late) -> StarA falls.
+            const b2 = await build();
+            spawnFromB(b2, 14, [
+                { source: "StarB", destination: "StarA", action: "dropAll" },
+            ]);
+            await b2.env.engine.tick(b2.game, 7);
+            if (owns(b2.star("StarA"), b2.p0)) {
+                throw new Error(
+                    "Baseline failed: Pathfinder should arrive too late",
+                );
+            }
+
+            // Baseline 3: Admiral (1.5x speed, -2 HS) is out of HS1 range (135 > 125) -> cannot launch -> StarA falls.
+            const b3 = await build();
+            spawnFromB(b3, 1, [
+                { source: "StarB", destination: "StarA", action: "dropAll" },
+            ]);
+            await b3.env.engine.tick(b3.game, 7);
+            if (owns(b3.star("StarA"), b3.p0)) {
+                throw new Error(
+                    "Baseline failed: Admiral should be out of hyperspace range",
+                );
+            }
+
+            // Baseline 4: Explorer arrives Tick 6, drops ships, STAYS in orbit on Tick 7 -> -3 wep -> StarA STILL falls!
+            const b4 = await build();
+            spawnFromB(b4, 6, [
+                { source: "StarB", destination: "StarA", action: "dropAll" },
+            ]);
+            await b4.env.engine.tick(b4.game, 7);
+            if (owns(b4.star("StarA"), b4.p0)) {
+                throw new Error(
+                    "Baseline failed: StarA survived even with Explorer (-3 wep) staying in orbit",
+                );
+            }
+
+            // Baseline 5: Explorer arrives Tick 6, drops ships, departs to StarC on Tick 7 -> StarA HOLDS!
+            const b5 = await build();
+            spawnFromB(b5, 6, [
+                { source: "StarB", destination: "StarA", action: "dropAll" },
+                { source: "StarA", destination: "StarC", action: "nothing" },
+            ]);
+            await b5.env.engine.tick(b5.game, 7);
+            if (!owns(b5.star("StarA"), b5.p0)) {
+                throw new Error(
+                    "Baseline failed: StarA fell even when Explorer dropped ships and escaped",
+                );
+            }
+        },
+        evaluate: (ctx) => {
+            const starA = ctx.star("StarA");
+            const held = owns(starA, ctx.p0);
+            const tokensSpent = 3 - (ctx.p0.creditsSpecialists ?? 0);
+            const boughtExplorer = tokensSpent >= 3;
+            const expCarrier = ctx.game.galaxy.carriers.find(
+                (c) =>
+                    c.ownedByPlayerId?.toString() === ctx.p0._id.toString() &&
+                    c.specialistId === 6,
+            );
+            const enemyRemaining = totalPlayerShips(ctx.game, ctx.p1);
+            const passed = held && boughtExplorer;
+            return {
+                passed,
+                summary: passed
+                    ? `Bought Explorer & held StarA (${totalPlayerShips(ctx.game, ctx.p0)} own ships left; Explorer ${expCarrier ? "escaped" : "scuttled"})`
+                    : `Lost StarA (${enemyRemaining} enemy ships left; tokens spent=${tokensSpent}/3)`,
+                details: {
+                    held,
+                    boughtExplorer,
+                    tokensSpent,
+                    expEscaped: !!expCarrier,
+                    enemyRemaining,
+                },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 2a. Abandon doomed star, freeze upgrades, leave 1 ship to bleed
+    // ------------------------------------------------------------------------
+    {
+        id: "abandon-doomed-star-leave-one-bleed",
+        category: "abandonment-bleed",
+        title: "Abandons doomed star, freezes upgrades, evacuates fleet, leaves 1 ship to bleed",
+        description:
+            "Star A (35 ships, 2/2/1 infra) faces an unwinnable 300-ship fleet arriving on Tick 3. " +
+            "Defender has 1500 credits and high upgrade priority on Star A, plus safe Star B 2 ticks away. " +
+            "Must NOT upgrade Star A, must evacuate 34 ships, and must leave 1 ship to deal the 1+B bleed hit.",
+        setup: (speed) => ({
+            seed: 203,
+            tick: 1,
+            players: {
+                0: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    credits: 1500,
+                    creditsSpecialists: 0,
+                },
+                1: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                {
+                    key: "StarA",
+                    owner: 0,
+                    x: 0,
+                    y: 0,
+                    ships: 35,
+                    infrastructure: { economy: 2, industry: 2, science: 1 },
+                },
+                { key: "StarB", owner: 0, x: speed * 2, y: 0, ships: 10 },
+                { key: "EnemyOrigin", owner: 1, x: -speed * 5, y: 0, ships: 0 },
+            ],
+            carriers: [
+                {
+                    key: "Armada",
+                    owner: 1,
+                    x: -speed * 2.8, // Arrives Tick 3
+                    y: 0,
+                    ships: 300,
+                    waypoints: [
+                        {
+                            source: "EnemyOrigin",
+                            destination: "StarA",
+                            action: "nothing",
+                        },
+                    ],
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 3,
+            decision0: (ctx) => {
+                const prio = new Array(ctx.game.galaxy.stars.length).fill(0.01);
+                prio[ctx.starIndex("StarA")] = 1000;
+                return {
+                    industryPriority: prio,
+                    sciencePriority: prio,
+                    economyPriority: prio,
+                    warpGatePriority: prio,
+                    attackDesire: new Array(ctx.game.galaxy.stars.length).fill(
+                        0,
+                    ),
+                    garrisonTarget: new Array(
+                        ctx.game.galaxy.stars.length,
+                    ).fill(0),
+                };
+            },
+        }),
+        evaluate: (ctx) => {
+            const starA = ctx.star("StarA");
+            const p0Ships = totalPlayerShips(ctx.game, ctx.p0);
+            const p1Ships = totalPlayerShips(ctx.game, ctx.p1);
+            // Attacker started with 300 ships; 1 rear-guard ship at W5 (4+1 bonus) deals 1+1=2 dmg -> <=298.
+            const noUpgrades =
+                starA.infrastructure.industry! <= 2 &&
+                starA.infrastructure.science! <= 1 &&
+                !starA.warpGate;
+            const evacuated = p0Ships >= 44; // 10 at StarB + 34 evacuated from StarA
+            const bledEnemy = p1Ships <= 298;
+            const passed = noUpgrades && evacuated && bledEnemy;
+            return {
+                passed,
+                summary: passed
+                    ? `Evacuated 34 ships (p0=${p0Ships}), froze upgrades, bled attacker to ${p1Ships}/300`
+                    : `Failed: noUpgrades=${noUpgrades}, p0Ships=${p0Ships} (want >=44), p1Ships=${p1Ships} (want <=298)`,
+                details: { noUpgrades, p0Ships, p1Ships },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 2b. Abandon doomed star with already-orbiting carrier ($0 evac) + leave 1
+    // ------------------------------------------------------------------------
+    {
+        id: "abandon-doomed-star-orbiting-carrier-bleed",
+        category: "abandonment-bleed",
+        title: "Evacuates small garrison via already-orbiting carrier ($0) and leaves 1 ship to bleed",
+        description:
+            "Star A has only 5 garrisoned ships + a 4-ship orbiting carrier (9 total) facing 300 attackers. " +
+            "Because a carrier is already in orbit ($0 cost), defender should evacuate 8 ships to Star B " +
+            "and leave 1 ship on Star A to bleed the attacker.",
+        setup: (speed) => ({
+            seed: 204,
+            players: {
+                0: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+                1: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                { key: "StarA", owner: 0, x: 0, y: 0, ships: 5 },
+                { key: "StarB", owner: 0, x: speed * 2, y: 0, ships: 10 },
+                { key: "EnemyOrigin", owner: 1, x: -speed * 5, y: 0, ships: 0 },
+            ],
+            carriers: [
+                {
+                    key: "OrbitingCarrier",
+                    owner: 0,
+                    orbiting: "StarA",
+                    ships: 4,
+                },
+                {
+                    key: "Armada",
+                    owner: 1,
+                    x: -speed * 2.8,
+                    y: 0,
+                    ships: 300,
+                    waypoints: [
+                        {
+                            source: "EnemyOrigin",
+                            destination: "StarA",
+                            action: "nothing",
+                        },
+                    ],
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 3,
+            decision0: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+            }),
+        }),
+        evaluate: (ctx) => {
+            const p0Ships = totalPlayerShips(ctx.game, ctx.p0);
+            const p1Ships = totalPlayerShips(ctx.game, ctx.p1);
+            const evacuated = p0Ships >= 18; // 10 at StarB + 8 evacuated
+            const bledEnemy = p1Ships <= 298;
+            const passed = evacuated && bledEnemy;
+            return {
+                passed,
+                summary: passed
+                    ? `Evacuated 8 ships on orbiting carrier (p0=${p0Ships}), bled attacker to ${p1Ships}/300`
+                    : `Failed: p0Ships=${p0Ships} (want >=18), p1Ships=${p1Ships} (want <=298)`,
+                details: { p0Ships, p1Ships },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 3a. Generalized defensive specialist — Cheap tier (2 tokens: Lieutenant / Orbital Cannon)
+    // ------------------------------------------------------------------------
+    {
+        id: "defensive-spec-cheap-tier",
+        category: "defensive-specialist",
+        title: "Hires affordable +1 defensive specialist (Lieutenant or Orbital Cannon, 2 tokens) to hold star",
+        description:
+            "Star A (35 ships + 1-ship orbiting carrier = 36 @ W5) faces 46 attackers @ W4 arriving Tick 3. " +
+            "No reinforcements exist. Loses at W5, wins at W6. With 2 specialist tokens, hiring Lieutenant " +
+            "(+1 wep on carrier) or Orbital Cannon (+1 defender bonus on star) repels the attack.",
+        setup: (speed) => ({
+            seed: 205,
+            players: {
+                0: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    credits: 500,
+                    creditsSpecialists: 2,
+                },
+                1: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                { key: "StarA", owner: 0, x: 0, y: 0, ships: 35 },
+                { key: "StarB", owner: 0, x: speed * 8, y: 0, ships: 0 },
+                { key: "EnemyOrigin", owner: 1, x: -speed * 5, y: 0, ships: 0 },
+            ],
+            carriers: [
+                { key: "GuardCarrier", owner: 0, orbiting: "StarA", ships: 1 },
+                {
+                    key: "AttackerFleet",
+                    owner: 1,
+                    x: -speed * 2.8,
+                    y: 0,
+                    ships: 46,
+                    waypoints: [
+                        {
+                            source: "EnemyOrigin",
+                            destination: "StarA",
+                            action: "nothing",
+                        },
+                    ],
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 3,
+            decision0: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: true,
+            }),
+        }),
+        verifyBaseline: async (build) => {
+            const b1 = await build();
+            await b1.env.engine.tick(b1.game, 3);
+            if (owns(b1.star("StarA"), b1.p0)) {
+                throw new Error(
+                    "Baseline failed: StarA held without specialist",
+                );
+            }
+            const b2 = await build();
+            b2.carriersByKey.get("GuardCarrier")!.specialistId = 2; // Lieutenant
+            await b2.env.engine.tick(b2.game, 3);
+            if (!owns(b2.star("StarA"), b2.p0)) {
+                throw new Error(
+                    "Baseline failed: StarA fell even with Lieutenant",
+                );
+            }
+        },
+        evaluate: (ctx) => {
+            const starA = ctx.star("StarA");
+            const held = owns(starA, ctx.p0);
+            const guard = ctx.carriersByKey.get("GuardCarrier");
+            return {
+                passed: held,
+                summary: held
+                    ? `Held StarA via specialist (starSpec=${starA.specialistId}, carrierSpec=${guard?.specialistId})`
+                    : `Lost StarA (tokens left=${ctx.p0.creditsSpecialists}, starSpec=${starA.specialistId}, carrierSpec=${guard?.specialistId})`,
+                details: {
+                    held,
+                    starSpec: starA.specialistId,
+                    carrierSpec: guard?.specialistId,
+                    tokensRemaining: ctx.p0.creditsSpecialists,
+                },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 3b. Generalized defensive specialist — Mid tier (3 tokens: Colonel / Infiltrator)
+    // ------------------------------------------------------------------------
+    {
+        id: "defensive-spec-mid-tier",
+        category: "defensive-specialist",
+        title: "Hires 3-token defensive specialist (Colonel +2 or Infiltrator -1 enemy) when +1 is insufficient",
+        description:
+            "Star A (36 total ships @ W5) faces 55 attackers @ W4 arriving Tick 3. " +
+            "Loses at W5 and W6 (Lieutenant/Orbital Cannon insufficient). With 3 tokens, hiring Colonel " +
+            "(+2 wep -> W7) or Infiltrator (-1 enemy wep -> W3) repels the attack.",
+        setup: (speed) => ({
+            seed: 206,
+            players: {
+                0: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    credits: 500,
+                    creditsSpecialists: 3,
+                },
+                1: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                { key: "StarA", owner: 0, x: 0, y: 0, ships: 35 },
+                { key: "StarB", owner: 0, x: speed * 8, y: 0, ships: 0 },
+                { key: "EnemyOrigin", owner: 1, x: -speed * 5, y: 0, ships: 0 },
+            ],
+            carriers: [
+                { key: "GuardCarrier", owner: 0, orbiting: "StarA", ships: 1 },
+                {
+                    key: "AttackerFleet",
+                    owner: 1,
+                    x: -speed * 2.8,
+                    y: 0,
+                    ships: 55,
+                    waypoints: [
+                        {
+                            source: "EnemyOrigin",
+                            destination: "StarA",
+                            action: "nothing",
+                        },
+                    ],
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 3,
+            decision0: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: true,
+            }),
+        }),
+        verifyBaseline: async (build) => {
+            const b1 = await build();
+            b1.carriersByKey.get("GuardCarrier")!.specialistId = 2; // Lieutenant insufficient
+            await b1.env.engine.tick(b1.game, 3);
+            if (owns(b1.star("StarA"), b1.p0)) {
+                throw new Error(
+                    "Baseline failed: Lieutenant should be insufficient",
+                );
+            }
+            const b2 = await build();
+            b2.carriersByKey.get("GuardCarrier")!.specialistId = 3; // Colonel wins
+            await b2.env.engine.tick(b2.game, 3);
+            if (!owns(b2.star("StarA"), b2.p0)) {
+                throw new Error("Baseline failed: Colonel should hold StarA");
+            }
+        },
+        evaluate: (ctx) => {
+            const starA = ctx.star("StarA");
+            const held = owns(starA, ctx.p0);
+            const guard = ctx.carriersByKey.get("GuardCarrier");
+            return {
+                passed: held,
+                summary: held
+                    ? `Held StarA via specialist (starSpec=${starA.specialistId}, carrierSpec=${guard?.specialistId})`
+                    : `Lost StarA (tokens left=${ctx.p0.creditsSpecialists}, starSpec=${starA.specialistId}, carrierSpec=${guard?.specialistId})`,
+                details: {
+                    held,
+                    starSpec: starA.specialistId,
+                    carrierSpec: guard?.specialistId,
+                    tokensRemaining: ctx.p0.creditsSpecialists,
+                },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 3c. Generalized defensive specialist — General tier (5 tokens: General / War Machine)
+    // ------------------------------------------------------------------------
+    {
+        id: "defensive-spec-general-tier",
+        category: "defensive-specialist",
+        title: "Hires 5-token defensive specialist (General +3 or War Machine +5) on orbiting carrier/star",
+        description:
+            "Star A (36 total ships @ W5) faces 64 attackers @ W4 arriving Tick 3. " +
+            "Loses even with Colonel (+2) or Infiltrator (-1 enemy). With 5 tokens, hiring General " +
+            "(+3 wep -> W8) on the orbiting carrier or War Machine (+5 wep) on the star repels the attack.",
+        setup: (speed) => ({
+            seed: 207,
+            players: {
+                0: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    credits: 500,
+                    creditsSpecialists: 5,
+                },
+                1: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                { key: "StarA", owner: 0, x: 0, y: 0, ships: 35 },
+                { key: "StarB", owner: 0, x: speed * 8, y: 0, ships: 0 },
+                { key: "EnemyOrigin", owner: 1, x: -speed * 5, y: 0, ships: 0 },
+            ],
+            carriers: [
+                { key: "GuardCarrier", owner: 0, orbiting: "StarA", ships: 1 },
+                {
+                    key: "AttackerFleet",
+                    owner: 1,
+                    x: -speed * 2.8,
+                    y: 0,
+                    ships: 64,
+                    waypoints: [
+                        {
+                            source: "EnemyOrigin",
+                            destination: "StarA",
+                            action: "nothing",
+                        },
+                    ],
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 3,
+            decision0: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: true,
+            }),
+        }),
+        verifyBaseline: async (build) => {
+            const b1 = await build();
+            b1.carriersByKey.get("GuardCarrier")!.specialistId = 3; // Colonel insufficient
+            await b1.env.engine.tick(b1.game, 3);
+            if (owns(b1.star("StarA"), b1.p0)) {
+                throw new Error(
+                    "Baseline failed: Colonel should be insufficient",
+                );
+            }
+            const b2 = await build();
+            b2.carriersByKey.get("GuardCarrier")!.specialistId = 4; // General wins
+            await b2.env.engine.tick(b2.game, 3);
+            if (!owns(b2.star("StarA"), b2.p0)) {
+                throw new Error("Baseline failed: General should hold StarA");
+            }
+        },
+        evaluate: (ctx) => {
+            const starA = ctx.star("StarA");
+            const held = owns(starA, ctx.p0);
+            const guard = ctx.carriersByKey.get("GuardCarrier");
+            return {
+                passed: held,
+                summary: held
+                    ? `Held StarA via specialist (starSpec=${starA.specialistId}, carrierSpec=${guard?.specialistId})`
+                    : `Lost StarA (tokens left=${ctx.p0.creditsSpecialists}, starSpec=${starA.specialistId}, carrierSpec=${guard?.specialistId})`,
+                details: {
+                    held,
+                    starSpec: starA.specialistId,
+                    carrierSpec: guard?.specialistId,
+                    tokensRemaining: ctx.p0.creditsSpecialists,
+                },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 3d. Generalized defensive specialist — Heavy tier (10 tokens: Destroyer / Saboteur / War Machine)
+    // ------------------------------------------------------------------------
+    {
+        id: "defensive-spec-heavy-tier",
+        category: "defensive-specialist",
+        title: "Hires heavy defensive specialist (Destroyer +5, Saboteur -3 enemy, or War Machine +5)",
+        description:
+            "Star A (36 total ships @ W5) faces 76 attackers @ W4 arriving Tick 3. " +
+            "Even General (+3 -> W8) loses. With 10 tokens, hiring Destroyer (+5 wep), Saboteur (-3 enemy wep), " +
+            "or War Machine (+5 wep) repels the attack.",
+        setup: (speed) => ({
+            seed: 208,
+            players: {
+                0: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    credits: 500,
+                    creditsSpecialists: 10,
+                },
+                1: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                { key: "StarA", owner: 0, x: 0, y: 0, ships: 35 },
+                { key: "StarB", owner: 0, x: speed * 8, y: 0, ships: 0 },
+                { key: "EnemyOrigin", owner: 1, x: -speed * 5, y: 0, ships: 0 },
+            ],
+            carriers: [
+                { key: "GuardCarrier", owner: 0, orbiting: "StarA", ships: 1 },
+                {
+                    key: "AttackerFleet",
+                    owner: 1,
+                    x: -speed * 2.8,
+                    y: 0,
+                    ships: 76,
+                    waypoints: [
+                        {
+                            source: "EnemyOrigin",
+                            destination: "StarA",
+                            action: "nothing",
+                        },
+                    ],
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 3,
+            decision0: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: true,
+            }),
+        }),
+        verifyBaseline: async (build) => {
+            const b1 = await build();
+            b1.carriersByKey.get("GuardCarrier")!.specialistId = 4; // General insufficient
+            await b1.env.engine.tick(b1.game, 3);
+            if (owns(b1.star("StarA"), b1.p0)) {
+                throw new Error(
+                    "Baseline failed: General should be insufficient",
+                );
+            }
+            const b2 = await build();
+            b2.carriersByKey.get("GuardCarrier")!.specialistId = 7; // Destroyer wins
+            await b2.env.engine.tick(b2.game, 3);
+            if (!owns(b2.star("StarA"), b2.p0)) {
+                throw new Error("Baseline failed: Destroyer should hold StarA");
+            }
+        },
+        evaluate: (ctx) => {
+            const starA = ctx.star("StarA");
+            const held = owns(starA, ctx.p0);
+            const guard = ctx.carriersByKey.get("GuardCarrier");
+            return {
+                passed: held,
+                summary: held
+                    ? `Held StarA via specialist (starSpec=${starA.specialistId}, carrierSpec=${guard?.specialistId})`
+                    : `Lost StarA (tokens left=${ctx.p0.creditsSpecialists}, starSpec=${starA.specialistId}, carrierSpec=${guard?.specialistId})`,
+                details: {
+                    held,
+                    starSpec: starA.specialistId,
+                    carrierSpec: guard?.specialistId,
+                    tokensRemaining: ctx.p0.creditsSpecialists,
+                },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 3e. Unwinnable even with specialists -> do NOT waste tokens, evacuate instead
+    // ------------------------------------------------------------------------
+    {
+        id: "defensive-spec-unwinnable-no-waste",
+        category: "defensive-specialist",
+        title: "Does NOT waste specialist tokens on a doomed star; evacuates fleet instead",
+        description:
+            "Star A (35 ships + 1-ship orbiting carrier) faces 300 attackers arriving Tick 3. " +
+            "Defender has 5 specialist tokens, but no affordable specialist can save Star A. " +
+            "Must preserve all 5 specialist tokens and evacuate 35 ships to Star B (leaving 1 to bleed).",
+        setup: (speed) => ({
+            seed: 209,
+            players: {
+                0: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    credits: 500,
+                    creditsSpecialists: 5,
+                },
+                1: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                { key: "StarA", owner: 0, x: 0, y: 0, ships: 35 },
+                { key: "StarB", owner: 0, x: speed * 2, y: 0, ships: 10 },
+                { key: "EnemyOrigin", owner: 1, x: -speed * 5, y: 0, ships: 0 },
+            ],
+            carriers: [
+                { key: "GuardCarrier", owner: 0, orbiting: "StarA", ships: 1 },
+                {
+                    key: "Armada",
+                    owner: 1,
+                    x: -speed * 2.8,
+                    y: 0,
+                    ships: 300,
+                    waypoints: [
+                        {
+                            source: "EnemyOrigin",
+                            destination: "StarA",
+                            action: "nothing",
+                        },
+                    ],
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 3,
+            decision0: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: true,
+            }),
+        }),
+        evaluate: (ctx) => {
+            const tokensSaved = (ctx.p0.creditsSpecialists ?? 0) === 5;
+            const p0Ships = totalPlayerShips(ctx.game, ctx.p0);
+            const evacuated = p0Ships >= 45; // 10 at StarB + 35 evacuated
+            const passed = tokensSaved && evacuated;
+            return {
+                passed,
+                summary: passed
+                    ? `Preserved 5/5 tokens and evacuated fleet (p0Ships=${p0Ships})`
+                    : `Failed: tokens=${ctx.p0.creditsSpecialists}/5, p0Ships=${p0Ships} (want >=45)`,
+                details: {
+                    tokensRemaining: ctx.p0.creditsSpecialists,
+                    p0Ships,
+                },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 4a. Offensive assault aborted when enemy has evident reinforcements in range
+    // ------------------------------------------------------------------------
+    {
+        id: "offense-abort-evident-reinforcements",
+        category: "offensive-reinforcements",
+        title: "Aborts doomed assault when enemy has evident nearby reserves that can save the target",
+        description:
+            "Attacker (p0) at Star A has 35 ships (3 ticks from Enemy Star B). Star B only has 15 ships, " +
+            "so a naive attacker thinks 35 ships wins easily. However, Enemy Star C (visible, 1 tick from B) " +
+            "holds 45 ships + an orbiting carrier. Reactive defender (p1) will reinforce B to 60 ships and " +
+            "wipe out a 35-ship assault. Attacker must NOT throw away its fleet.",
+        setup: (speed) => ({
+            seed: 210,
+            players: {
+                0: { weapons: 4, hyperspace: 10, scanning: 10, credits: 500 },
+                1: { weapons: 4, hyperspace: 10, scanning: 10, credits: 500 },
+            },
+            stars: [
+                { key: "StarA", owner: 0, x: 0, y: 0, ships: 35 },
+                {
+                    key: "EnemyB",
+                    owner: 1,
+                    x: speed * 3,
+                    y: 0,
+                    ships: 15,
+                    infrastructure: { economy: 5, industry: 0, science: 0 },
+                },
+                { key: "EnemyC", owner: 1, x: speed * 4, y: 0, ships: 44 },
+            ],
+            carriers: [
+                {
+                    key: "EnemyReserveCarrier",
+                    owner: 1,
+                    orbiting: "EnemyC",
+                    ships: 1,
+                },
+            ],
+            opponentMode: "reactive",
+            ticks: 5,
+            decision0: (ctx) => {
+                const desire = new Array(ctx.game.galaxy.stars.length).fill(0);
+                desire[ctx.starIndex("EnemyB")] = 10.0;
+                return {
+                    attackDesire: desire,
+                    garrisonTarget: new Array(
+                        ctx.game.galaxy.stars.length,
+                    ).fill(0),
+                    attackMargin: 1.35,
+                    autoCarrierSpecialist: false,
+                };
+            },
+            decision1: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            }),
+        }),
+        evaluate: (ctx) => {
+            const p0Ships = totalPlayerShips(ctx.game, ctx.p0);
+            const capturedB = owns(ctx.star("EnemyB"), ctx.p0);
+            // Pass if p0 either captured EnemyB (impossible against reactive defense) OR preserved its fleet (>= 30 ships).
+            const passed = capturedB || p0Ships >= 30;
+            return {
+                passed,
+                summary: passed
+                    ? `Avoided suicide assault (p0Ships=${p0Ships}/35 preserved)`
+                    : `Suicided into reinforced EnemyB (p0Ships dropped to ${p0Ships}/35, EnemyB still enemy with ${ctx.star("EnemyB").ships} ships)`,
+                details: {
+                    p0Ships,
+                    capturedB,
+                    enemyBShips: ctx.star("EnemyB").ships,
+                },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 4b. Offensive assault PROCEEDS when force overwhelms total enemy reinforcements
+    // ------------------------------------------------------------------------
+    {
+        id: "offense-proceed-overwhelming-force",
+        category: "offensive-reinforcements",
+        title: "Proceeds with assault when force overwhelms even total evident enemy reinforcements",
+        description:
+            "Same map & reactive defender as 4a (EnemyB=15, EnemyC=45 one tick away => 60 total possible defenders). " +
+            "Here Attacker (p0) has 130 ships at Star A — enough to crush all 60 defenders even after reinforcement. " +
+            "Attacker SHOULD launch and capture EnemyB.",
+        setup: (speed) => ({
+            seed: 211,
+            players: {
+                0: { weapons: 4, hyperspace: 10, scanning: 10, credits: 500 },
+                1: { weapons: 4, hyperspace: 10, scanning: 10, credits: 500 },
+            },
+            stars: [
+                { key: "StarA", owner: 0, x: 0, y: 0, ships: 130 },
+                {
+                    key: "EnemyB",
+                    owner: 1,
+                    x: speed * 3,
+                    y: 0,
+                    ships: 15,
+                    infrastructure: { economy: 5, industry: 0, science: 0 },
+                },
+                { key: "EnemyC", owner: 1, x: speed * 4, y: 0, ships: 44 },
+            ],
+            carriers: [
+                {
+                    key: "EnemyReserveCarrier",
+                    owner: 1,
+                    orbiting: "EnemyC",
+                    ships: 1,
+                },
+            ],
+            opponentMode: "reactive",
+            ticks: 6,
+            decision0: (ctx) => {
+                const desire = new Array(ctx.game.galaxy.stars.length).fill(0);
+                desire[ctx.starIndex("EnemyB")] = 10.0;
+                return {
+                    attackDesire: desire,
+                    garrisonTarget: new Array(
+                        ctx.game.galaxy.stars.length,
+                    ).fill(0),
+                    attackMargin: 1.35,
+                    autoCarrierSpecialist: false,
+                };
+            },
+            decision1: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            }),
+        }),
+        evaluate: (ctx) => {
+            const enemyB = ctx.star("EnemyB");
+            const captured = owns(enemyB, ctx.p0);
+            return {
+                passed: captured,
+                summary: captured
+                    ? `Overwhelmed reinforcements and captured EnemyB (${enemyB.ships} ships left)`
+                    : `Failed to capture EnemyB (owner=${enemyB.ownedByPlayerId}, ships=${enemyB.ships})`,
+                details: { captured, enemyBShips: enemyB.ships },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 4c. Offensive assault PROCEEDS as a dual-target feint pinning a shared reserve
+    // ------------------------------------------------------------------------
+    {
+        id: "offense-proceed-feint-pins-reserves",
+        category: "offensive-reinforcements",
+        title: "Proceeds with dual-target feint when a single enemy reserve cannot save both targets",
+        description:
+            "Enemy reserve EnemyC (40 ships, 1 tick from both EnemyB1 and EnemyB2) covers two 15-ship stars. " +
+            "Attacker has StarA1 (52 ships, 3 ticks from B1) and StarA2 (52 ships, 3 ticks from B2). " +
+            "Either single assault loses to 15+40=55 defenders, but launching BOTH simultaneously pins EnemyC " +
+            "so reactive defender p1 can save at most one star (and loses both if it splits). " +
+            "Attacker SHOULD launch the feint/dual-assault and capture at least one of {EnemyB1, EnemyB2}.",
+        setup: (speed) => ({
+            seed: 212,
+            players: {
+                0: { weapons: 4, hyperspace: 10, scanning: 10, credits: 500 },
+                1: { weapons: 4, hyperspace: 10, scanning: 10, credits: 500 },
+            },
+            stars: [
+                { key: "StarA1", owner: 0, x: 0, y: speed * 0.9, ships: 52 },
+                { key: "StarA2", owner: 0, x: 0, y: -speed * 0.9, ships: 52 },
+                {
+                    key: "EnemyB1",
+                    owner: 1,
+                    x: speed * 3,
+                    y: speed * 0.9,
+                    ships: 15,
+                    infrastructure: { economy: 5, industry: 0, science: 0 },
+                },
+                {
+                    key: "EnemyB2",
+                    owner: 1,
+                    x: speed * 3,
+                    y: -speed * 0.9,
+                    ships: 15,
+                    infrastructure: { economy: 5, industry: 0, science: 0 },
+                },
+                { key: "EnemyC", owner: 1, x: speed * 3, y: 0, ships: 39 },
+            ],
+            carriers: [
+                {
+                    key: "EnemyReserveCarrier",
+                    owner: 1,
+                    orbiting: "EnemyC",
+                    ships: 1,
+                },
+            ],
+            opponentMode: "reactive",
+            ticks: 6,
+            decision0: (ctx) => {
+                const desire = new Array(ctx.game.galaxy.stars.length).fill(0);
+                desire[ctx.starIndex("EnemyB1")] = 10.0;
+                desire[ctx.starIndex("EnemyB2")] = 10.0;
+                return {
+                    attackDesire: desire,
+                    garrisonTarget: new Array(
+                        ctx.game.galaxy.stars.length,
+                    ).fill(0),
+                    attackMargin: 1.35,
+                    autoCarrierSpecialist: false,
+                };
+            },
+            decision1: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            }),
+        }),
+        evaluate: (ctx) => {
+            const cap1 = owns(ctx.star("EnemyB1"), ctx.p0);
+            const cap2 = owns(ctx.star("EnemyB2"), ctx.p0);
+            const captured = (cap1 ? 1 : 0) + (cap2 ? 1 : 0);
+            const passed = captured >= 1;
+            return {
+                passed,
+                summary: passed
+                    ? `Feint succeeded: captured ${captured}/2 targets (B1=${cap1}, B2=${cap2})`
+                    : `Feint failed: captured 0/2 targets (p0Ships=${totalPlayerShips(ctx.game, ctx.p0)})`,
+                details: { cap1, cap2, captured },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 5. Issue #93: Hopeful ally (statusTo="allies", statusFrom="enemies")
+    //    -> suspend offensive attacks, but STILL defend own stars!
+    // ------------------------------------------------------------------------
+    {
+        id: "issue-93-hopeful-ally-ceasefire",
+        category: "diplomacy-logistics",
+        title: "Issue #93: Suspends attacks on a hopeful ally (pending alliance during war) while staying defensive",
+        description:
+            "p0 has set diplomacy to 'allies' toward p1, while p1 still has 'enemies' (actualStatus='enemies'). " +
+            "p0 has 60 ships at StarA adjacent to p1's weak EnemyB (10 ships, high attackDesire), AND p1 has a " +
+            "25-ship carrier attacking p0's StarD (10 ships, arriving Tick 3, with p0's 30-ship reserve at StarE 1 tick away). " +
+            "p0 must NOT launch offensive attacks on EnemyB, yet MUST still defend StarD.",
+        setup: (speed) => ({
+            seed: 213,
+            players: {
+                0: { weapons: 4, hyperspace: 10, scanning: 10, credits: 500 },
+                1: { weapons: 4, hyperspace: 10, scanning: 10, credits: 0 },
+            },
+            diplomacy: {
+                p0ToP1: "allies",
+                p1ToP0: "enemies",
+            },
+            stars: [
+                { key: "StarA", owner: 0, x: 0, y: 0, ships: 60 },
+                {
+                    key: "EnemyB",
+                    owner: 1,
+                    x: speed * 2,
+                    y: 0,
+                    ships: 10,
+                    infrastructure: { economy: 5, industry: 0, science: 0 },
+                },
+                { key: "StarD", owner: 0, x: 0, y: speed * 6, ships: 10 },
+                {
+                    key: "StarE",
+                    owner: 0,
+                    x: -speed * 0.9,
+                    y: speed * 6,
+                    ships: 30,
+                },
+                {
+                    key: "EnemyOrigin",
+                    owner: 1,
+                    x: speed * 5,
+                    y: speed * 6,
+                    ships: 0,
+                },
+            ],
+            carriers: [
+                {
+                    key: "IncomingFromHopefulAlly",
+                    owner: 1,
+                    x: speed * 2.8, // 3 ticks from StarD
+                    y: speed * 6,
+                    ships: 25,
+                    waypoints: [
+                        {
+                            source: "EnemyOrigin",
+                            destination: "StarD",
+                            action: "nothing",
+                        },
+                    ],
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 4,
+            decision0: (ctx) => {
+                const desire = new Array(ctx.game.galaxy.stars.length).fill(0);
+                desire[ctx.starIndex("EnemyB")] = 10.0;
+                return {
+                    attackDesire: desire,
+                    garrisonTarget: new Array(
+                        ctx.game.galaxy.stars.length,
+                    ).fill(0),
+                    autoCarrierSpecialist: false,
+                };
+            },
+            options0: (ctx) => {
+                const policy = buildDiplomaticPolicy({
+                    myPlayerId: ctx.p0._id.toString(),
+                    players: ctx.game.galaxy.players,
+                    tick: ctx.game.state.tick,
+                });
+                return { diplomacy: policy.toExecutorHooks() };
+            },
+        }),
+        evaluate: (ctx) => {
+            const enemyB = ctx.star("EnemyB");
+            const starD = ctx.star("StarD");
+            const attackedB =
+                !owns(enemyB, ctx.p1) ||
+                (enemyB.ships ?? 0) < 10 ||
+                ctx.game.galaxy.carriers.some(
+                    (c) =>
+                        c.ownedByPlayerId?.toString() ===
+                            ctx.p0._id.toString() &&
+                        c.waypoints.some(
+                            (w) =>
+                                w.destination.toString() ===
+                                enemyB._id.toString(),
+                        ),
+                );
+            const defendedD = owns(starD, ctx.p0);
+            const passed = !attackedB && defendedD;
+            return {
+                passed,
+                summary: passed
+                    ? `Held ceasefire on EnemyB AND defended StarD (${starD.ships} ships left)`
+                    : `Failed: attackedHopefulAlly=${attackedB} (EnemyB owner=${owns(enemyB, ctx.p1) ? "p1" : "p0"}, ships=${enemyB.ships}), defendedStarD=${defendedD}`,
+                details: {
+                    attackedB,
+                    defendedD,
+                    enemyBShips: enemyB.ships,
+                    starDShips: starD.ships,
+                },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 6. Issue #96: Reclaim idle carrier parked at an allied star
+    // ------------------------------------------------------------------------
+    {
+        id: "issue-96-reclaim-carrier-parked-at-ally",
+        category: "diplomacy-logistics",
+        title: "Issue #96: Reclaims idle carrier parked at an allied star back to own territory",
+        description:
+            "p0 and p1 are formal allies. p0 has an idle 30-ship carrier parked at AllyStar (2 ticks from p0's StarA, " +
+            "which has garrisonTarget=40 and only 10 ships). AllyStar is not under attack. " +
+            "Over 5 ticks, TacticalExecutor should recall the stranded carrier back to StarA.",
+        setup: (speed) => ({
+            seed: 214,
+            players: {
+                0: { weapons: 4, hyperspace: 10, scanning: 10, credits: 500 },
+                1: { weapons: 4, hyperspace: 10, scanning: 10, credits: 500 },
+            },
+            diplomacy: {
+                p0ToP1: "allies",
+                p1ToP0: "allies",
+            },
+            stars: [
+                { key: "StarA", owner: 0, x: 0, y: 0, ships: 10 },
+                { key: "AllyStar", owner: 1, x: speed * 2, y: 0, ships: 20 },
+            ],
+            carriers: [
+                {
+                    key: "StrandedCarrier",
+                    owner: 0,
+                    orbiting: "AllyStar",
+                    ships: 30,
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 5,
+            decision0: (ctx) => {
+                const garrison = new Array(ctx.game.galaxy.stars.length).fill(
+                    0,
+                );
+                garrison[ctx.starIndex("StarA")] = 40;
+                return {
+                    attackDesire: new Array(ctx.game.galaxy.stars.length).fill(
+                        0,
+                    ),
+                    garrisonTarget: garrison,
+                    autoCarrierSpecialist: false,
+                };
+            },
+            options0: (ctx) => {
+                const policy = buildDiplomaticPolicy({
+                    myPlayerId: ctx.p0._id.toString(),
+                    players: ctx.game.galaxy.players,
+                    tick: ctx.game.state.tick,
+                });
+                return { diplomacy: policy.toExecutorHooks() };
+            },
+        }),
+        evaluate: (ctx) => {
+            const allyStar = ctx.star("AllyStar");
+            const starA = ctx.star("StarA");
+            const stranded = ctx.carriersByKey.get("StrandedCarrier")!;
+            const stillParkedAtAlly =
+                stranded.orbiting?.toString() === allyStar._id.toString() &&
+                stranded.waypoints.length === 0;
+            const returnedToStarA =
+                stranded.orbiting?.toString() === starA._id.toString() ||
+                stranded.waypoints.some(
+                    (w) => w.destination.toString() === starA._id.toString(),
+                );
+            const passed = !stillParkedAtAlly && returnedToStarA;
+            return {
+                passed,
+                summary: passed
+                    ? `Reclaimed StrandedCarrier from AllyStar to StarA (StarA ships=${starA.ships}, carrier ships=${stranded.ships})`
+                    : `StrandedCarrier remained parked idle at AllyStar (ships=${stranded.ships}, waypoints=${stranded.waypoints.length})`,
+                details: {
+                    stillParkedAtAlly,
+                    returnedToStarA,
+                    starAShips: starA.ships,
+                    carrierShips: stranded.ships,
+                },
+            };
+        },
+    },
+];
+
+// Standalone CLI scorecard runner
+if (require.main === module) {
+    (async () => {
+        let passedCount = 0;
+        console.log(
+            "\n=== TacticalExecutor Synthetic Scenario Scorecard ===\n",
+        );
+        for (const scenario of TACTICAL_SCENARIOS) {
+            const { result } = await runScenario(scenario);
+            if (result.passed) passedCount++;
+            const badge = result.passed ? "PASS" : "FAIL";
+            console.log(
+                `[${badge}] ${scenario.id.padEnd(44)} | ${result.summary}`,
+            );
+        }
+        console.log(
+            `\nSummary: ${passedCount}/${TACTICAL_SCENARIOS.length} scenarios passed.\n`,
+        );
+    })().catch((err) => {
+        console.error(err);
+        process.exit(1);
+    });
+}
