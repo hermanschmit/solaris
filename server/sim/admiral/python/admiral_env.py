@@ -108,6 +108,7 @@ class AdmiralEnv:
         cycle_only=False,
         baseline_v1_seats=None,
         executor_configs=None,
+        pre_start_orders=True,
     ):
         self.cycle_only = cycle_only
         return self._call(
@@ -128,6 +129,7 @@ class AdmiralEnv:
             fog=bool(fog),
             record=record,
             recordInfo=record_info or {},
+            preStartOrders=bool(pre_start_orders),
         )
 
     def header(self):

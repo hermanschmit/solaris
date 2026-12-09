@@ -2050,6 +2050,174 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
             };
         },
     },
+
+    // ------------------------------------------------------------------------
+    // 10. PR #90: Contested neutral claim chain — must hedge with enough ships
+    //     to win a visible contested neutral star instead of sending a 1-ship
+    //     chain carrier that dies on hop 1 and forfeits the downstream pocket
+    // ------------------------------------------------------------------------
+    {
+        id: "pr-90-contested-neutral-claim-hedge",
+        category: "logistics-holdability",
+        title: "PR #90: Hedges contested neutral claim chain instead of sending a 1-ship carrier that dies on hop 1",
+        description:
+            "OwnHome (15 ships, HS1) can claim ContestedStar (3 ticks away) and chain to PocketStar1 (3 more ticks). " +
+            "An enemy 3-ship claim carrier is visibly en route to ContestedStar arriving on Tick 3 (same tick). " +
+            "Sending a 1-ship chain carrier loses the neutral-star tie-breaker (3 > 1), dies on Tick 3, and stalls " +
+            "PocketStar1. Hedging with >=5 ships wins ContestedStar AND captures PocketStar1.",
+        setup: (speed) => ({
+            seed: 219,
+            players: {
+                0: { weapons: 4, hyperspace: 1, scanning: 10, credits: 500 },
+                1: { weapons: 4, hyperspace: 1, scanning: 10, credits: 0 },
+            },
+            stars: [
+                { key: "OwnHome", owner: 0, x: 0, y: 0, ships: 15 },
+                {
+                    key: "ContestedStar",
+                    owner: null,
+                    x: speed * 3,
+                    y: 0,
+                    ships: 0,
+                    naturalResources: {
+                        economy: 30,
+                        industry: 30,
+                        science: 30,
+                    },
+                },
+                {
+                    key: "PocketStar1",
+                    owner: null,
+                    x: speed * 6,
+                    y: 0,
+                    ships: 0,
+                    naturalResources: {
+                        economy: 30,
+                        industry: 30,
+                        science: 30,
+                    },
+                },
+                {
+                    key: "EnemyHome",
+                    owner: 1,
+                    x: speed * 3,
+                    y: speed * 4,
+                    ships: 0,
+                },
+            ],
+            carriers: [
+                {
+                    key: "EnemyClaimer",
+                    owner: 1,
+                    x: speed * 3,
+                    y: speed * 2.8, // 3 ticks from ContestedStar -> arrives Tick 3
+                    ships: 3,
+                    waypoints: [
+                        {
+                            source: "EnemyHome",
+                            destination: "ContestedStar",
+                            action: "nothing",
+                        },
+                    ],
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 6,
+            decision0: (ctx) => {
+                const desire = new Array(ctx.game.galaxy.stars.length).fill(0);
+                desire[ctx.starIndex("ContestedStar")] = 10.0;
+                desire[ctx.starIndex("PocketStar1")] = 10.0;
+                return {
+                    attackDesire: desire,
+                    garrisonTarget: new Array(
+                        ctx.game.galaxy.stars.length,
+                    ).fill(0),
+                    autoCarrierSpecialist: false,
+                };
+            },
+        }),
+        verifyBaseline: async (build) => {
+            const launchChain = (b: BuiltScenario, ships: number) => {
+                const home = b.star("OwnHome");
+                home.ships = Math.max(0, (home.ships ?? 0) - ships);
+                home.shipsActual = home.ships;
+                b.game.galaxy.carriers.push({
+                    _id: new mongoose.Types.ObjectId(),
+                    ownedByPlayerId: b.p0._id,
+                    name: "BaselineClaimer",
+                    orbiting: home._id,
+                    isGift: false,
+                    isScuttled: false,
+                    ships,
+                    specialistId: null,
+                    specialistExpireTick: null,
+                    specialist: null,
+                    specialistTargetedPlayers: [],
+                    location: { ...home.location },
+                    locationNext: { ...home.location },
+                    waypoints: [
+                        {
+                            _id: new mongoose.Types.ObjectId(),
+                            source: home._id,
+                            destination: b.star("ContestedStar")._id,
+                            action: "nothing",
+                            actionShips: 0,
+                            delayTicks: 0,
+                        },
+                        {
+                            _id: new mongoose.Types.ObjectId(),
+                            source: b.star("ContestedStar")._id,
+                            destination: b.star("PocketStar1")._id,
+                            action: "nothing",
+                            actionShips: 0,
+                            delayTicks: 0,
+                        },
+                    ],
+                    waypointsLooped: false,
+                } as any);
+            };
+
+            // Baseline 1: 1-ship chain carrier loses ContestedStar tie-breaker and dies -> owns neither!
+            const b1 = await build();
+            launchChain(b1, 1);
+            await b1.env.engine.tick(b1.game, 6);
+            if (owns(b1.star("ContestedStar"), b1.p0)) {
+                throw new Error(
+                    "Baseline failed: 1-ship carrier should lose ContestedStar to 3-ship enemy",
+                );
+            }
+
+            // Baseline 2: 5-ship hedged chain carrier wins ContestedStar AND claims PocketStar1!
+            const b2 = await build();
+            launchChain(b2, 5);
+            await b2.env.engine.tick(b2.game, 6);
+            if (
+                !owns(b2.star("ContestedStar"), b2.p0) ||
+                !owns(b2.star("PocketStar1"), b2.p0)
+            ) {
+                throw new Error(
+                    "Baseline failed: 5-ship hedged carrier should capture both ContestedStar and PocketStar1",
+                );
+            }
+        },
+        evaluate: (ctx) => {
+            const wonContested = owns(ctx.star("ContestedStar"), ctx.p0);
+            const wonPocket = owns(ctx.star("PocketStar1"), ctx.p0);
+            const passed = wonContested && wonPocket;
+            const ownerLabel = wonContested
+                ? "p0"
+                : owns(ctx.star("ContestedStar"), ctx.p1)
+                  ? "p1"
+                  : "unowned";
+            return {
+                passed,
+                summary: passed
+                    ? `Hedged contested claim: captured ContestedStar and PocketStar1`
+                    : `Failed: ownsContested=${wonContested} (owner=${ownerLabel}), ownsPocket=${wonPocket}`,
+                details: { wonContested, wonPocket },
+            };
+        },
+    },
 ];
 
 // Standalone CLI scorecard runner
