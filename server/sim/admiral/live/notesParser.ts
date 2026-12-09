@@ -97,6 +97,7 @@ export function parseAttackTargetSpec(raw: string): ParsedAttackTarget | null {
 
 export const defaultNotesDirectives = (): NotesDirectives => ({
     attack: [],
+    truce: [],
     expectTech: [],
 });
 
@@ -294,6 +295,34 @@ export function parseNotesDirectives(
                         }
                     }
                     parsed.attack = normalized;
+                }
+                break;
+            }
+            case "truce": {
+                const list = parseStringList(rawVal);
+                if (list == null) {
+                    warnings.push(
+                        `Invalid truce list '${rawVal}' in AI Notes (expected e.g. '[PlayerAlias]' or '[(PlayerAlias, 120)]').`,
+                    );
+                    fatalError = true;
+                } else {
+                    const normalized: string[] = [];
+                    for (const item of list) {
+                        const spec = parseAttackTargetSpec(item);
+                        if (!spec) {
+                            warnings.push(
+                                `Invalid truce target '${item}' in AI Notes (expected 'PlayerAlias' or '(PlayerAlias, <tick>)').`,
+                            );
+                            fatalError = true;
+                        } else {
+                            normalized.push(
+                                spec.startTick != null
+                                    ? `${spec.target}@${spec.startTick}`
+                                    : spec.target,
+                            );
+                        }
+                    }
+                    parsed.truce = normalized;
                 }
                 break;
             }

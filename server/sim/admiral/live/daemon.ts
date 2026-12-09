@@ -486,6 +486,9 @@ export class LiveAdmiralDaemon {
             const attackList = notesRes.hasBlock
                 ? notesRes.directives.attack
                 : (this.config.attackOverrides ?? []);
+            const truceList = notesRes.hasBlock
+                ? (notesRes.directives.truce ?? [])
+                : [];
             const neutralBorder =
                 notesRes.directives.neutralBorder ??
                 this.config.neutralBorderPosture;
@@ -496,6 +499,7 @@ export class LiveAdmiralDaemon {
                 players: galaxy.galaxy.players,
                 diplomaticStatuses: dipStatuses,
                 attackList,
+                truceList,
                 neutralBorderPosture: neutralBorder,
                 tick,
                 onAlert: (a) => this.emitAlert(a),
@@ -615,12 +619,16 @@ export class LiveAdmiralDaemon {
             const attackList = notesRes.hasBlock
                 ? notesRes.directives.attack
                 : (this.config.attackOverrides ?? []);
+            const truceList = notesRes.hasBlock
+                ? (notesRes.directives.truce ?? [])
+                : [];
 
             const diplomacy = buildDiplomaticPolicy({
                 myPlayerId: this.myPlayerId,
                 players: galaxy.galaxy.players,
                 diplomaticStatuses: dipStatuses,
                 attackList,
+                truceList,
                 neutralBorderPosture:
                     notesRes.directives.neutralBorder ??
                     this.config.neutralBorderPosture,
@@ -798,6 +806,7 @@ export class LiveAdmiralDaemon {
         const attackList = notesRes.hasBlock
             ? directives.attack
             : (this.config.attackOverrides ?? []);
+        const truceList = notesRes.hasBlock ? (directives.truce ?? []) : [];
         const expectTech = notesRes.hasBlock
             ? directives.expectTech
             : (this.config.expectTech ?? []);
@@ -808,6 +817,7 @@ export class LiveAdmiralDaemon {
             players: galaxy.galaxy.players,
             diplomaticStatuses: dipStatuses,
             attackList,
+            truceList,
             neutralBorderPosture: neutralBorder,
             tick,
             onAlert: recordAlert,

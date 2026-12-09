@@ -1209,6 +1209,22 @@ export class TacticalExecutor {
                     maxAttackTicks,
                 );
 
+                // 5b. Reclaim idle unpinned own carriers parked on peaceful allied
+                //     stars back to own territory (Issue #96) before logistics runs,
+                //     so committedTargets reflects returning ships immediately.
+                await this._reclaimAlliedParkedCarriers(
+                    game,
+                    player,
+                    ownStarIndices,
+                    starIndexById,
+                    doomedStars,
+                    garrisonTarget,
+                    hostileBorder,
+                    committedTargets,
+                    distMatrix,
+                    starVisibility,
+                );
+
                 // 6. Proactive front-line staging & Warp-Gate logistics (with Economy
                 //    credit reserve, returning-ferry tracking, and collectAll sweeps).
                 ownCarrierCount = await this._executeLogistics(
@@ -1693,7 +1709,8 @@ export class TacticalExecutor {
         const idle = idleCarriersAt.get(srcIdx);
         let carrier: Carrier | undefined;
         if (this.cfg.stripNegativeWeaponCarriers && idle && idle.length > 1) {
-            const lastDestId = waypoints[waypoints.length - 1].destination.toString();
+            const lastDestId =
+                waypoints[waypoints.length - 1].destination.toString();
             const destStar = game.galaxy.stars.find(
                 (s) => s._id.toString() === lastDestId,
             );
@@ -1703,9 +1720,10 @@ export class TacticalExecutor {
             if (isEnemyDest) {
                 const safeIdx = idle.findIndex((c) => {
                     if (c.specialistId == null) return true;
-                    const spec = this.container.specialistService.getByIdCarrier(
-                        c.specialistId,
-                    );
+                    const spec =
+                        this.container.specialistService.getByIdCarrier(
+                            c.specialistId,
+                        );
                     return Number(spec?.modifiers?.local?.weapons ?? 0) >= 0;
                 });
                 if (safeIdx >= 0) {
@@ -3991,8 +4009,7 @@ export class TacticalExecutor {
         enemyRangeByPid: Map<string, number>,
         decision: AdmiralDecision,
         believedIndustry:
-            | ((starIndex: number) => number | undefined)
-            | undefined,
+            ((starIndex: number) => number | undefined) | undefined,
         starVisibility: Uint8Array | null | undefined,
         idleCarriersAt: Map<number, Carrier[]>,
         ownCarrierCount: number,
@@ -4016,10 +4033,15 @@ export class TacticalExecutor {
                 enemyStarCount.set(k, (enemyStarCount.get(k) ?? 0) + 1);
                 const comm = committedTargets.get(i) ?? 0;
                 if (comm > 0) {
-                    committedByEnemy.set(k, (committedByEnemy.get(k) ?? 0) + comm);
+                    committedByEnemy.set(
+                        k,
+                        (committedByEnemy.get(k) ?? 0) + comm,
+                    );
                 }
             }
-            const counts = Array.from(enemyStarCount.values()).sort((a, b) => a - b);
+            const counts = Array.from(enemyStarCount.values()).sort(
+                (a, b) => a - b,
+            );
             if (counts.length > 0) {
                 medianEnemyStars = counts[Math.floor(counts.length / 2)];
             }
@@ -4044,7 +4066,8 @@ export class TacticalExecutor {
             const nFronts = activeFronts.size;
             if (nFronts >= 3) {
                 borderGuardScale =
-                    1 + this.cfg.voronoiBorderGuardScale * Math.min(2, nFronts - 2);
+                    1 +
+                    this.cfg.voronoiBorderGuardScale * Math.min(2, nFronts - 2);
             } else if (nFronts <= 1) {
                 borderGuardScale = Math.max(
                     0.4,
@@ -4115,14 +4138,16 @@ export class TacticalExecutor {
                 if (medianEnemyStars > 0 && eStars <= medianEnemyStars * 0.75) {
                     bleed += Math.min(
                         1.0,
-                        (medianEnemyStars - eStars) / Math.max(1, medianEnemyStars),
+                        (medianEnemyStars - eStars) /
+                            Math.max(1, medianEnemyStars),
                     );
                 }
                 if ((committedByEnemy.get(ePid) ?? 0) > 0) {
                     bleed += 0.5;
                 }
                 if (bleed > 0) {
-                    value *= 1 + this.cfg.rivalKnockoutBonus * Math.min(1.5, bleed);
+                    value *=
+                        1 + this.cfg.rivalKnockoutBonus * Math.min(1.5, bleed);
                 }
             }
             const costFactor = Math.max(5, baseRequired) * Math.sqrt(minEta);
@@ -4636,6 +4661,215 @@ export class TacticalExecutor {
             }
         }
         return { waypoints: wps, sweptIndices };
+    }
+
+    // Reclaims idle, unpinned own carriers parked on peaceful allied stars back
+    // to the highest-priority reachable own star (1-hop or multi-hop through
+    // own/scanned-allied stars, respecting specialist hyperspace modifiers,
+    // wormholes, and C2C-blocked edges). Leaves carriers in place if the allied
+    // star is currently under visible enemy attack (Issue #96).
+    private async _reclaimAlliedParkedCarriers(
+        game: Game,
+        player: Player,
+        ownStarIndices: number[],
+        starIndexById: Map<string, number>,
+        doomedStars: Set<number>,
+        garrisonTarget: Float32Array,
+        hostileBorder: Uint8Array,
+        committedTargets: Map<number, number>,
+        distMatrix: Float64Array,
+        starVisibility?: Uint8Array | null,
+    ): Promise<void> {
+        const pid = player._id.toString();
+        const stars = game.galaxy.stars;
+        const S = stars.length;
+
+        const stranded: {
+            carrier: Carrier;
+            orbIdx: number;
+            orbOwnerStr: string;
+        }[] = [];
+        for (const c of game.galaxy.carriers) {
+            if (c.ownedByPlayerId?.toString() !== pid) continue;
+            if (c.isGift || c.isScuttled) continue;
+            if (this._isCarrierPinned(c)) continue;
+            if (!c.orbiting || (c.waypoints && c.waypoints.length > 0))
+                continue;
+
+            const orbIdx = starIndexById.get(c.orbiting.toString());
+            if (orbIdx === undefined) continue;
+            const orbOwner = stars[orbIdx].ownedByPlayerId;
+            if (!orbOwner) continue;
+            const orbOwnerStr = orbOwner.toString();
+            if (orbOwnerStr === pid) continue;
+            if (!this._isAllied(game, player, orbOwner)) continue;
+
+            stranded.push({ carrier: c, orbIdx, orbOwnerStr });
+        }
+        if (!stranded.length) return;
+
+        const sds = this.container.starDataService;
+
+        for (const { carrier, orbIdx, orbOwnerStr } of stranded) {
+            const orbStarId = stars[orbIdx]._id.toString();
+
+            // Do not pull our carrier off an allied star that is actively under
+            // visible attack by a non-allied player.
+            const allyStarUnderAttack = game.galaxy.carriers.some((other) => {
+                if (
+                    other.orbiting != null ||
+                    !other.waypoints?.length ||
+                    other.isGift
+                ) {
+                    return false;
+                }
+                const oPid = other.ownedByPlayerId?.toString();
+                if (!oPid || oPid === pid || oPid === orbOwnerStr) return false;
+                if (this._isAllied(game, player, other.ownedByPlayerId)) {
+                    return false;
+                }
+                return other.waypoints[0].destination.toString() === orbStarId;
+            });
+            if (allyStarUnderAttack) continue;
+
+            // Compute carrier's effective hyperspace range (including specialist mods).
+            let carrierHsLevel = player.research.hyperspace.level ?? 1;
+            if (carrier.specialistId != null) {
+                const spec = this.container.specialistService.getByIdCarrier(
+                    carrier.specialistId,
+                );
+                const hsMod = Number(
+                    (spec?.modifiers?.local as any)?.hyperspace ?? 0,
+                );
+                carrierHsLevel = Math.max(1, carrierHsLevel + hsMod);
+            }
+            const carrierHsDist =
+                this.container.distanceService.getHyperspaceDistance(
+                    game,
+                    carrierHsLevel,
+                );
+
+            // Single-source Dijkstra from `orbIdx` over own + scanned allied stars.
+            const canTransit = new Uint8Array(S);
+            canTransit[orbIdx] = 1;
+            for (let i = 0; i < S; i++) {
+                if (i === orbIdx) continue;
+                const owner = stars[i].ownedByPlayerId;
+                if (!owner) continue;
+                const ownerStr = owner.toString();
+                if (ownerStr === pid) {
+                    canTransit[i] = 1;
+                } else if (
+                    this._isAllied(game, player, owner) &&
+                    (starVisibility == null || starVisibility[i] === VISIBLE)
+                ) {
+                    canTransit[i] = 1;
+                }
+            }
+
+            const ticks = new Float32Array(S).fill(Infinity);
+            const prev = new Int16Array(S).fill(-1);
+            const visited = new Uint8Array(S);
+            ticks[orbIdx] = 0;
+
+            for (let step = 0; step < S; step++) {
+                let u = -1;
+                let best = Infinity;
+                for (let v = 0; v < S; v++) {
+                    if (!visited[v] && ticks[v] < best) {
+                        best = ticks[v];
+                        u = v;
+                    }
+                }
+                if (u < 0) break;
+                visited[u] = 1;
+                if (!canTransit[u]) continue;
+
+                for (let v = 0; v < S; v++) {
+                    if (v === u || visited[v] || !canTransit[v]) continue;
+                    if (this.activeBlockedEdges?.has(`${u}->${v}`)) continue;
+                    const inRange =
+                        distMatrix[u * S + v] <= carrierHsDist ||
+                        sds.isStarPairWormHole(stars[u], stars[v]);
+                    if (!inRange) continue;
+                    const nd =
+                        best +
+                        this._hopTicks(game, player, distMatrix, S, u, v);
+                    if (nd < ticks[v]) {
+                        ticks[v] = nd;
+                        prev[v] = u;
+                    }
+                }
+            }
+
+            // Pick best reachable own star (prefer non-doomed, fallback to any own).
+            const pickBest = (allowDoomed: boolean): number => {
+                let bestDst = -1;
+                let bestScore = -1;
+                for (const u of ownStarIndices) {
+                    if (!allowDoomed && doomedStars.has(u)) continue;
+                    const eta = ticks[u];
+                    if (!Number.isFinite(eta) || eta <= 0) continue;
+                    const curShips =
+                        Math.floor(
+                            stars[u].shipsActual ?? stars[u].ships ?? 0,
+                        ) + (committedTargets.get(u) ?? 0);
+                    const deficit = Math.max(0, garrisonTarget[u] - curShips);
+                    const frontBonus = hostileBorder[u] ? 15 : 0;
+                    const score = (10 + deficit + frontBonus) / (eta * eta);
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestDst = u;
+                    }
+                }
+                return bestDst;
+            };
+
+            let bestDst = pickBest(false);
+            if (bestDst < 0) bestDst = pickBest(true);
+            if (bestDst < 0) continue;
+
+            // Reconstruct hop sequence `orbIdx -> ... -> bestDst`.
+            const revPath: number[] = [];
+            let cur = bestDst;
+            let guard = 0;
+            while (cur >= 0 && cur !== orbIdx && guard++ < 20) {
+                revPath.push(cur);
+                cur = prev[cur];
+            }
+            if (cur !== orbIdx || !revPath.length) continue;
+            revPath.push(orbIdx);
+            revPath.reverse();
+
+            const waypoints: CarrierWaypointBase<DBObjectId>[] = [];
+            for (let i = 1; i < revPath.length; i++) {
+                const isLast = i === revPath.length - 1;
+                waypoints.push({
+                    source: stars[revPath[i - 1]]._id,
+                    destination: stars[revPath[i]]._id,
+                    action: isLast ? "dropAll" : "nothing",
+                    actionShips: 0,
+                    delayTicks: 0,
+                });
+            }
+
+            try {
+                await this.container.saveWaypointsService.saveWaypointsForCarrier(
+                    game,
+                    player,
+                    carrier,
+                    waypoints,
+                    false,
+                    false,
+                );
+                committedTargets.set(
+                    bestDst,
+                    (committedTargets.get(bestDst) ?? 0) + (carrier.ships ?? 0),
+                );
+            } catch (e: any) {
+                if (!(e instanceof ValidationError)) throw e;
+            }
+        }
     }
 
     // Routes surplus ships from interior stars along shortest tick-cost paths
