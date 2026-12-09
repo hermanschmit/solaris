@@ -276,7 +276,7 @@ export function buildDiplomaticPolicy(params: {
             getAttackStartTick,
             neutralBorderPosture,
             alliedBorderPosture: "open",
-            allowAlliedStarTransit: false,
+            allowAlliedStarTransit: true,
             allowContestedNeutralClaims: false,
         }),
     };
@@ -286,12 +286,15 @@ export function buildDiplomaticPolicy(params: {
  * Invariant 2 — Mid-Flight & Delayed-Launch Peace / Alliance Handler:
  * - Orbiting carriers with waypoints targeting `ALLIED` or `PROTECTED` stars
  *   (such as `delayTicks > 0` staged ToT invasions) immediately clear waypoints.
- * - In-flight carriers whose first hop heads to an `ALLIED` or `PROTECTED` star
- *   cannot alter `waypoints[0]` in Solaris (`saveWaypoints.ts:85-105`), so we:
+ * - Intermediate `action: "nothing"` transit hops through `ALLIED` stars on a
+ *   route terminating at an own or hostile star are permitted (allied transit).
+ * - In-flight carriers whose first hop heads to a forbidden `ALLIED` or
+ *   `PROTECTED` star cannot alter `waypoints[0]` in Solaris (`saveWaypoints.ts:85-105`),
+ *   so we:
  *     1. Truncate any `waypoints[1..]` / `looped` continuation, and
  *     2. Emit an `UNRECALLABLE_FLEET` urgent alert with carrier, ships, target, ETA.
  * - In-flight carriers whose `waypoints[0]` is safe but a later queued hop `k >= 1`
- *   targets an `ALLIED` or `PROTECTED` star truncate `waypoints` to `0..k-1`.
+ *   targets a forbidden `ALLIED` or `PROTECTED` star truncate `waypoints` to `0..k-1`.
  */
 export function buildPeaceCancellationActions(params: {
     game: any;
@@ -331,6 +334,19 @@ export function buildPeaceCancellationActions(params: {
         };
     };
 
+    const isAllowedAlliedTransitHop = (
+        waypoints: any[],
+        idx: number,
+        chk: { forbidden: boolean; tier: DiplomaticTier | null },
+    ): boolean => {
+        if (chk.tier !== "ALLIED") return false;
+        if (idx >= waypoints.length - 1) return false;
+        const act = waypoints[idx]?.action ?? "nothing";
+        if (act !== "nothing") return false;
+        const lastDest = waypoints[waypoints.length - 1].destination.toString();
+        return !isForbiddenTargetStar(lastDest).forbidden;
+    };
+
     const actions: LiveAction[] = [];
 
     for (const c of game.galaxy.carriers ?? []) {
@@ -341,9 +357,10 @@ export function buildPeaceCancellationActions(params: {
         if (!c.waypoints?.length) continue;
 
         if (c.orbiting != null) {
-            const badHop = c.waypoints.find((wp: any) => {
+            const badHop = c.waypoints.find((wp: any, idx: number) => {
                 const chk = isForbiddenTargetStar(wp.destination.toString());
-                return chk.forbidden;
+                if (!chk.forbidden) return false;
+                return !isAllowedAlliedTransitHop(c.waypoints, idx, chk);
             });
             if (badHop) {
                 const chk = isForbiddenTargetStar(
@@ -391,7 +408,10 @@ export function buildPeaceCancellationActions(params: {
         // Carrier is mid-flight (`c.orbiting == null`)
         const wp0 = c.waypoints[0];
         const firstChk = isForbiddenTargetStar(wp0.destination.toString());
-        if (firstChk.forbidden) {
+        if (
+            firstChk.forbidden &&
+            !isAllowedAlliedTransitHop(c.waypoints, 0, firstChk)
+        ) {
             const targetAlias =
                 (firstChk.ownerId &&
                     policy.entriesByPlayerId.get(firstChk.ownerId)?.alias) ??
@@ -448,12 +468,15 @@ export function buildPeaceCancellationActions(params: {
             continue;
         }
 
-        // First hop is safe; check if any subsequent queued hop hits ALLIED / PROTECTED.
+        // First hop is safe; check if any subsequent queued hop hits a forbidden star.
         let cutAt = -1;
         for (let i = 1; i < c.waypoints.length; i++) {
+            const hopChk = isForbiddenTargetStar(
+                c.waypoints[i].destination.toString(),
+            );
             if (
-                isForbiddenTargetStar(c.waypoints[i].destination.toString())
-                    .forbidden
+                hopChk.forbidden &&
+                !isAllowedAlliedTransitHop(c.waypoints, i, hopChk)
             ) {
                 cutAt = i;
                 break;

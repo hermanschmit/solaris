@@ -406,23 +406,44 @@ export class TacticalExecutor {
             }
         }
 
+        const isAlliedIntermediate = new Uint8Array(S);
+        if (allowAllyTransit) {
+            for (let i = 0; i < S; i++) {
+                const owner = stars[i].ownedByPlayerId?.toString();
+                if (
+                    owner != null &&
+                    owner !== pid &&
+                    this.activeOptions!.diplomacy!.isAllied(owner)
+                ) {
+                    isAlliedIntermediate[i] = 1;
+                }
+            }
+        }
+
         const visited = new Uint8Array(S);
+        const allyHops = new Uint16Array(S);
         for (let src = 0; src < S; src++) {
             if (stars[src].ownedByPlayerId?.toString() !== pid) continue;
             visited.fill(0);
+            allyHops.fill(0xffff);
             const base = src * S;
             ticks[base + src] = 0;
+            allyHops[src] = 0;
 
             for (let step = 0; step < S; step++) {
                 let u = -1;
                 let best = Infinity;
+                let bestAlly = 0xffff;
                 for (let v = 0; v < S; v++) {
-                    if (!visited[v] && ticks[base + v] < best) {
-                        best = ticks[base + v];
+                    if (visited[v]) continue;
+                    const tv = ticks[base + v];
+                    if (tv < best || (tv === best && allyHops[v] < bestAlly)) {
+                        best = tv;
+                        bestAlly = allyHops[v];
                         u = v;
                     }
                 }
-                if (u < 0) break;
+                if (u < 0 || !Number.isFinite(best)) break;
                 visited[u] = 1;
                 if (u !== src && !canTraverse[u]) continue;
 
@@ -431,8 +452,13 @@ export class TacticalExecutor {
                 for (let k = 0; k < neighbors.length; k++) {
                     const v = neighbors[k];
                     const nd = best + costs[k];
-                    if (nd < ticks[base + v]) {
+                    const nAlly = allyHops[u] + isAlliedIntermediate[v];
+                    if (
+                        nd < ticks[base + v] ||
+                        (nd === ticks[base + v] && nAlly < allyHops[v])
+                    ) {
                         ticks[base + v] = nd;
+                        allyHops[v] = nAlly;
                         nextHop[base + v] = u === src ? v : nextHop[base + u];
                         prev[base + v] = u;
                     }
@@ -975,6 +1001,8 @@ export class TacticalExecutor {
                             ownGraph.nextHop,
                             "dropAll",
                             true,
+                            0,
+                            ownGraph.prev,
                         );
                         const hadIdle =
                             (idleCarriersAt.get(h.src)?.length ?? 0) > 0;
@@ -2147,7 +2175,11 @@ export class TacticalExecutor {
         player: Player,
         safeOwn: number[],
         hostileBorder: Uint8Array,
-        ownGraph: { ticks: Float32Array; nextHop: Int16Array },
+        ownGraph: {
+            ticks: Float32Array;
+            nextHop: Int16Array;
+            prev?: Int16Array;
+        },
         distMatrix: Float64Array,
         hsDist: number,
         starIndexById: Map<string, number>,
@@ -2240,13 +2272,24 @@ export class TacticalExecutor {
                 }
             }
             if (bestF < 0 || !Number.isFinite(bestT)) continue;
-            let cur = u;
-            let guard = 0;
-            while (cur !== bestF && guard++ < 14) {
-                const nxt = ownGraph.nextHop[cur * S + bestF];
-                if (nxt < 0) break;
-                addEdgeTraffic(cur, nxt, prod);
-                cur = nxt;
+            if (ownGraph.prev) {
+                let cur = bestF;
+                let guard = 0;
+                while (cur !== u && guard++ < 14) {
+                    const p = ownGraph.prev[u * S + cur];
+                    if (p < 0) break;
+                    addEdgeTraffic(p, cur, prod);
+                    cur = p;
+                }
+            } else {
+                let cur = u;
+                let guard = 0;
+                while (cur !== bestF && guard++ < 14) {
+                    const nxt = ownGraph.nextHop[cur * S + bestF];
+                    if (nxt < 0) break;
+                    addEdgeTraffic(cur, nxt, prod);
+                    cur = nxt;
+                }
             }
         }
 
@@ -2258,7 +2301,11 @@ export class TacticalExecutor {
         player: Player,
         starIndexById: Map<string, number>,
         distMatrix: Float64Array,
-        ownGraph: { ticks: Float32Array; nextHop: Int16Array },
+        ownGraph: {
+            ticks: Float32Array;
+            nextHop: Int16Array;
+            prev?: Int16Array;
+        },
     ): Promise<number> {
         const stars = game.galaxy.stars;
         const S = stars.length;
@@ -2341,6 +2388,7 @@ export class TacticalExecutor {
                 finalAction,
                 false,
                 0,
+                ownGraph.prev,
             );
             if (!rebuiltSegment.length) continue;
 
@@ -2392,7 +2440,11 @@ export class TacticalExecutor {
         claimReserve: number,
         isFirstTick: boolean,
         isLastTick: boolean,
-        ownGraph: { ticks: Float32Array; nextHop: Int16Array },
+        ownGraph: {
+            ticks: Float32Array;
+            nextHop: Int16Array;
+            prev?: Int16Array;
+        },
         distMatrix: Float64Array,
         hsDist: number,
         starIndexById: Map<string, number>,
@@ -4003,7 +4055,11 @@ export class TacticalExecutor {
         lockedShips: Float32Array,
         garrisonTarget: Float32Array,
         committedTargets: Map<number, number>,
-        ownGraph: { ticks: Float32Array; nextHop: Int16Array },
+        ownGraph: {
+            ticks: Float32Array;
+            nextHop: Int16Array;
+            prev?: Int16Array;
+        },
         distMatrix: Float64Array,
         hsDist: number,
         enemyRangeByPid: Map<string, number>,
@@ -4412,6 +4468,7 @@ export class TacticalExecutor {
                         "nothing",
                         false,
                         0,
+                        ownGraph.prev,
                     );
                     if (prefix.length > 0 && prefix.length < 28) {
                         prefix.push({
@@ -4615,23 +4672,41 @@ export class TacticalExecutor {
         dstIdx: number,
         nextHop: Int16Array,
         canSweepStar: (idx: number) => boolean,
+        prev?: Int16Array,
     ): {
         waypoints: CarrierWaypointBase<DBObjectId>[];
         sweptIndices: number[];
     } {
         const stars = game.galaxy.stars;
         const S = stars.length;
-        const path: number[] = [srcIdx];
-        let cur = srcIdx;
-        let guard = 0;
-        while (cur !== dstIdx && guard++ < 14) {
-            const nxt = nextHop[cur * S + dstIdx];
-            if (nxt < 0) return { waypoints: [], sweptIndices: [] };
-            path.push(nxt);
-            cur = nxt;
-        }
-        if (cur !== dstIdx || path.length < 2) {
-            return { waypoints: [], sweptIndices: [] };
+        const path: number[] = [];
+        if (prev) {
+            let cur = dstIdx;
+            let guard = 0;
+            path.push(cur);
+            while (cur !== srcIdx && guard++ < 14) {
+                const p = prev[srcIdx * S + cur];
+                if (p < 0) return { waypoints: [], sweptIndices: [] };
+                path.push(p);
+                cur = p;
+            }
+            if (cur !== srcIdx || path.length < 2) {
+                return { waypoints: [], sweptIndices: [] };
+            }
+            path.reverse();
+        } else {
+            path.push(srcIdx);
+            let cur = srcIdx;
+            let guard = 0;
+            while (cur !== dstIdx && guard++ < 14) {
+                const nxt = nextHop[cur * S + dstIdx];
+                if (nxt < 0) return { waypoints: [], sweptIndices: [] };
+                path.push(nxt);
+                cur = nxt;
+            }
+            if (cur !== dstIdx || path.length < 2) {
+                return { waypoints: [], sweptIndices: [] };
+            }
         }
 
         const wps: CarrierWaypointBase<DBObjectId>[] = [];
@@ -4888,7 +4963,11 @@ export class TacticalExecutor {
         committedTargets: Map<number, number>,
         activeLogisticsRoutes: Set<string>,
         busyLogisticsStars: Set<number>,
-        ownGraph: { ticks: Float32Array; nextHop: Int16Array },
+        ownGraph: {
+            ticks: Float32Array;
+            nextHop: Int16Array;
+            prev?: Int16Array;
+        },
         distMatrix: Float64Array,
         hsDist: number,
         enemyRangeByPid: Map<string, number>,
@@ -4899,6 +4978,7 @@ export class TacticalExecutor {
     ): Promise<number> {
         const stars = game.galaxy.stars;
         const S = stars.length;
+        const pid = player._id.toString();
 
         // Compute distance from every own star to the nearest enemy star so
         // front-facing perimeter stars ("advance hubs" with no own neighbor
@@ -4993,6 +5073,7 @@ export class TacticalExecutor {
         sources.sort((a, b) => b.surplus - a.surplus);
 
         const canSweepStar = (m: number) =>
+            stars[m].ownedByPlayerId?.toString() === pid &&
             !isFrontSink[m] &&
             !doomedStars.has(m) &&
             lockedShips[m] <= 0 &&
@@ -5026,6 +5107,7 @@ export class TacticalExecutor {
                 bestSink,
                 ownGraph.nextHop,
                 canSweepStar,
+                ownGraph.prev,
             );
             if (!waypoints.length) continue;
 

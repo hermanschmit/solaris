@@ -2869,4 +2869,176 @@ describe("Live Diplomatic Admiral stack", () => {
             ).toBeFalse();
         });
     });
+
+    describe("Allied-star transit routing in live diplomacy", () => {
+        it("enables allowAlliedStarTransit and preserves multi-hop allied transit while still cancelling terminal allied attacks and protected hops", () => {
+            const alerts: LiveAlert[] = [];
+            const players = [
+                { _id: "p0", alias: "Alpha" },
+                { _id: "p1", alias: "FormalAlly" },
+                { _id: "p2", alias: "NeutralFoe" },
+            ];
+            const statuses: any[] = [
+                {
+                    playerIdFrom: "p0",
+                    playerIdTo: "p1",
+                    statusFrom: "allies",
+                    statusTo: "allies",
+                    actualStatus: "allies",
+                },
+                {
+                    playerIdFrom: "p0",
+                    playerIdTo: "p2",
+                    statusFrom: "neutral",
+                    statusTo: "neutral",
+                    actualStatus: "neutral",
+                },
+            ];
+            const policy = buildDiplomaticPolicy({
+                myPlayerId: "p0",
+                players,
+                diplomaticStatuses: statuses,
+                tick: 25,
+            });
+            expect(policy.toExecutorHooks().allowAlliedStarTransit).toBeTrue();
+
+            const game = {
+                galaxy: {
+                    stars: [
+                        { _id: "s0", name: "OwnOrigin", ownedByPlayerId: "p0" },
+                        { _id: "s1", name: "Ally1", ownedByPlayerId: "p1" },
+                        { _id: "s2", name: "Ally2", ownedByPlayerId: "p1" },
+                        { _id: "s3", name: "OwnDest", ownedByPlayerId: "p0" },
+                        { _id: "s4", name: "NeutStar", ownedByPlayerId: "p2" },
+                    ],
+                    carriers: [
+                        // 1. Orbiting allied transit to own star -> ALLOWED
+                        {
+                            _id: "c_transit_orbit",
+                            name: "TransitOrbit",
+                            ownedByPlayerId: "p0",
+                            orbiting: "s0",
+                            ships: 40,
+                            isGift: false,
+                            waypointsLooped: false,
+                            waypoints: [
+                                {
+                                    source: "s0",
+                                    destination: "s1",
+                                    action: "nothing",
+                                    actionShips: 0,
+                                    delayTicks: 0,
+                                },
+                                {
+                                    source: "s1",
+                                    destination: "s2",
+                                    action: "nothing",
+                                    actionShips: 0,
+                                    delayTicks: 0,
+                                },
+                                {
+                                    source: "s2",
+                                    destination: "s3",
+                                    action: "dropAll",
+                                    actionShips: 0,
+                                    delayTicks: 0,
+                                },
+                            ],
+                        },
+                        // 2. Mid-flight allied transit to own star -> ALLOWED (no UNRECALLABLE_FLEET)
+                        {
+                            _id: "c_transit_flight",
+                            name: "TransitFlight",
+                            ownedByPlayerId: "p0",
+                            orbiting: null,
+                            ships: 40,
+                            isGift: false,
+                            waypointsLooped: false,
+                            waypoints: [
+                                {
+                                    source: "s0",
+                                    destination: "s1",
+                                    action: "nothing",
+                                    actionShips: 0,
+                                    delayTicks: 0,
+                                },
+                                {
+                                    source: "s1",
+                                    destination: "s3",
+                                    action: "dropAll",
+                                    actionShips: 0,
+                                    delayTicks: 0,
+                                },
+                            ],
+                        },
+                        // 3. Orbiting attack terminating at allied star -> STILL CANCELLED
+                        {
+                            _id: "c_ally_terminal",
+                            name: "AllyAttack",
+                            ownedByPlayerId: "p0",
+                            orbiting: "s0",
+                            ships: 40,
+                            isGift: false,
+                            waypointsLooped: false,
+                            waypoints: [
+                                {
+                                    source: "s0",
+                                    destination: "s1",
+                                    action: "nothing",
+                                    actionShips: 0,
+                                    delayTicks: 1,
+                                },
+                            ],
+                        },
+                        // 4. Orbiting route through ally into PROTECTED star -> STILL CANCELLED
+                        {
+                            _id: "c_prot_terminal",
+                            name: "ProtAttack",
+                            ownedByPlayerId: "p0",
+                            orbiting: "s0",
+                            ships: 40,
+                            isGift: false,
+                            waypointsLooped: false,
+                            waypoints: [
+                                {
+                                    source: "s0",
+                                    destination: "s1",
+                                    action: "nothing",
+                                    actionShips: 0,
+                                    delayTicks: 0,
+                                },
+                                {
+                                    source: "s1",
+                                    destination: "s4",
+                                    action: "nothing",
+                                    actionShips: 0,
+                                    delayTicks: 0,
+                                },
+                            ],
+                        },
+                    ],
+                },
+            };
+
+            const actions = buildPeaceCancellationActions({
+                game,
+                policy,
+                tick: 25,
+                onAlert: (a) => alerts.push(a),
+                mutateShadow: true,
+            });
+
+            const cancelledIds = actions
+                .filter((a) => a.type === "SaveWaypoints")
+                .map((a) => (a as any).carrierId)
+                .sort();
+            expect(cancelledIds).toEqual([
+                "c_ally_terminal",
+                "c_prot_terminal",
+            ]);
+            expect(
+                alerts.some((a) => a.code === "UNRECALLABLE_FLEET"),
+            ).toBeFalse();
+        });
+    });
 });
