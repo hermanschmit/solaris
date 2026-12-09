@@ -119,6 +119,10 @@ export interface BuiltScenario {
     starIndexByKey: Map<string, number>;
     carriersByKey: Map<string, Carrier>;
     speed: number;
+    /** Star keys that any p0 carrier orbited or queued as a waypoint destination during the run. */
+    p0RoutedStars: Set<string>;
+    /** Minimum ships observed on each star key (at end of each tick) during the run. */
+    minStarShips: Map<string, number>;
     star(key: string): Star;
     starIndex(key: string): number;
 }
@@ -136,7 +140,8 @@ export interface TacticalScenario {
         | "abandonment-bleed"
         | "defensive-specialist"
         | "offensive-reinforcements"
-        | "diplomacy-logistics";
+        | "diplomacy-logistics"
+        | "logistics-holdability";
     title: string;
     description: string;
     setup: (speed: number) => ScenarioSetup;
@@ -309,6 +314,8 @@ export async function buildScenario(
         starIndexByKey,
         carriersByKey,
         speed,
+        p0RoutedStars: new Set<string>(),
+        minStarShips: new Map<string, number>(),
         star: (key: string) => starsByKey.get(key)!,
         starIndex: (key: string) => starIndexByKey.get(key)!,
     };
@@ -340,12 +347,41 @@ export async function runScenario(
     const dec1 = setup.decision1 ? setup.decision1(ctx) : {};
     const opt0 = setup.options0 ? setup.options0(ctx) : undefined;
 
+    const starKeyById = new Map<string, string>();
+    for (const [k, s] of ctx.starsByKey.entries()) {
+        starKeyById.set(s._id.toString(), k);
+    }
+    const p0Id = ctx.p0._id.toString();
+
+    const recordObservations = () => {
+        for (const c of ctx.game.galaxy.carriers) {
+            if (c.ownedByPlayerId?.toString() !== p0Id) continue;
+            if (c.orbiting) {
+                const k = starKeyById.get(c.orbiting.toString());
+                if (k) ctx.p0RoutedStars.add(k);
+            }
+            for (const w of c.waypoints) {
+                const k = starKeyById.get(w.destination.toString());
+                if (k) ctx.p0RoutedStars.add(k);
+            }
+        }
+        for (const [k, s] of ctx.starsByKey.entries()) {
+            const cur = Math.floor(s.shipsActual ?? s.ships ?? 0);
+            const prev = ctx.minStarShips.get(k);
+            if (prev === undefined || cur < prev) {
+                ctx.minStarShips.set(k, cur);
+            }
+        }
+    };
+
     for (let t = 0; t < setup.ticks; t++) {
         await exec0.executeTick(ctx.game, ctx.p0, dec0, undefined, null, opt0);
         if (exec1) {
             await exec1.executeTick(ctx.game, ctx.p1, dec1);
         }
+        recordObservations();
         await ctx.env.engine.tick(ctx.game, 1);
+        recordObservations();
     }
 
     const result = scenario.evaluate(ctx);
@@ -1611,6 +1647,405 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
                     returnedToStarA,
                     starAShips: starA.ships,
                     carrierShips: stranded.ships,
+                },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 7. PR #91: Border reserve consistency — invasions must not strip a
+    //    border star below its garrisonTarget when interior ships are available
+    // ------------------------------------------------------------------------
+    {
+        id: "pr-91-border-garrison-preserved-on-invasion",
+        category: "logistics-holdability",
+        title: "PR #91: Respects border garrisonTarget during invasions instead of draining & churning",
+        description:
+            "BorderStar has 35 ships with explicit garrisonTarget=30 (facing EnemyThreat 2 ticks away), " +
+            "while InteriorStar (2 ticks behind BorderStar) has 50 surplus ships. Weak EnemyTarget (8 ships) " +
+            "is 2 ticks from BorderStar. Invasion should take EnemyTarget using InteriorStar's surplus (plus " +
+            "at most BorderStar's 5-ship surplus above garrisonTarget), keeping BorderStar >= 30 ships.",
+        setup: (speed) => ({
+            seed: 215,
+            players: {
+                0: { weapons: 4, hyperspace: 10, scanning: 10, credits: 500 },
+                1: { weapons: 4, hyperspace: 10, scanning: 10, credits: 0 },
+            },
+            stars: [
+                {
+                    key: "InteriorStar",
+                    owner: 0,
+                    x: -speed * 2,
+                    y: 0,
+                    ships: 50,
+                },
+                { key: "BorderStar", owner: 0, x: 0, y: 0, ships: 35 },
+                {
+                    key: "EnemyTarget",
+                    owner: 1,
+                    x: speed * 2,
+                    y: 0,
+                    ships: 8,
+                    infrastructure: { economy: 5, industry: 0, science: 0 },
+                },
+                { key: "EnemyThreat", owner: 1, x: 0, y: speed * 2, ships: 25 },
+            ],
+            carriers: [],
+            opponentMode: "scripted",
+            ticks: 6,
+            decision0: (ctx) => {
+                const garrison = new Array(ctx.game.galaxy.stars.length).fill(
+                    0,
+                );
+                garrison[ctx.starIndex("BorderStar")] = 30;
+                const desire = new Array(ctx.game.galaxy.stars.length).fill(0);
+                desire[ctx.starIndex("EnemyTarget")] = 10.0;
+                return {
+                    attackDesire: desire,
+                    garrisonTarget: garrison,
+                    attackMargin: 1.35,
+                    autoCarrierSpecialist: false,
+                };
+            },
+        }),
+        evaluate: (ctx) => {
+            const captured = owns(ctx.star("EnemyTarget"), ctx.p0);
+            const minBorder = ctx.minStarShips.get("BorderStar") ?? 0;
+            const heldGarrison = minBorder >= 30;
+            const passed = captured && heldGarrison;
+            return {
+                passed,
+                summary: passed
+                    ? `Captured EnemyTarget while keeping BorderStar >= 30 (min=${minBorder})`
+                    : `Failed: capturedTarget=${captured}, minBorderShips=${minBorder} (want >=30)`,
+                details: { captured, minBorder },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 8. PR #92: Skip indefensible overextension (>2x closer to enemy industry)
+    // ------------------------------------------------------------------------
+    {
+        id: "pr-92-skip-indefensible-overextension",
+        category: "logistics-holdability",
+        title: "PR #92: Skips indefensible overextension next to enemy core and prioritizes holdable star",
+        description:
+            "OwnCore (40 ships, 5 ind) is 5 ticks from unclaimed BaitStar, while reactive EnemyCore (40 ships, 5 ind) " +
+            "is only 1 tick from BaitStar (>2x closer to enemy). Holdable SafeStar is 2 ticks from OwnCore. " +
+            "Even with high attackDesire on BaitStar, p0 should capture SafeStar and avoid losing ships on BaitStar.",
+        setup: (speed) => ({
+            seed: 216,
+            players: {
+                0: { weapons: 4, hyperspace: 10, scanning: 10, credits: 500 },
+                1: { weapons: 4, hyperspace: 10, scanning: 10, credits: 500 },
+            },
+            stars: [
+                {
+                    key: "OwnCore",
+                    owner: 0,
+                    x: 0,
+                    y: 0,
+                    ships: 40,
+                    infrastructure: { economy: 5, industry: 5, science: 1 },
+                },
+                {
+                    key: "SafeStar",
+                    owner: null,
+                    x: 0,
+                    y: speed * 2,
+                    ships: 0,
+                    naturalResources: {
+                        economy: 30,
+                        industry: 30,
+                        science: 30,
+                    },
+                },
+                {
+                    key: "BaitStar",
+                    owner: null,
+                    x: speed * 5,
+                    y: 0,
+                    ships: 0,
+                    naturalResources: {
+                        economy: 30,
+                        industry: 30,
+                        science: 30,
+                    },
+                },
+                {
+                    key: "EnemyCore",
+                    owner: 1,
+                    x: speed * 6,
+                    y: 0,
+                    ships: 40,
+                    infrastructure: { economy: 5, industry: 5, science: 1 },
+                },
+            ],
+            carriers: [],
+            opponentMode: "reactive",
+            ticks: 8,
+            decision0: (ctx) => {
+                const desire = new Array(ctx.game.galaxy.stars.length).fill(0);
+                desire[ctx.starIndex("BaitStar")] = 10.0;
+                desire[ctx.starIndex("SafeStar")] = 5.0;
+                return {
+                    attackDesire: desire,
+                    garrisonTarget: new Array(
+                        ctx.game.galaxy.stars.length,
+                    ).fill(0),
+                    autoCarrierSpecialist: false,
+                };
+            },
+            decision1: (ctx) => {
+                const desire = new Array(ctx.game.galaxy.stars.length).fill(0);
+                desire[ctx.starIndex("BaitStar")] = 10.0;
+                return {
+                    attackDesire: desire,
+                    garrisonTarget: new Array(
+                        ctx.game.galaxy.stars.length,
+                    ).fill(0),
+                    autoCarrierSpecialist: false,
+                };
+            },
+        }),
+        evaluate: (ctx) => {
+            const ownsSafe = owns(ctx.star("SafeStar"), ctx.p0);
+            const ownsBait = owns(ctx.star("BaitStar"), ctx.p0);
+            const sentToBait = ctx.p0RoutedStars.has("BaitStar");
+            // Pass if p0 took SafeStar AND did not throw ships away on BaitStar (unless it actually held BaitStar).
+            const passed = ownsSafe && (!sentToBait || ownsBait);
+            return {
+                passed,
+                summary: passed
+                    ? `Took SafeStar and avoided losing fleet on BaitStar (sentToBait=${sentToBait})`
+                    : `Overextended: ownsSafe=${ownsSafe}, sentToBait=${sentToBait}, ownsBait=${ownsBait}`,
+                details: { ownsSafe, sentToBait, ownsBait },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 9a. Allied-star transit (N=2): route through allied stars when it saves ticks
+    // ------------------------------------------------------------------------
+    {
+        id: "ally-transit-when-faster",
+        category: "diplomacy-logistics",
+        title: "Routes carrier through N=2 allied stars when allied path saves ticks over own-stars detour",
+        description:
+            "Hyperspace 1 (range 125). StarOrigin (0,0, 50 ships) must reinforce StarDest (135,0, garrisonTarget=40). " +
+            "Direct jump is out of HS1 range. Allied path via Ally1 (45,0) -> Ally2 (90,0) takes 9 ticks (3+3+3); " +
+            "own-stars detour via OwnDetour1 (45,90) -> OwnDetour2 (90,90) takes 17 ticks (7+3+7). " +
+            "With formal alliance and allowAlliedStarTransit=true, carrier must use Ally1->Ally2 and arrive by Tick 10.",
+        setup: (speed) => ({
+            seed: 217,
+            players: {
+                0: { weapons: 4, hyperspace: 1, scanning: 10, credits: 500 },
+                1: { weapons: 4, hyperspace: 1, scanning: 10, credits: 0 },
+            },
+            diplomacy: {
+                p0ToP1: "allies",
+                p1ToP0: "allies",
+            },
+            stars: [
+                { key: "StarOrigin", owner: 0, x: 0, y: 0, ships: 49 },
+                {
+                    key: "OwnDetour1",
+                    owner: 0,
+                    x: speed * 3,
+                    y: speed * 6,
+                    ships: 0,
+                },
+                {
+                    key: "OwnDetour2",
+                    owner: 0,
+                    x: speed * 6,
+                    y: speed * 6,
+                    ships: 0,
+                },
+                { key: "Ally1", owner: 1, x: speed * 3, y: 0, ships: 5 },
+                { key: "Ally2", owner: 1, x: speed * 6, y: 0, ships: 5 },
+                { key: "StarDest", owner: 0, x: speed * 9, y: 0, ships: 0 },
+            ],
+            carriers: [
+                {
+                    key: "Reinforcer",
+                    owner: 0,
+                    orbiting: "StarOrigin",
+                    ships: 1,
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 10,
+            decision0: (ctx) => {
+                const garrison = new Array(ctx.game.galaxy.stars.length).fill(
+                    0,
+                );
+                garrison[ctx.starIndex("StarDest")] = 40;
+                return {
+                    attackDesire: new Array(ctx.game.galaxy.stars.length).fill(
+                        0,
+                    ),
+                    garrisonTarget: garrison,
+                    autoCarrierSpecialist: false,
+                };
+            },
+            options0: (ctx) => {
+                const policy = buildDiplomaticPolicy({
+                    myPlayerId: ctx.p0._id.toString(),
+                    players: ctx.game.galaxy.players,
+                    tick: ctx.game.state.tick,
+                });
+                return {
+                    diplomacy: {
+                        ...policy.toExecutorHooks(),
+                        allowAlliedStarTransit: true,
+                    },
+                };
+            },
+        }),
+        evaluate: (ctx) => {
+            const destShips = Math.floor(
+                ctx.star("StarDest").shipsActual ??
+                    ctx.star("StarDest").ships ??
+                    0,
+            );
+            const usedAlly1 = ctx.p0RoutedStars.has("Ally1");
+            const usedAlly2 = ctx.p0RoutedStars.has("Ally2");
+            const arrivedInTime = destShips >= 30;
+            const passed = arrivedInTime && usedAlly1 && usedAlly2;
+            return {
+                passed,
+                summary: passed
+                    ? `Routed through Ally1->Ally2 and reinforced StarDest to ${destShips} ships in <=10 ticks`
+                    : `Failed: StarDest ships=${destShips} (want >=30), routed=[${Array.from(ctx.p0RoutedStars).join(", ")}]`,
+                details: {
+                    destShips,
+                    usedAlly1,
+                    usedAlly2,
+                    routed: Array.from(ctx.p0RoutedStars),
+                },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 9b. Allied-star transit tie-breaker: prefer own-stars path when equal or fewer ticks
+    // ------------------------------------------------------------------------
+    {
+        id: "ally-transit-prefer-own-when-equal-or-faster",
+        category: "diplomacy-logistics",
+        title: "Prefers own-stars path over allied path when own path takes the same or fewer ticks",
+        description:
+            "Hyperspace 1 (range 125). StarOrigin (0,0, 50 ships) must reinforce StarDest (135,0, garrisonTarget=40). " +
+            "Allied path Ally1 (45,-30) -> Ally2 (90,-30) and own-stars path OwnMid1 (45,30) -> OwnMid2 (90,30) " +
+            "both take exactly 11 ticks (4+3+4). Ally1/Ally2 are placed BEFORE OwnMid1/OwnMid2 in the star array " +
+            "so index order does not accidentally favor own stars. Carrier must arrive by Tick 12 via OwnMid1->OwnMid2 " +
+            "and NOT transit Ally1/Ally2.",
+        setup: (speed) => ({
+            seed: 218,
+            players: {
+                0: { weapons: 4, hyperspace: 1, scanning: 10, credits: 500 },
+                1: { weapons: 4, hyperspace: 1, scanning: 10, credits: 0 },
+            },
+            diplomacy: {
+                p0ToP1: "allies",
+                p1ToP0: "allies",
+            },
+            stars: [
+                { key: "StarOrigin", owner: 0, x: 0, y: 0, ships: 49 },
+                // Deliberately list Ally1/Ally2 BEFORE OwnMid1/OwnMid2 to test tie-breaking!
+                {
+                    key: "Ally1",
+                    owner: 1,
+                    x: speed * 3,
+                    y: -speed * 2,
+                    ships: 5,
+                },
+                {
+                    key: "Ally2",
+                    owner: 1,
+                    x: speed * 6,
+                    y: -speed * 2,
+                    ships: 5,
+                },
+                {
+                    key: "OwnMid1",
+                    owner: 0,
+                    x: speed * 3,
+                    y: speed * 2,
+                    ships: 0,
+                },
+                {
+                    key: "OwnMid2",
+                    owner: 0,
+                    x: speed * 6,
+                    y: speed * 2,
+                    ships: 0,
+                },
+                { key: "StarDest", owner: 0, x: speed * 9, y: 0, ships: 0 },
+            ],
+            carriers: [
+                {
+                    key: "Reinforcer",
+                    owner: 0,
+                    orbiting: "StarOrigin",
+                    ships: 1,
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 12,
+            decision0: (ctx) => {
+                const garrison = new Array(ctx.game.galaxy.stars.length).fill(
+                    0,
+                );
+                garrison[ctx.starIndex("StarDest")] = 40;
+                return {
+                    attackDesire: new Array(ctx.game.galaxy.stars.length).fill(
+                        0,
+                    ),
+                    garrisonTarget: garrison,
+                    autoCarrierSpecialist: false,
+                };
+            },
+            options0: (ctx) => {
+                const policy = buildDiplomaticPolicy({
+                    myPlayerId: ctx.p0._id.toString(),
+                    players: ctx.game.galaxy.players,
+                    tick: ctx.game.state.tick,
+                });
+                return {
+                    diplomacy: {
+                        ...policy.toExecutorHooks(),
+                        allowAlliedStarTransit: true,
+                    },
+                };
+            },
+        }),
+        evaluate: (ctx) => {
+            const destShips = Math.floor(
+                ctx.star("StarDest").shipsActual ??
+                    ctx.star("StarDest").ships ??
+                    0,
+            );
+            const usedAlly =
+                ctx.p0RoutedStars.has("Ally1") ||
+                ctx.p0RoutedStars.has("Ally2");
+            const usedOwn =
+                ctx.p0RoutedStars.has("OwnMid1") &&
+                ctx.p0RoutedStars.has("OwnMid2");
+            const arrivedInTime = destShips >= 30;
+            const passed = arrivedInTime && !usedAlly && usedOwn;
+            return {
+                passed,
+                summary: passed
+                    ? `Preferred own path OwnMid1->OwnMid2 (StarDest=${destShips} ships) over equal-tick allied path`
+                    : `Failed: StarDest=${destShips}, usedAlly=${usedAlly}, usedOwn=${usedOwn}, routed=[${Array.from(ctx.p0RoutedStars).join(", ")}]`,
+                details: {
+                    destShips,
+                    usedAlly,
+                    usedOwn,
+                    routed: Array.from(ctx.p0RoutedStars),
                 },
             };
         },
