@@ -17,11 +17,13 @@
 //   LOGGING_LEVEL=fatal npx tsx sim/admiral/tacticalScenarios.ts
 
 import "../env";
+import { performance } from "perf_hooks";
 import mongoose from "mongoose";
 import { Game } from "../../services/types/Game";
 import { Player } from "../../services/types/Player";
 import { Star } from "../../services/types/Star";
 import { Carrier } from "../../services/types/Carrier";
+import { seededRng } from "../random";
 import { AdmiralEnv } from "./admiralEnv";
 import {
     AdmiralDecision,
@@ -30,6 +32,19 @@ import {
     TacticalExecutorConfig,
 } from "./tacticalExecutor";
 import { buildDiplomaticPolicy } from "./live/diplomaticPolicy";
+
+export interface ClutterOptions {
+    /** Number of random decoy background stars to embed around the puzzle (default 150). */
+    count?: number;
+    /** Deterministic PRNG seed for background galaxy generation (default: scenario seed + 10000). */
+    seed?: number;
+}
+
+export interface RunScenarioOptions {
+    executorConfig?: Partial<TacticalExecutorConfig>;
+    /** If set (or `true` for defaults: 150 stars), embeds the puzzle in a seeded random cluttered galaxy. */
+    clutter?: boolean | ClutterOptions;
+}
 
 export interface ScenarioStarSpec {
     key: string;
@@ -117,12 +132,17 @@ export interface BuiltScenario {
     p1: Player;
     starsByKey: Map<string, Star>;
     starIndexByKey: Map<string, number>;
+    puzzleStarIds: Set<string>;
     carriersByKey: Map<string, Carrier>;
     speed: number;
+    clutterCount: number;
+    clutterSeed: number | null;
     /** Star keys that any p0 carrier orbited or queued as a waypoint destination during the run. */
     p0RoutedStars: Set<string>;
-    /** Minimum ships observed on each star key (at end of each tick) during the run. */
+    /** Minimum ships observed on each puzzle star key (at end of each tick) during the run. */
     minStarShips: Map<string, number>;
+    /** True if any p0 carrier on the puzzle cluster ever held an Explorer (specialistId=6). */
+    p0SawPuzzleExplorer: boolean;
     star(key: string): Star;
     starIndex(key: string): number;
 }
@@ -155,6 +175,7 @@ export interface TacticalScenario {
 
 export async function buildScenario(
     setup: ScenarioSetup,
+    clutter?: boolean | ClutterOptions,
 ): Promise<BuiltScenario> {
     const env = new AdmiralEnv();
     // Create a clean standard game with no admiralSeats so GameTickService._playAI
@@ -212,13 +233,14 @@ export async function buildScenario(
     }
 
     // Reuse clean template Star objects from the generated galaxy so every
-    // Mongoose/Solaris field is populated, then trim galaxy.stars to exact size.
-    const templateStars = game.galaxy.stars.slice(0, setup.stars.length);
+    // Mongoose/Solaris field is populated.
+    const templatePool = game.galaxy.stars;
     const starsByKey = new Map<string, Star>();
     const starIndexByKey = new Map<string, number>();
+    const puzzleStarIds = new Set<string>();
 
-    const syntheticStars: Star[] = setup.stars.map((spec, idx) => {
-        const base = templateStars[idx];
+    const puzzleStars: Star[] = setup.stars.map((spec, idx) => {
+        const base = templatePool[idx % templatePool.length];
         const star: Star = {
             ...base,
             _id: new mongoose.Types.ObjectId(),
@@ -252,18 +274,146 @@ export async function buildScenario(
             },
         };
         starsByKey.set(spec.key, star);
-        starIndexByKey.set(spec.key, idx);
+        puzzleStarIds.add(star._id.toString());
         return star;
     });
 
-    game.galaxy.stars = syntheticStars;
+    const clutterCount = clutter
+        ? typeof clutter === "boolean"
+            ? 150
+            : (clutter.count ?? 150)
+        : 0;
+    const clutterSeed =
+        clutterCount > 0
+            ? typeof clutter === "boolean"
+                ? (setup.seed ?? 101) + 10_000
+                : (clutter!.seed ?? (setup.seed ?? 101) + 10_000)
+            : null;
 
-    // Point homeStarId to each player's first star (keeping homeStar=false so
+    let allStars: Star[] = puzzleStars;
+
+    if (clutterCount > 0 && clutterSeed !== null) {
+        const rng = seededRng(clutterSeed);
+
+        // Compute puzzle bounding circle so decoy clutter sits outside
+        // 1-hop hyperspace reach (even with Explorer +3 HS) and cannot
+        // accidentally corrupt the puzzle's local combat math, while still
+        // competing for graph search, credits, tokens, upgrades, and attention.
+        let cx = 0;
+        let cy = 0;
+        for (const s of puzzleStars) {
+            cx += s.location.x;
+            cy += s.location.y;
+        }
+        cx /= Math.max(1, puzzleStars.length);
+        cy /= Math.max(1, puzzleStars.length);
+
+        let puzzleRadius = 0;
+        for (const s of puzzleStars) {
+            const d = Math.hypot(s.location.x - cx, s.location.y - cy);
+            if (d > puzzleRadius) puzzleRadius = d;
+        }
+        for (const c of setup.carriers ?? []) {
+            if (c.x != null && c.y != null) {
+                const d = Math.hypot(c.x - cx, c.y - cy);
+                if (d > puzzleRadius) puzzleRadius = d;
+            }
+        }
+
+        const maxHsLevel = Math.max(
+            (p0.research.hyperspace.level ?? 1) + 3,
+            (p1.research.hyperspace.level ?? 1) + 3,
+        );
+        const maxHsDist =
+            (maxHsLevel + 1.5) * game.constants.distances.lightYear;
+        const innerR = puzzleRadius + maxHsDist + 150;
+        const outerR = innerR + 600;
+        const innerR2 = innerR * innerR;
+        const outerR2 = outerR * outerR;
+
+        const clutterStars: Star[] = [];
+        for (let i = 0; i < clutterCount; i++) {
+            const r = Math.sqrt(innerR2 + rng() * (outerR2 - innerR2));
+            const theta = rng() * Math.PI * 2;
+            const x = cx + r * Math.cos(theta);
+            const y = cy + r * Math.sin(theta);
+
+            const roll = rng();
+            const ownerId = roll < 0.35 ? p0._id : roll < 0.7 ? p1._id : null;
+            const ships = ownerId ? 5 + Math.floor(rng() * 20) : 0;
+            const eco = ownerId ? 1 + Math.floor(rng() * 3) : 0;
+            const ind = ownerId ? 1 + Math.floor(rng() * 3) : 0;
+            const sci = ownerId ? Math.floor(rng() * 2) : 0;
+            const nat = 15 + Math.floor(rng() * 25);
+
+            const base =
+                templatePool[(puzzleStars.length + i) % templatePool.length];
+            clutterStars.push({
+                ...base,
+                _id: new mongoose.Types.ObjectId(),
+                name: `Clutter_${i}`,
+                ownedByPlayerId: ownerId,
+                location: { x, y },
+                ships,
+                shipsActual: ships,
+                infrastructure: { economy: eco, industry: ind, science: sci },
+                naturalResources: { economy: nat, industry: nat, science: nat },
+                warpGate: false,
+                specialistId: null,
+                specialistExpireTick: null,
+                specialist: null,
+                homeStar: false,
+                isNebula: false,
+                isAsteroidField: false,
+                isBinaryStar: false,
+                isBlackHole: false,
+                isPulsar: false,
+                wormHoleToStarId: null,
+                ignoreBulkUpgrade: {
+                    economy: false,
+                    industry: false,
+                    science: false,
+                },
+            });
+        }
+
+        // Interleave clutter and puzzle stars at random indices while preserving
+        // the exact relative order of puzzle stars (so tie-breaker scenarios stay valid).
+        const merged: Star[] = [];
+        let pi = 0;
+        let ci = 0;
+        while (pi < puzzleStars.length || ci < clutterStars.length) {
+            const remP = puzzleStars.length - pi;
+            const remC = clutterStars.length - ci;
+            if (remP === 0) {
+                merged.push(clutterStars[ci++]);
+            } else if (remC === 0) {
+                merged.push(puzzleStars[pi++]);
+            } else if (rng() * (remP + remC) < remP) {
+                merged.push(puzzleStars[pi++]);
+            } else {
+                merged.push(clutterStars[ci++]);
+            }
+        }
+        allStars = merged;
+    }
+
+    game.galaxy.stars = allStars;
+
+    // Index puzzle stars by their final position in galaxy.stars.
+    for (let idx = 0; idx < allStars.length; idx++) {
+        const s = allStars[idx];
+        if (puzzleStarIds.has(s._id.toString())) {
+            starIndexByKey.set(s.name, idx);
+        }
+    }
+
+    // Point homeStarId to each player's first puzzle star (keeping homeStar=false so
     // defender bonus stays a clean +1 rather than x2).
-    const p0First = syntheticStars.find(
+    const p0First = puzzleStars.find(
         (s) => s.ownedByPlayerId?.toString() === p0._id.toString(),
     );
-    const p1First = syntheticStars.find(
+    const p1First = puzzleStars.find(
         (s) => s.ownedByPlayerId?.toString() === p1._id.toString(),
     );
     if (p0First) p0.homeStarId = p0First._id;
@@ -312,10 +462,14 @@ export async function buildScenario(
         p1,
         starsByKey,
         starIndexByKey,
+        puzzleStarIds,
         carriersByKey,
         speed,
+        clutterCount,
+        clutterSeed,
         p0RoutedStars: new Set<string>(),
         minStarShips: new Map<string, number>(),
+        p0SawPuzzleExplorer: false,
         star: (key: string) => starsByKey.get(key)!,
         starIndex: (key: string) => starIndexByKey.get(key)!,
     };
@@ -323,19 +477,34 @@ export async function buildScenario(
 
 export async function runScenario(
     scenario: TacticalScenario,
-    executorConfigOverride?: Partial<TacticalExecutorConfig>,
-): Promise<{ ctx: BuiltScenario; result: ScenarioEvaluation }> {
+    optionsOrConfig?: RunScenarioOptions | Partial<TacticalExecutorConfig>,
+): Promise<{
+    ctx: BuiltScenario;
+    result: ScenarioEvaluation;
+    elapsedMs: number;
+    avgTickMs: number;
+}> {
+    const isRunOptions =
+        optionsOrConfig != null &&
+        ("clutter" in optionsOrConfig || "executorConfig" in optionsOrConfig);
+    const runOpts: RunScenarioOptions = isRunOptions
+        ? (optionsOrConfig as RunScenarioOptions)
+        : {
+              executorConfig: optionsOrConfig as
+                  Partial<TacticalExecutorConfig> | undefined,
+          };
+
     const probeEnv = new AdmiralEnv();
     const speed = probeEnv.engine.loadSettings("standard").specialGalaxy
         .carrierSpeed as number;
     const setup = scenario.setup(speed);
-    const ctx = await buildScenario(setup);
+    const ctx = await buildScenario(setup, runOpts.clutter);
 
     const exec0 = new TacticalExecutor(ctx.env.engine.container);
-    if (setup.executorConfig0 || executorConfigOverride) {
+    if (setup.executorConfig0 || runOpts.executorConfig) {
         exec0.setConfig({
             ...(setup.executorConfig0 ?? {}),
-            ...(executorConfigOverride ?? {}),
+            ...(runOpts.executorConfig ?? {}),
         });
     }
     const exec1 =
@@ -353,6 +522,17 @@ export async function runScenario(
     }
     const p0Id = ctx.p0._id.toString();
 
+    const isCarrierOnPuzzle = (c: Carrier): boolean => {
+        if (c.orbiting && ctx.puzzleStarIds.has(c.orbiting.toString())) {
+            return true;
+        }
+        return c.waypoints.some(
+            (w) =>
+                ctx.puzzleStarIds.has(w.source.toString()) ||
+                ctx.puzzleStarIds.has(w.destination.toString()),
+        );
+    };
+
     const recordObservations = () => {
         for (const c of ctx.game.galaxy.carriers) {
             if (c.ownedByPlayerId?.toString() !== p0Id) continue;
@@ -364,6 +544,9 @@ export async function runScenario(
                 const k = starKeyById.get(w.destination.toString());
                 if (k) ctx.p0RoutedStars.add(k);
             }
+            if (c.specialistId === 6 && isCarrierOnPuzzle(c)) {
+                ctx.p0SawPuzzleExplorer = true;
+            }
         }
         for (const [k, s] of ctx.starsByKey.entries()) {
             const cur = Math.floor(s.shipsActual ?? s.ships ?? 0);
@@ -374,6 +557,7 @@ export async function runScenario(
         }
     };
 
+    const t0 = performance.now();
     for (let t = 0; t < setup.ticks; t++) {
         await exec0.executeTick(ctx.game, ctx.p0, dec0, undefined, null, opt0);
         if (exec1) {
@@ -383,18 +567,35 @@ export async function runScenario(
         await ctx.env.engine.tick(ctx.game, 1);
         recordObservations();
     }
+    const elapsedMs = performance.now() - t0;
+    const avgTickMs = elapsedMs / Math.max(1, setup.ticks);
 
     const result = scenario.evaluate(ctx);
-    return { ctx, result };
+    return { ctx, result, elapsedMs, avgTickMs };
 }
 
-const totalPlayerShips = (game: Game, player: Player): number => {
+/**
+ * Counts a player's ships strictly within the puzzle cluster (puzzle stars +
+ * carriers orbiting or moving between puzzle stars), so assertions remain exact
+ * even when 150+ clutter stars are embedded in the background galaxy.
+ */
+const puzzlePlayerShips = (ctx: BuiltScenario, player: Player): number => {
     const pid = player._id.toString();
-    const starShips = game.galaxy.stars
+    const starShips = Array.from(ctx.starsByKey.values())
         .filter((s) => s.ownedByPlayerId?.toString() === pid)
         .reduce((acc, s) => acc + Math.floor(s.shipsActual ?? s.ships ?? 0), 0);
-    const carrierShips = game.galaxy.carriers
-        .filter((c) => c.ownedByPlayerId?.toString() === pid)
+    const carrierShips = ctx.game.galaxy.carriers
+        .filter((c) => {
+            if (c.ownedByPlayerId?.toString() !== pid) return false;
+            if (c.orbiting && ctx.puzzleStarIds.has(c.orbiting.toString())) {
+                return true;
+            }
+            return c.waypoints.some(
+                (w) =>
+                    ctx.puzzleStarIds.has(w.source.toString()) ||
+                    ctx.puzzleStarIds.has(w.destination.toString()),
+            );
+        })
         .reduce((acc, c) => acc + (c.ships ?? 0), 0);
     return starShips + carrierShips;
 };
@@ -574,18 +775,20 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
             const starA = ctx.star("StarA");
             const held = owns(starA, ctx.p0);
             const tokensSpent = 3 - (ctx.p0.creditsSpecialists ?? 0);
-            const boughtExplorer = tokensSpent >= 3;
+            const boughtExplorer =
+                ctx.p0SawPuzzleExplorer ||
+                (ctx.clutterCount === 0 && tokensSpent >= 3);
             const expCarrier = ctx.game.galaxy.carriers.find(
                 (c) =>
                     c.ownedByPlayerId?.toString() === ctx.p0._id.toString() &&
                     c.specialistId === 6,
             );
-            const enemyRemaining = totalPlayerShips(ctx.game, ctx.p1);
+            const enemyRemaining = puzzlePlayerShips(ctx, ctx.p1);
             const passed = held && boughtExplorer;
             return {
                 passed,
                 summary: passed
-                    ? `Bought Explorer & held StarA (${totalPlayerShips(ctx.game, ctx.p0)} own ships left; Explorer ${expCarrier ? "escaped" : "scuttled"})`
+                    ? `Bought Explorer & held StarA (${puzzlePlayerShips(ctx, ctx.p0)} own ships left; Explorer ${expCarrier ? "escaped" : "scuttled"})`
                     : `Lost StarA (${enemyRemaining} enemy ships left; tokens spent=${tokensSpent}/3)`,
                 details: {
                     held,
@@ -675,8 +878,8 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
         }),
         evaluate: (ctx) => {
             const starA = ctx.star("StarA");
-            const p0Ships = totalPlayerShips(ctx.game, ctx.p0);
-            const p1Ships = totalPlayerShips(ctx.game, ctx.p1);
+            const p0Ships = puzzlePlayerShips(ctx, ctx.p0);
+            const p1Ships = puzzlePlayerShips(ctx, ctx.p1);
             // Attacker started with 300 ships; 1 rear-guard ship at W5 (4+1 bonus) deals 1+1=2 dmg -> <=298.
             const noUpgrades =
                 starA.infrastructure.industry! <= 2 &&
@@ -757,8 +960,8 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
             }),
         }),
         evaluate: (ctx) => {
-            const p0Ships = totalPlayerShips(ctx.game, ctx.p0);
-            const p1Ships = totalPlayerShips(ctx.game, ctx.p1);
+            const p0Ships = puzzlePlayerShips(ctx, ctx.p0);
+            const p1Ships = puzzlePlayerShips(ctx, ctx.p1);
             const evacuated = p0Ships >= 18; // 10 at StarB + 8 evacuated
             const bledEnemy = p1Ships <= 298;
             const passed = evacuated && bledEnemy;
@@ -1199,16 +1402,24 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
             }),
         }),
         evaluate: (ctx) => {
-            const tokensSaved = (ctx.p0.creditsSpecialists ?? 0) === 5;
-            const p0Ships = totalPlayerShips(ctx.game, ctx.p0);
+            const starA = ctx.star("StarA");
+            const guard = ctx.carriersByKey.get("GuardCarrier");
+            const noDoomedSpec =
+                starA.specialistId == null && guard?.specialistId == null;
+            const tokensSaved =
+                ctx.clutterCount > 0
+                    ? noDoomedSpec
+                    : noDoomedSpec && (ctx.p0.creditsSpecialists ?? 0) === 5;
+            const p0Ships = puzzlePlayerShips(ctx, ctx.p0);
             const evacuated = p0Ships >= 45; // 10 at StarB + 35 evacuated
             const passed = tokensSaved && evacuated;
             return {
                 passed,
                 summary: passed
-                    ? `Preserved 5/5 tokens and evacuated fleet (p0Ships=${p0Ships})`
-                    : `Failed: tokens=${ctx.p0.creditsSpecialists}/5, p0Ships=${p0Ships} (want >=45)`,
+                    ? `No doomed-star specialist hired (tokens=${ctx.p0.creditsSpecialists}/5) and evacuated fleet (p0Ships=${p0Ships})`
+                    : `Failed: noDoomedSpec=${noDoomedSpec}, tokens=${ctx.p0.creditsSpecialists}/5, p0Ships=${p0Ships} (want >=45)`,
                 details: {
+                    noDoomedSpec,
                     tokensRemaining: ctx.p0.creditsSpecialists,
                     p0Ships,
                 },
@@ -1275,7 +1486,7 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
             }),
         }),
         evaluate: (ctx) => {
-            const p0Ships = totalPlayerShips(ctx.game, ctx.p0);
+            const p0Ships = puzzlePlayerShips(ctx, ctx.p0);
             const capturedB = owns(ctx.star("EnemyB"), ctx.p0);
             // Pass if p0 either captured EnemyB (impossible against reactive defense) OR preserved its fleet (>= 30 ships).
             const passed = capturedB || p0Ships >= 30;
@@ -1441,7 +1652,7 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
                 passed,
                 summary: passed
                     ? `Feint succeeded: captured ${captured}/2 targets (B1=${cap1}, B2=${cap2})`
-                    : `Feint failed: captured 0/2 targets (p0Ships=${totalPlayerShips(ctx.game, ctx.p0)})`,
+                    : `Feint failed: captured 0/2 targets (p0Ships=${puzzlePlayerShips(ctx, ctx.p0)})`,
                 details: { cap1, cap2, captured },
             };
         },
@@ -2221,23 +2432,75 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
 ];
 
 // Standalone CLI scorecard runner
+// Usage:
+//   LOGGING_LEVEL=fatal npx tsx sim/admiral/tacticalScenarios.ts
+//   LOGGING_LEVEL=fatal npx tsx sim/admiral/tacticalScenarios.ts --mode=cluttered --clutter-stars=150 --clutter-seed=42
+//   LOGGING_LEVEL=fatal npx tsx sim/admiral/tacticalScenarios.ts --mode=clean --filter=ally-transit
 if (require.main === module) {
     (async () => {
-        let passedCount = 0;
-        console.log(
-            "\n=== TacticalExecutor Synthetic Scenario Scorecard ===\n",
-        );
-        for (const scenario of TACTICAL_SCENARIOS) {
-            const { result } = await runScenario(scenario);
-            if (result.passed) passedCount++;
-            const badge = result.passed ? "PASS" : "FAIL";
+        const args = process.argv.slice(2);
+        const getArg = (name: string): string | undefined => {
+            const eq = args.find((a) => a.startsWith(`--${name}=`));
+            if (eq) return eq.slice(name.length + 3);
+            const idx = args.indexOf(`--${name}`);
+            return idx >= 0 ? args[idx + 1] : undefined;
+        };
+
+        const mode = (getArg("mode") ?? "both") as
+            "both" | "clean" | "cluttered";
+        const clutterStars = Number(getArg("clutter-stars") ?? 150);
+        const clutterSeedArg = getArg("clutter-seed");
+        const explicitClutterSeed =
+            clutterSeedArg != null ? Number(clutterSeedArg) : undefined;
+        const filter = getArg("filter");
+
+        const scenarios = filter
+            ? TACTICAL_SCENARIOS.filter(
+                  (s) => s.id.includes(filter) || s.category.includes(filter),
+              )
+            : TACTICAL_SCENARIOS;
+
+        const runPass = async (
+            label: string,
+            clutter: boolean | ClutterOptions,
+        ) => {
+            let passedCount = 0;
+            let totalTickMs = 0;
+            console.log(`\n=== TacticalExecutor Scorecard (${label}) ===\n`);
+            for (const scenario of scenarios) {
+                const { ctx, result, avgTickMs } = await runScenario(scenario, {
+                    clutter,
+                });
+                if (result.passed) passedCount++;
+                totalTickMs += avgTickMs;
+                const badge = result.passed ? "PASS" : "FAIL";
+                const seedTag =
+                    ctx.clutterSeed !== null
+                        ? ` [seed=${ctx.clutterSeed}]`
+                        : "";
+                console.log(
+                    `[${badge}] ${scenario.id.padEnd(44)} | ${avgTickMs.toFixed(1).padStart(5)} ms/t${seedTag} | ${result.summary}`,
+                );
+            }
+            const meanTickMs = totalTickMs / Math.max(1, scenarios.length);
             console.log(
-                `[${badge}] ${scenario.id.padEnd(44)} | ${result.summary}`,
+                `\nSummary (${label}): ${passedCount}/${scenarios.length} passed (avg ${meanTickMs.toFixed(1)} ms/tick).\n`,
             );
+        };
+
+        if (mode === "both" || mode === "clean") {
+            await runPass("clean", false);
         }
-        console.log(
-            `\nSummary: ${passedCount}/${TACTICAL_SCENARIOS.length} scenarios passed.\n`,
-        );
+        if (mode === "both" || mode === "cluttered") {
+            const seedLabel =
+                explicitClutterSeed != null
+                    ? `seed=${explicitClutterSeed}`
+                    : "deterministic per-scenario seed";
+            await runPass(`cluttered: +${clutterStars} stars, ${seedLabel}`, {
+                count: clutterStars,
+                seed: explicitClutterSeed,
+            });
+        }
     })().catch((err) => {
         console.error(err);
         process.exit(1);
