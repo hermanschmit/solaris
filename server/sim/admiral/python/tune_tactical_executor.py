@@ -59,6 +59,7 @@ SEARCH_SPACE: dict[str, tuple[str, float, float, float]] = {
     "maxSubtreeSeedShips": ("int", 2, 7, 5),
     "pathfinderMinSubtree": ("int", 1, 4, 2),
     "explorerMinSubtree": ("int", 2, 5, 3),
+    "claimChainMaxHops": ("int", 0, 16, 12),
     "maxClaimReserveCarriers": ("int", 3, 10, 6),
     # Combat & border deterrence
     "borderGuardCap": ("int", 8, 45, 22),

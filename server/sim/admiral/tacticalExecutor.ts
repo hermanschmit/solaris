@@ -135,6 +135,10 @@ export interface TacticalExecutorConfig {
     pathfinderMinSubtree: number;
     explorerMinSubtree: number;
     maxClaimReserveCarriers: number;
+    // Longest chain (in extra hops) a claim carrier is extended along after its
+    // first target, toward the farthest star it can still reach at that star's
+    // earliest possible tick (0 disables chain extension).
+    claimChainMaxHops: number;
 
     // Combat & border deterrence
     borderGuardCap: number;
@@ -171,6 +175,7 @@ export const DEFAULT_TACTICAL_EXECUTOR_CONFIG: TacticalExecutorConfig = {
     pathfinderMinSubtree: 2,
     explorerMinSubtree: 3,
     maxClaimReserveCarriers: 6,
+    claimChainMaxHops: 12,
 
     borderGuardCap: 22,
     borderGuardFrac: 0.15,
@@ -2731,6 +2736,8 @@ export class TacticalExecutor {
         }
 
         const candidates: { target: number; score: number }[] = [];
+        // Earliest tick any own star can reach each candidate (claim graph).
+        const bestEtaAt = new Float32Array(S).fill(Infinity);
         for (let t = 0; t < S; t++) {
             if (stars[t].ownedByPlayerId || sds.isDeadStar(stars[t])) continue;
             if (this.activeContestedStars?.has(t)) continue;
@@ -2787,6 +2794,7 @@ export class TacticalExecutor {
             if (nrSum >= 90) qualityMult *= this.cfg.highNatResClaimMult;
             else if (nrSum >= 70) qualityMult *= 1.12;
 
+            bestEtaAt[t] = bestEta;
             candidates.push({
                 target: t,
                 score:
@@ -2798,6 +2806,24 @@ export class TacticalExecutor {
             });
         }
         candidates.sort((a, b) => b.score - a.score);
+        const scoreAt = new Float32Array(S);
+        for (const c of candidates) scoreAt[c.target] = c.score;
+        const scannedOk = this._waypointScanFilter(game, player);
+        const starIndexOf = new Map<string, number>();
+        for (let i = 0; i < S; i++) starIndexOf.set(stars[i]._id.toString(), i);
+        // The own star that reaches each candidate soonest.
+        const fastestSrc = new Int32Array(S).fill(-1);
+        for (const { target } of candidates) {
+            let best = Infinity;
+            for (const u of ownStarIndices) {
+                if (doomedStars.has(u)) continue;
+                const eta = claimGraph.ticks[u * S + target];
+                if (eta < best) {
+                    best = eta;
+                    fastestSrc[target] = u;
+                }
+            }
+        }
 
         for (const { target } of candidates) {
             if ((committedTargets.get(target) ?? 0) > 0) continue;
@@ -2842,6 +2868,25 @@ export class TacticalExecutor {
             );
             if (!wps.length) continue;
 
+            // Chain-to-leaf: one carrier keeps going past `target` along stars it
+            // reaches at their earliest possible tick, toward the farthest one, so
+            // each star on the chain doesn't get its own carrier from the interior.
+            const leaf = this._extendClaimChain(
+                game,
+                player,
+                bestSrc,
+                target,
+                wps,
+                claimGraph.ticks[bestSrc * S + target],
+                bestEtaAt,
+                scoreAt,
+                committedTargets,
+                distMatrix,
+                hsDist,
+                maxAttackTicks,
+                scannedOk,
+            );
+
             // #6 / #68: Multi-ship subtree sizing & intermediate bridge seed drops —
             // count unclaimed pocket stars reachable within 3 hops of `target` beyond
             // our current hyperspace reach so breakout carriers can seed branches
@@ -2849,7 +2894,7 @@ export class TacticalExecutor {
             const subtreeBeyond = this._countUnclaimedSubtree(
                 game,
                 distMatrix,
-                target,
+                leaf,
                 hsDist,
                 withinOwnHs,
                 committedTargets,
@@ -2900,11 +2945,32 @@ export class TacticalExecutor {
                 idleCarriersAt.get(bestSrc),
                 lockedShips[bestSrc],
             );
+            // Capturing a neutral star costs no ships, so one ship carries the
+            // whole route; extra ships only seed planned drops and the leaf's
+            // out-of-range subtree.
             const desiredShips = Math.min(
                 this.cfg.maxSubtreeSeedShips,
-                Math.max(wps.length, branchShips + bridgeDropIndices.length),
+                branchShips + bridgeDropIndices.length,
             );
-            const send = Math.min(surplus, desiredShips);
+            // Seed ships are a hedge; never let them starve another claim this
+            // star is the fastest source for (each needs one ship to leave on
+            // time), which would push it to a slower source.
+            const routeStars = new Set<number>();
+            for (const w of wps) {
+                const i = starIndexOf.get(w.destination.toString());
+                if (i !== undefined) routeStars.add(i);
+            }
+            let pending = 0;
+            for (const c of candidates) {
+                if (routeStars.has(c.target)) continue;
+                if ((committedTargets.get(c.target) ?? 0) > 0) continue;
+                if (fastestSrc[c.target] === bestSrc) pending++;
+            }
+            const seedRoom = Math.max(0, surplus - 1 - pending);
+            const send = Math.min(
+                surplus,
+                1 + Math.min(Math.max(0, desiredShips - 1), seedRoom),
+            );
 
             // Only emit `drop 1` seed waypoints when the carrier has surplus ships
             // to still arrive at the final `target` with >= 1 ship.
@@ -2957,6 +3023,127 @@ export class TacticalExecutor {
         }
 
         return ownCarrierCount;
+    }
+
+    // Extends `wps` (a claim route ending at `target`) hop by hop along unclaimed
+    // candidate stars that this carrier reaches no later than any own star could
+    // (`arrival + hop <= bestEtaAt[next]`), always toward the subtree with the
+    // farthest such star. Returns the final star index.
+    private _extendClaimChain(
+        game: Game,
+        player: Player,
+        src: number,
+        target: number,
+        wps: CarrierWaypointBase<DBObjectId>[],
+        targetArrival: number,
+        bestEtaAt: Float32Array,
+        scoreAt: Float32Array,
+        committedTargets: Map<number, number>,
+        distMatrix: Float64Array,
+        hsDist: number,
+        maxAttackTicks: number,
+        scannedOk: (idx: number) => boolean,
+    ): number {
+        const stars = game.galaxy.stars;
+        const S = stars.length;
+        const maxExtra = Math.min(this.cfg.claimChainMaxHops, 30 - wps.length);
+        if (maxExtra <= 0 || !Number.isFinite(targetArrival)) return target;
+
+        const onPath = new Set<number>([src]);
+        for (const w of wps) {
+            const i = stars.findIndex(
+                (s) => s._id.toString() === w.destination.toString(),
+            );
+            if (i >= 0) onPath.add(i);
+        }
+
+        const eligible = (k: number) =>
+            scoreAt[k] > 0 &&
+            !onPath.has(k) &&
+            (committedTargets.get(k) ?? 0) <= 0 &&
+            Number.isFinite(bestEtaAt[k]) &&
+            scannedOk(k);
+        const hop = (a: number, b: number) =>
+            distMatrix[a * S + b] <= hsDist &&
+            !this.activeBlockedEdges?.has(`${a}->${b}`)
+                ? this._hopTicks(game, player, distMatrix, S, a, b)
+                : Infinity;
+        const children = (a: number, arrival: number) => {
+            const out: { k: number; arrival: number }[] = [];
+            for (let k = 0; k < S; k++) {
+                if (k === a || !eligible(k)) continue;
+                const t = arrival + hop(a, k);
+                if (t <= bestEtaAt[k] && t <= maxAttackTicks) {
+                    out.push({ k, arrival: t });
+                }
+            }
+            return out;
+        };
+        // Farthest earliest-arrival tick reachable below `k` (k reached on time,
+        // so its arrival is bestEtaAt[k]). Arrival strictly increases per hop.
+        const farMemo = new Map<number, number>();
+        const farthest = (k: number, depth: number): number => {
+            const hit = farMemo.get(k);
+            if (hit !== undefined) return hit;
+            let best = bestEtaAt[k];
+            if (depth < maxExtra) {
+                for (const c of children(k, bestEtaAt[k])) {
+                    best = Math.max(best, farthest(c.k, depth + 1));
+                }
+            }
+            farMemo.set(k, best);
+            return best;
+        };
+
+        let cur = target;
+        let arrival = targetArrival;
+        for (let extra = 0; extra < maxExtra; extra++) {
+            let next = -1;
+            let nextArrival = Infinity;
+            let bestFar = -Infinity;
+            let bestScore = -Infinity;
+            for (const c of children(cur, arrival)) {
+                const far = farthest(c.k, extra + 1);
+                if (
+                    far > bestFar ||
+                    (far === bestFar && scoreAt[c.k] > bestScore)
+                ) {
+                    next = c.k;
+                    nextArrival = c.arrival;
+                    bestFar = far;
+                    bestScore = scoreAt[c.k];
+                }
+            }
+            if (next < 0) break;
+            wps.push({
+                source: stars[cur]._id,
+                destination: stars[next]._id,
+                action: "nothing",
+                actionShips: 0,
+                delayTicks: 0,
+            });
+            onPath.add(next);
+            cur = next;
+            arrival = nextArrival;
+        }
+        return cur;
+    }
+
+    // In dark-mode games a waypoint must be inside the player's scanning range;
+    // returns the matching per-star check (always true otherwise).
+    private _waypointScanFilter(
+        game: Game,
+        player: Player,
+    ): (idx: number) => boolean {
+        if (!this.container.gameTypeService.isDarkMode(game)) return () => true;
+        const sc = this.container.scanningService;
+        const scanned = sc.getStarSetByScanningRange(
+            game,
+            [player],
+            sc.starTree(game),
+        );
+        const stars = game.galaxy.stars;
+        return (idx: number) => scanned.has(stars[idx]);
     }
 
     private _countUnclaimedSubtree(
@@ -3804,7 +3991,8 @@ export class TacticalExecutor {
         enemyRangeByPid: Map<string, number>,
         decision: AdmiralDecision,
         believedIndustry:
-            ((starIndex: number) => number | undefined) | undefined,
+            | ((starIndex: number) => number | undefined)
+            | undefined,
         starVisibility: Uint8Array | null | undefined,
         idleCarriersAt: Map<number, Carrier[]>,
         ownCarrierCount: number,

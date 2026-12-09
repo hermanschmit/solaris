@@ -32,6 +32,10 @@ export interface AdmiralResetOptions extends Omit<ResetOptions, "agents"> {
     commanderSeats?: number[];
     // Legacy alias for commanderSeats if passed by existing scripts.
     agents?: number[];
+    // Let Admiral seats give orders at tick 0, before the first tick runs,
+    // as a human can before a game starts (default true). Without it their
+    // first carriers leave on tick 2, one tick late.
+    preStartOrders?: boolean;
 }
 
 export interface BeliefWorld {
@@ -102,6 +106,8 @@ export class AdmiralEnv extends AgentEnv {
     baselineV1SeatSet = new Set<number>();
     seatExecutorConfigs = new Map<number, Partial<TacticalExecutorConfig>>();
     admiralDecisions = new Map<number, AdmiralDecision>();
+    preStartOrders = true;
+    private preStartPending = false;
     private basePlayAI!: (eventService: any, game: Game) => Promise<void>;
 
     constructor() {
@@ -138,55 +144,7 @@ export class AdmiralEnv extends AgentEnv {
                 seat.player.lastSeen = new Date();
 
                 if (this.admiralSeatSet.has(seat.index)) {
-                    const dec = this.admiralDecisions.get(seat.index) ?? {};
-                    if (dec.betray) await this._betray(seat);
-                    else if (dec.court) await this._court(seat);
-
-                    // Sync beliefs onto seat.decision so AgentEnv._fog applies them
-                    // to hidden stars while TacticalExecutor runs.
-                    seat.decision = {
-                        ...seat.decision,
-                        beliefs: dec.beliefs
-                            ? { ships: dec.beliefs.ships }
-                            : undefined,
-                    };
-                    const restore = this._fog(seat, true);
-                    try {
-                        const indVec = dec.beliefs?.industry;
-                        const starVis = this.fog
-                            ? (seat.memory.view?.stars ?? null)
-                            : null;
-                        const isV1 = this.baselineV1SeatSet.has(seat.index);
-                        if (isV1) {
-                            await this.tacticalExecutorV1.executeTick(
-                                game,
-                                seat.player,
-                                dec,
-                                indVec
-                                    ? (i: number) => indVec[i] ?? undefined
-                                    : undefined,
-                                starVis,
-                            );
-                        } else {
-                            const seatCfg = this.seatExecutorConfigs.get(
-                                seat.index,
-                            );
-                            await this.tacticalExecutor.executeTick(
-                                game,
-                                seat.player,
-                                dec,
-                                indVec
-                                    ? (i: number) => indVec[i] ?? undefined
-                                    : undefined,
-                                starVis,
-                                seatCfg
-                                    ? { executorConfig: seatCfg }
-                                    : undefined,
-                            );
-                        }
-                    } finally {
-                        restore();
-                    }
+                    await this._runAdmiralSeat(seat, game);
                 } else {
                     if (seat.decision.betray) await this._betray(seat);
                     else if (seat.decision.court) await this._court(seat);
@@ -201,6 +159,48 @@ export class AdmiralEnv extends AgentEnv {
                 }
             }
         };
+    }
+
+    // Runs one Admiral seat's tactical executor on its latest decision, inside
+    // the seat's fog view.
+    private async _runAdmiralSeat(seat: any, game: Game) {
+        const dec = this.admiralDecisions.get(seat.index) ?? {};
+        if (dec.betray) await this._betray(seat);
+        else if (dec.court) await this._court(seat);
+
+        // Sync beliefs onto seat.decision so AgentEnv._fog applies them
+        // to hidden stars while TacticalExecutor runs.
+        seat.decision = {
+            ...seat.decision,
+            beliefs: dec.beliefs ? { ships: dec.beliefs.ships } : undefined,
+        };
+        const restore = this._fog(seat, true);
+        try {
+            const indVec = dec.beliefs?.industry;
+            const starVis = this.fog ? (seat.memory.view?.stars ?? null) : null;
+            const isV1 = this.baselineV1SeatSet.has(seat.index);
+            if (isV1) {
+                await this.tacticalExecutorV1.executeTick(
+                    game,
+                    seat.player,
+                    dec,
+                    indVec ? (i: number) => indVec[i] ?? undefined : undefined,
+                    starVis,
+                );
+            } else {
+                const seatCfg = this.seatExecutorConfigs.get(seat.index);
+                await this.tacticalExecutor.executeTick(
+                    game,
+                    seat.player,
+                    dec,
+                    indVec ? (i: number) => indVec[i] ?? undefined : undefined,
+                    starVis,
+                    seatCfg ? { executorConfig: seatCfg } : undefined,
+                );
+            }
+        } finally {
+            restore();
+        }
     }
 
     override async reset(options: AdmiralResetOptions): Promise<StepResult> {
@@ -225,6 +225,8 @@ export class AdmiralEnv extends AgentEnv {
         for (const s of admiralSeats) {
             this.admiralDecisions.set(s, {});
         }
+        this.preStartOrders = options.preStartOrders ?? true;
+        this.preStartPending = this.preStartOrders && admiralSeats.length > 0;
 
         return super.reset({
             ...options,
@@ -236,6 +238,22 @@ export class AdmiralEnv extends AgentEnv {
                 ...options.recordInfo,
             },
         });
+    }
+
+    // Before the first tick, run the Admiral seats' executors once on their
+    // tick-0 decisions so their opening orders move on tick 1.
+    override async step(): Promise<StepResult> {
+        if (this.preStartPending) {
+            this.preStartPending = false;
+            if (this.game.state.tick === 0) {
+                for (const seat of this.seats.values()) {
+                    if (seat.player.defeated) continue;
+                    if (!this.admiralSeatSet.has(seat.index)) continue;
+                    await this._runAdmiralSeat(seat, this.game);
+                }
+            }
+        }
+        return super.step();
     }
 
     override _needsDecision(seat: any): boolean {
