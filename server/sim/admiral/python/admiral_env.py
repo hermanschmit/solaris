@@ -108,7 +108,7 @@ class AdmiralEnv:
         cycle_only=False,
         baseline_v1_seats=None,
         executor_configs=None,
-        pre_start_orders=True,
+        pre_start_orders=False,
     ):
         self.cycle_only = cycle_only
         return self._call(

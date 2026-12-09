@@ -476,7 +476,7 @@ def play_eval_game(
     search_greedy_bonus: float = 0.0,
     search_temperature: float = 0.85,
     send_beliefs: bool = True,
-    pre_start_orders: bool = True,
+    pre_start_orders: bool = False,
 ) -> dict[int, int]:
     """Evaluate `Admiral` on `seed`'s evaluation seats against built-in AI,
     personas, or a head-to-head `opponent` checkpoint (`Commander` OR `Admiral`!).
@@ -971,7 +971,7 @@ def evaluate_suite(
     search_greedy_bonus: float = 0.0,
     search_temperature: float = 0.85,
     send_beliefs: bool = True,
-    pre_start_orders: bool = True,
+    pre_start_orders: bool = False,
 ) -> dict:
     persona_pool = PERSONA_POOLS[personas_name] if personas_name else None
     rec_root = Path(record_dir) if record_dir else None
@@ -1177,9 +1177,14 @@ def main():
         help="Disable sending neural belief logits to TacticalExecutor (use deterministic tracker only).",
     )
     parser.add_argument(
+        "--pre-start-orders",
+        action="store_true",
+        help="Enable Admiral tick-0 pre-start orders (default: off; see docs/admiral/BACKLOG.md).",
+    )
+    parser.add_argument(
         "--no-pre-start-orders",
         action="store_true",
-        help="Disable Admiral tick-0 pre-start orders (PR #90 ablation).",
+        help="Disable Admiral tick-0 pre-start orders (now the default; kept for CLI compatibility).",
     )
     parser.add_argument(
         "--record-dir",
@@ -1212,7 +1217,7 @@ def main():
         search_greedy_bonus=args.search_greedy_bonus,
         search_temperature=args.search_temperature,
         send_beliefs=not args.no_beliefs,
-        pre_start_orders=not args.no_pre_start_orders,
+        pre_start_orders=bool(args.pre_start_orders and not args.no_pre_start_orders),
         record_dir=args.record_dir,
         swap_seats=args.swap_seats,
     )

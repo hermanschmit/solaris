@@ -33,8 +33,8 @@ export interface AdmiralResetOptions extends Omit<ResetOptions, "agents"> {
     // Legacy alias for commanderSeats if passed by existing scripts.
     agents?: number[];
     // Let Admiral seats give orders at tick 0, before the first tick runs,
-    // as a human can before a game starts (default true). Without it their
-    // first carriers leave on tick 2, one tick late.
+    // as a human can before a game starts (default false; see docs/admiral/BACKLOG.md
+    // for the tick-0 credit-spend inversion that must be fixed before enabling by default).
     preStartOrders?: boolean;
 }
 
@@ -106,7 +106,7 @@ export class AdmiralEnv extends AgentEnv {
     baselineV1SeatSet = new Set<number>();
     seatExecutorConfigs = new Map<number, Partial<TacticalExecutorConfig>>();
     admiralDecisions = new Map<number, AdmiralDecision>();
-    preStartOrders = true;
+    preStartOrders = false;
     private preStartPending = false;
     private basePlayAI!: (eventService: any, game: Game) => Promise<void>;
 
@@ -225,7 +225,7 @@ export class AdmiralEnv extends AgentEnv {
         for (const s of admiralSeats) {
             this.admiralDecisions.set(s, {});
         }
-        this.preStartOrders = options.preStartOrders ?? true;
+        this.preStartOrders = options.preStartOrders ?? false;
         this.preStartPending = this.preStartOrders && admiralSeats.length > 0;
 
         return super.reset({

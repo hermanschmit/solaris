@@ -36,6 +36,15 @@ Consolidated from empirical human `.sbd` comparisons (5 finished human games / 2
 - **Observed issue:** When ~10 frontier neutral stars are reachable, `TacticalExecutor._executeClaims` can spawn ~10 separate carriers, with far-frontier claims sometimes originating from deeper interior stars once the closest frontier star's ships/carrier are consumed by nearer targets.
 - **Design:** Prioritize reaching the outermost edge of the frontier fastest by assigning the closest owned frontier star(s) to launch branches toward the furthest frontier targets first, consolidating multi-hop claims where appropriate, and letting interior stars handle closer fill-in claims and pathway fortification/reinforcement.
 
+### 7. Fix `preStartOrders` Tick-0 Spend-Order Inversion & `lookaheadAdmiral` Parity (PR #90 Follow-Up)
+- **Empirical ablation (40 mirrored seed pairs / 80 games, `pposync3_best.pt` + `--search` vs `runA_ema490.pt` `v1`, seeds `940000`–`940039`):**
+  - PR #90 default (`claimChainMaxHops=12`, `preStartOrders=true`): `+0.354 ± 0.152` (`4.10` vs `4.45`, win `17.1%` vs `16.3%`).
+  - Chaining off (`claimChainMaxHops=0`, `preStartOrders=true`): `+0.233 ± 0.147` (`4.16` vs `4.40`).
+  - **`preStartOrders=false`** (`claimChainMaxHops=12`): **`+0.817 ± 0.127`** (`3.86` vs `4.68`, win `22.9%` vs `10.4%`).
+- **Root causes to fix before re-enabling `preStartOrders` by default:**
+  1. **Tick-0 credit-spend inversion:** At `tick === 0`, `cycleRem = 0 % 20 = 0`, so `isFirstTick` is `false` (skipping Cycle-1 Science/Industry upgrades), while `_executeClaims` runs with `claimCarrierReserve = 0` (`tick <= prodTicks`). Claim carriers spend starting credits at Tick 0 *before* Cycle-1 Science/Industry upgrades run on Tick 1, starving opening infrastructure and contradicting the policy's `budgetSplit`.
+  2. **Lookahead / training parity:** `lookaheadAdmiral` rollouts and existing checkpoints (`pposync3_best.pt`) were trained without Tick-0 execution. Re-enabling `preStartOrders` requires either reserving `upgradeReserve` on `tick === 0` (or running Cycle-1 upgrades on `tick === 0` and skipping them on `tick === 1`), mirroring that behavior in `lookaheadAdmiral`, and re-verifying on the 40-pair mirror benchmark.
+
 ---
 
 ## Priority 2 — Live Hybrid Diplomatic Mode (Deferred Until Live Play / Separate Track)

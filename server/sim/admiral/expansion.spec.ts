@@ -145,7 +145,12 @@ describe("TacticalExecutor opening expansion", () => {
     for (const seed of [1, 3, 5, 6, 7, 8]) {
         it(`captures every star it takes at T* on standard seed ${seed}`, async () => {
             const env = new AdmiralEnv();
-            await env.reset({ admiralSeats: [0], seed, fog: false });
+            await env.reset({
+                admiralSeats: [0],
+                seed,
+                fog: false,
+                preStartOrders: true,
+            });
             const { score } = await runExpansion(env, 40);
 
             expect(score.captured).toBeGreaterThan(0);
