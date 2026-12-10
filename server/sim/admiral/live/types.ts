@@ -12,6 +12,7 @@ export interface NotesDirectives {
     cashReserve?: number;
     specialistReserve?: number;
     attack: string[];
+    truce?: string[];
     expectTech: string[];
     neutralBorder?: NeutralBorderPosture;
     autoReady?: boolean;

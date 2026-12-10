@@ -14,8 +14,8 @@ Live human-in-the-loop bridge for running **`Admiral`** (`TacticalExecutor` + `A
    - Zero code paths in `server/sim/admiral/live/` call `PUT /diplomacy/*`, `PUT /trade/*`, chat send endpoints, or `PUT /ready`.
 3. **3-Tier Diplomatic Posture & 5 Safety Invariants:**
    - **`ALLIED`** (`actualStatus === "allies"`): zero attacks, warp-network transit allowed, incoming carriers ignored by defense panic, and **hard-blocked** from ever being overridden by `attack:` in Notes (`ALLY_IN_ATTACK_IGNORED`).
-   - **`PROTECTED`** (`actualStatus === "neutral"` or pending unilateral `statusTo === "allies"` offer): zero attacks, **no warp transit through neutral stars**, C2C reverse-edge collision avoidance when `carrierToCarrierCombat === "enabled"`, unowned contested-star avoidance, deterrence border garrisons (`neutral_border: defend | open`), and local defense + `SURPRISE_ATTACK` alert if a neutral non-gift carrier attacks without war declaration.
-   - **`HOSTILE`** (`actualStatus === "enemies"` or covert `attack: [Alias]` neutral override): full `Admiral` offensive & multi-origin Time-on-Target (ToT) execution.
+   - **`PROTECTED`** (`actualStatus === "neutral"`, pending unilateral `statusTo === "allies"` offer — even while `actualStatus === "enemies"`, or an active `truce:` Notes directive): zero offensive attacks, **no warp transit through neutral stars**, C2C reverse-edge collision avoidance when `carrierToCarrierCombat === "enabled"`, unowned contested-star avoidance, deterrence border garrisons (`neutral_border: defend | open`), and local defense + `SURPRISE_ATTACK` alert if a protected non-gift carrier attacks.
+   - **`HOSTILE`** (`actualStatus === "enemies"` when neither `statusTo === "allies"` nor an active `truce:` applies, or covert `attack: [Alias]` neutral override): full `Admiral` offensive & multi-origin Time-on-Target (ToT) execution.
    - **Peace Mid-Attack Cancellation:** When a `HOSTILE` player transitions to `PROTECTED` or `ALLIED`, orbiting delayed ToT carriers targeting their stars are cleared (`waypoints = []`), and mid-flight carriers (`orbiting == null`) have follow-on `waypoints[1..]` truncated while emitting an urgent `UNRECALLABLE_FLEET` alert.
 4. **Shared-Seat GUI Coexistence:**
    - **Independent Session Login:** Logs in via `POST /api/auth/login` with its own session cookie so your browser tab is never logged out.
@@ -40,7 +40,7 @@ Live human-in-the-loop bridge for running **`Admiral`** (`TacticalExecutor` + `A
 
 ## Optional Private In-Game Notes Block
 
-Everything works through standard Solaris GUI controls (Diplomacy, Trade, Research, Star Ignore Bulk Upgrade, Carrier Gift/Loop). For the 5 settings without native Solaris buttons, you may optionally place an `# === AI ===` block anywhere inside your private **In-Game Notes** (all text outside the markers is untouched):
+Everything works through standard Solaris GUI controls (Diplomacy, Trade, Research, Star Ignore Bulk Upgrade, Carrier Gift/Loop). For the settings without native Solaris buttons, you may optionally place an `# === AI ===` block anywhere inside your private **In-Game Notes** (all text outside the markers is untouched):
 
 ```yaml
 # === AI ===
@@ -48,6 +48,7 @@ mode: autonomous        # paused | advisor | approval | autonomous
 cash_reserve: 150       # credits Admiral must keep unspent for manual tech/credit trades
 specialist_reserve: 3   # specialist tokens reserved for human or battle-swing emergency dips
 attack: [PlayerAliasX]  # covertly treat listed neutral player(s) as HOSTILE without declareEnemy
+truce: [(PlayerAliasY, 240)] # suspend attacks (even during war) until tick 240, or omit tick for indefinite truce
 expect_tech: [weapons]  # promised by an ally in chat; skip researching locally
 neutral_border: defend  # defend (deterrence garrison) | open (unfortified)
 # === END AI ===        # optional: if omitted, parses through the end of Notes

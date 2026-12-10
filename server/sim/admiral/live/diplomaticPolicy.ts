@@ -18,6 +18,7 @@ export interface DiplomaticPlayerEntry {
     tier: DiplomaticTier;
     covertAttack: boolean;
     attackStartTick: number | null;
+    truceUntilTick: number | null;
 }
 
 export interface DiplomaticPolicy {
@@ -36,20 +37,28 @@ export interface DiplomaticPolicy {
 /**
  * Resolves the 3-tier diplomatic posture (`ALLIED` / `PROTECTED` / `HOSTILE`)
  * from Solaris GUI diplomacy (`GET /api/game/:gameId/diplomacy`) plus optional
- * private `attack:` overrides (including scheduled `PlayerAlias@<tick>`):
+ * private `attack:` and `truce:` overrides (including timed `(PlayerAlias, <tick>)`
+ * or `PlayerAlias@<tick>` entries):
  *
  * - `ALLIED`: `actualStatus === "allies"` — ALWAYS wins; listing a formal ally
  *   in `attack:` is ignored with an explicit warning alert.
- * - `PROTECTED`: `actualStatus === "neutral"` (when not in `attack:`) OR
- *   pending alliance offer (`statusTo === "allies"` and `actualStatus === "neutral"`).
- * - `HOSTILE`: `actualStatus === "enemies"` OR (`actualStatus === "neutral"`,
- *   `statusTo !== "allies"`, and matched by ID or alias in `attack:`).
+ * - `PROTECTED`:
+ *   - Pending alliance offer from us (`statusTo === "allies"`), even while
+ *     `actualStatus === "enemies"` (hopeful ally ceasefire — Issue #93: suspend
+ *     all offensive attacks while remaining defensive against incoming waves).
+ *   - Active `truce:` directive (`untilTick === null` or `tick < untilTick`),
+ *     even while `actualStatus === "enemies"` or matched in `attack:`.
+ *   - `actualStatus === "neutral"` when not in `attack:`.
+ * - `HOSTILE`: `actualStatus === "enemies"` (when neither `statusTo === "allies"`
+ *   nor an active `truce:` applies) OR (`actualStatus === "neutral"`,
+ *   `statusTo !== "allies"`, no active `truce:`, and matched in `attack:`).
  */
 export function buildDiplomaticPolicy(params: {
     myPlayerId: string;
     players: { _id: any; alias: string; diplomacy?: any[] }[];
     diplomaticStatuses?: DiplomaticStatus<string>[] | null;
     attackList?: string[];
+    truceList?: string[];
     neutralBorderPosture?: NeutralBorderPosture;
     tick: number;
     onAlert?: (alert: LiveAlert) => void;
@@ -79,6 +88,23 @@ export function buildDiplomaticPolicy(params: {
         }
     }
 
+    const truceScheduleByKey = new Map<string, number | null>();
+    for (const raw of params.truceList ?? []) {
+        const spec = parseAttackTargetSpec(raw);
+        if (!spec) continue;
+        const key = spec.target.toLowerCase();
+        if (!truceScheduleByKey.has(key)) {
+            truceScheduleByKey.set(key, spec.startTick);
+        } else {
+            const prev = truceScheduleByKey.get(key)!;
+            if (prev === null || spec.startTick === null) {
+                truceScheduleByKey.set(key, null);
+            } else {
+                truceScheduleByKey.set(key, Math.max(prev, spec.startTick));
+            }
+        }
+    }
+
     const entries = new Map<string, DiplomaticPlayerEntry>();
     const tiersBySeatIndex: DiplomaticTier[] = [];
 
@@ -96,6 +122,7 @@ export function buildDiplomaticPolicy(params: {
                 tier: "ALLIED",
                 covertAttack: false,
                 attackStartTick: null,
+                truceUntilTick: null,
             });
             tiersBySeatIndex.push("ALLIED");
             continue;
@@ -137,9 +164,29 @@ export function buildDiplomaticPolicy(params: {
             scheduledStartTick = attackScheduleByKey.get(aliasKey)!;
         }
 
+        const truceByPid = truceScheduleByKey.has(pidKey);
+        const truceByAlias = truceScheduleByKey.has(aliasKey);
+        const matchedInTruce = truceByPid || truceByAlias;
+        let configuredTruceUntil: number | null = null;
+        if (truceByPid && truceByAlias) {
+            const t1 = truceScheduleByKey.get(pidKey)!;
+            const t2 = truceScheduleByKey.get(aliasKey)!;
+            configuredTruceUntil =
+                t1 === null || t2 === null ? null : Math.max(t1, t2);
+        } else if (truceByPid) {
+            configuredTruceUntil = truceScheduleByKey.get(pidKey)!;
+        } else if (truceByAlias) {
+            configuredTruceUntil = truceScheduleByKey.get(aliasKey)!;
+        }
+        const truceActive =
+            matchedInTruce &&
+            (configuredTruceUntil === null ||
+                params.tick < configuredTruceUntil);
+
         let tier: DiplomaticTier;
         let covertAttack = false;
         let attackStartTick: number | null = null;
+        let truceUntilTick: number | null = null;
 
         if (actualStatus === "allies") {
             tier = "ALLIED";
@@ -153,11 +200,32 @@ export function buildDiplomaticPolicy(params: {
                     details: { playerId: pid, alias },
                 });
             }
+        } else if (statusTo === "allies") {
+            // Pending alliance offer from us (even while actualStatus === "enemies"):
+            // suspend all offensive attacks while remaining defensive (Issue #93).
+            tier = "PROTECTED";
+            if (matchedInAttack) {
+                params.onAlert?.({
+                    timestamp: new Date().toISOString(),
+                    tick: params.tick,
+                    severity: "warn",
+                    code: "ALLY_IN_ATTACK_IGNORED",
+                    message: `Ignored private 'attack' override for hopeful ally '${alias}' (alliance offer pending). Cancel the alliance offer in the GUI first if you intend war.`,
+                    details: {
+                        playerId: pid,
+                        alias,
+                        statusTo,
+                        statusFrom,
+                        actualStatus,
+                    },
+                });
+            }
+        } else if (truceActive) {
+            // Active Notes `truce:` directive suspends attacks despite war/attack: (Issue #93).
+            tier = "PROTECTED";
+            truceUntilTick = configuredTruceUntil;
         } else if (actualStatus === "enemies") {
             tier = "HOSTILE";
-        } else if (statusTo === "allies") {
-            // Pending alliance offer from us: strictly PROTECTED.
-            tier = "PROTECTED";
         } else if (matchedInAttack) {
             tier = "HOSTILE";
             covertAttack = true;
@@ -175,6 +243,7 @@ export function buildDiplomaticPolicy(params: {
             tier,
             covertAttack,
             attackStartTick,
+            truceUntilTick,
         });
         tiersBySeatIndex.push(tier);
     }
@@ -207,7 +276,7 @@ export function buildDiplomaticPolicy(params: {
             getAttackStartTick,
             neutralBorderPosture,
             alliedBorderPosture: "open",
-            allowAlliedStarTransit: false,
+            allowAlliedStarTransit: true,
             allowContestedNeutralClaims: false,
         }),
     };
@@ -217,12 +286,15 @@ export function buildDiplomaticPolicy(params: {
  * Invariant 2 — Mid-Flight & Delayed-Launch Peace / Alliance Handler:
  * - Orbiting carriers with waypoints targeting `ALLIED` or `PROTECTED` stars
  *   (such as `delayTicks > 0` staged ToT invasions) immediately clear waypoints.
- * - In-flight carriers whose first hop heads to an `ALLIED` or `PROTECTED` star
- *   cannot alter `waypoints[0]` in Solaris (`saveWaypoints.ts:85-105`), so we:
+ * - Intermediate `action: "nothing"` transit hops through `ALLIED` stars on a
+ *   route terminating at an own or hostile star are permitted (allied transit).
+ * - In-flight carriers whose first hop heads to a forbidden `ALLIED` or
+ *   `PROTECTED` star cannot alter `waypoints[0]` in Solaris (`saveWaypoints.ts:85-105`),
+ *   so we:
  *     1. Truncate any `waypoints[1..]` / `looped` continuation, and
  *     2. Emit an `UNRECALLABLE_FLEET` urgent alert with carrier, ships, target, ETA.
  * - In-flight carriers whose `waypoints[0]` is safe but a later queued hop `k >= 1`
- *   targets an `ALLIED` or `PROTECTED` star truncate `waypoints` to `0..k-1`.
+ *   targets a forbidden `ALLIED` or `PROTECTED` star truncate `waypoints` to `0..k-1`.
  */
 export function buildPeaceCancellationActions(params: {
     game: any;
@@ -262,6 +334,19 @@ export function buildPeaceCancellationActions(params: {
         };
     };
 
+    const isAllowedAlliedTransitHop = (
+        waypoints: any[],
+        idx: number,
+        chk: { forbidden: boolean; tier: DiplomaticTier | null },
+    ): boolean => {
+        if (chk.tier !== "ALLIED") return false;
+        if (idx >= waypoints.length - 1) return false;
+        const act = waypoints[idx]?.action ?? "nothing";
+        if (act !== "nothing") return false;
+        const lastDest = waypoints[waypoints.length - 1].destination.toString();
+        return !isForbiddenTargetStar(lastDest).forbidden;
+    };
+
     const actions: LiveAction[] = [];
 
     for (const c of game.galaxy.carriers ?? []) {
@@ -272,9 +357,10 @@ export function buildPeaceCancellationActions(params: {
         if (!c.waypoints?.length) continue;
 
         if (c.orbiting != null) {
-            const badHop = c.waypoints.find((wp: any) => {
+            const badHop = c.waypoints.find((wp: any, idx: number) => {
                 const chk = isForbiddenTargetStar(wp.destination.toString());
-                return chk.forbidden;
+                if (!chk.forbidden) return false;
+                return !isAllowedAlliedTransitHop(c.waypoints, idx, chk);
             });
             if (badHop) {
                 const chk = isForbiddenTargetStar(
@@ -322,7 +408,10 @@ export function buildPeaceCancellationActions(params: {
         // Carrier is mid-flight (`c.orbiting == null`)
         const wp0 = c.waypoints[0];
         const firstChk = isForbiddenTargetStar(wp0.destination.toString());
-        if (firstChk.forbidden) {
+        if (
+            firstChk.forbidden &&
+            !isAllowedAlliedTransitHop(c.waypoints, 0, firstChk)
+        ) {
             const targetAlias =
                 (firstChk.ownerId &&
                     policy.entriesByPlayerId.get(firstChk.ownerId)?.alias) ??
@@ -379,12 +468,15 @@ export function buildPeaceCancellationActions(params: {
             continue;
         }
 
-        // First hop is safe; check if any subsequent queued hop hits ALLIED / PROTECTED.
+        // First hop is safe; check if any subsequent queued hop hits a forbidden star.
         let cutAt = -1;
         for (let i = 1; i < c.waypoints.length; i++) {
+            const hopChk = isForbiddenTargetStar(
+                c.waypoints[i].destination.toString(),
+            );
             if (
-                isForbiddenTargetStar(c.waypoints[i].destination.toString())
-                    .forbidden
+                hopChk.forbidden &&
+                !isAllowedAlliedTransitHop(c.waypoints, i, hopChk)
             ) {
                 cutAt = i;
                 break;

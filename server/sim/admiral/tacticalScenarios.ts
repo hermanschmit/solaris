@@ -2085,10 +2085,10 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
         category: "diplomacy-logistics",
         title: "Routes carrier through N=2 allied stars when allied path saves ticks over own-stars detour",
         description:
-            "Hyperspace 1 (range 125). StarOrigin (0,0, 50 ships) must reinforce StarDest (135,0, garrisonTarget=40). " +
-            "Direct jump is out of HS1 range. Allied path via Ally1 (45,0) -> Ally2 (90,0) takes 9 ticks (3+3+3); " +
-            "own-stars detour via OwnDetour1 (45,90) -> OwnDetour2 (90,90) takes 17 ticks (7+3+7). " +
-            "With formal alliance and allowAlliedStarTransit=true, carrier must use Ally1->Ally2 and arrive by Tick 10.",
+            "Hyperspace 1 (range 125). StarOrigin (0,0, 50 ships) must reinforce StarDest (225,0, garrisonTarget=40). " +
+            "Every 2-hop shortcut exceeds HS1 range (>=150 > 125). Allied path via Ally1 (75,0) -> Ally2 (150,0) takes " +
+            "15 ticks (5+5+5); own-stars detour via OwnDetour1 (75,90) -> OwnDetour2 (150,90) takes 21 ticks (8+5+8). " +
+            "With formal alliance and allowAlliedStarTransit=true, carrier must use Ally1->Ally2 and arrive by Tick 16.",
         setup: (speed) => ({
             seed: 217,
             players: {
@@ -2104,20 +2104,20 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
                 {
                     key: "OwnDetour1",
                     owner: 0,
-                    x: speed * 3,
+                    x: speed * 5,
                     y: speed * 6,
                     ships: 0,
                 },
                 {
                     key: "OwnDetour2",
                     owner: 0,
-                    x: speed * 6,
+                    x: speed * 10,
                     y: speed * 6,
                     ships: 0,
                 },
-                { key: "Ally1", owner: 1, x: speed * 3, y: 0, ships: 5 },
-                { key: "Ally2", owner: 1, x: speed * 6, y: 0, ships: 5 },
-                { key: "StarDest", owner: 0, x: speed * 9, y: 0, ships: 0 },
+                { key: "Ally1", owner: 1, x: speed * 5, y: 0, ships: 5 },
+                { key: "Ally2", owner: 1, x: speed * 10, y: 0, ships: 5 },
+                { key: "StarDest", owner: 0, x: speed * 15, y: 0, ships: 0 },
             ],
             carriers: [
                 {
@@ -2128,7 +2128,7 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
                 },
             ],
             opponentMode: "scripted",
-            ticks: 10,
+            ticks: 16,
             decision0: (ctx) => {
                 const garrison = new Array(ctx.game.galaxy.stars.length).fill(
                     0,
@@ -2169,7 +2169,7 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
             return {
                 passed,
                 summary: passed
-                    ? `Routed through Ally1->Ally2 and reinforced StarDest to ${destShips} ships in <=10 ticks`
+                    ? `Routed through Ally1->Ally2 and reinforced StarDest to ${destShips} ships in <=16 ticks`
                     : `Failed: StarDest ships=${destShips} (want >=30), routed=[${Array.from(ctx.p0RoutedStars).join(", ")}]`,
                 details: {
                     destShips,
@@ -2189,11 +2189,11 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
         category: "diplomacy-logistics",
         title: "Prefers own-stars path over allied path when own path takes the same or fewer ticks",
         description:
-            "Hyperspace 1 (range 125). StarOrigin (0,0, 50 ships) must reinforce StarDest (135,0, garrisonTarget=40). " +
-            "Allied path Ally1 (45,-30) -> Ally2 (90,-30) and own-stars path OwnMid1 (45,30) -> OwnMid2 (90,30) " +
-            "both take exactly 11 ticks (4+3+4). Ally1/Ally2 are placed BEFORE OwnMid1/OwnMid2 in the star array " +
-            "so index order does not accidentally favor own stars. Carrier must arrive by Tick 12 via OwnMid1->OwnMid2 " +
-            "and NOT transit Ally1/Ally2.",
+            "Hyperspace 1 (range 125). StarOrigin (0,0, 50 ships) must reinforce StarDest (225,0, garrisonTarget=40). " +
+            "Every 2-hop shortcut exceeds HS1 range (>=156 > 125). Allied path Ally1 (75,-45) -> Ally2 (150,-45) and " +
+            "own-stars path OwnMid1 (75,45) -> OwnMid2 (150,45) both take exactly 17 ticks (6+5+6). Ally1/Ally2 are " +
+            "placed BEFORE OwnMid1/OwnMid2 in the star array so index order does not accidentally favor own stars. " +
+            "Carrier must arrive by Tick 18 via OwnMid1->OwnMid2 and NOT transit Ally1/Ally2.",
         setup: (speed) => ({
             seed: 218,
             players: {
@@ -2210,32 +2210,32 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
                 {
                     key: "Ally1",
                     owner: 1,
-                    x: speed * 3,
-                    y: -speed * 2,
+                    x: speed * 5,
+                    y: -speed * 3,
                     ships: 5,
                 },
                 {
                     key: "Ally2",
                     owner: 1,
-                    x: speed * 6,
-                    y: -speed * 2,
+                    x: speed * 10,
+                    y: -speed * 3,
                     ships: 5,
                 },
                 {
                     key: "OwnMid1",
                     owner: 0,
-                    x: speed * 3,
-                    y: speed * 2,
+                    x: speed * 5,
+                    y: speed * 3,
                     ships: 0,
                 },
                 {
                     key: "OwnMid2",
                     owner: 0,
-                    x: speed * 6,
-                    y: speed * 2,
+                    x: speed * 10,
+                    y: speed * 3,
                     ships: 0,
                 },
-                { key: "StarDest", owner: 0, x: speed * 9, y: 0, ships: 0 },
+                { key: "StarDest", owner: 0, x: speed * 15, y: 0, ships: 0 },
             ],
             carriers: [
                 {
@@ -2246,7 +2246,7 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
                 },
             ],
             opponentMode: "scripted",
-            ticks: 12,
+            ticks: 18,
             decision0: (ctx) => {
                 const garrison = new Array(ctx.game.galaxy.stars.length).fill(
                     0,

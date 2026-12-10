@@ -2483,4 +2483,562 @@ describe("Live Diplomatic Admiral stack", () => {
             }
         });
     });
+
+    describe("Issue #93: Hopeful ally ceasefire and truce Notes directive", () => {
+        it("treats hopeful ally (statusTo='allies', actualStatus='enemies') as PROTECTED and cancels staged attacks", () => {
+            const alerts: LiveAlert[] = [];
+            const players = [
+                { _id: "p0", alias: "Alpha" },
+                { _id: "p1", alias: "HopefulBuddy" },
+            ];
+            const statuses: any[] = [
+                {
+                    playerIdFrom: "p0",
+                    playerIdTo: "p1",
+                    playerFromAlias: "Alpha",
+                    playerToAlias: "HopefulBuddy",
+                    statusFrom: "enemies",
+                    statusTo: "allies",
+                    actualStatus: "enemies",
+                },
+            ];
+
+            const policy = buildDiplomaticPolicy({
+                myPlayerId: "p0",
+                players,
+                diplomaticStatuses: statuses,
+                attackList: ["HopefulBuddy"],
+                tick: 40,
+                onAlert: (a) => alerts.push(a),
+            });
+
+            expect(policy.getTier("p1")).toBe("PROTECTED");
+            expect(policy.isProtected("p1")).toBeTrue();
+            expect(policy.isHostile("p1")).toBeFalse();
+            expect(
+                alerts.some((a) => a.code === "ALLY_IN_ATTACK_IGNORED"),
+            ).toBeTrue();
+
+            const game = {
+                galaxy: {
+                    stars: [
+                        { _id: "s0", name: "Home", ownedByPlayerId: "p0" },
+                        { _id: "s1", name: "BuddyStar", ownedByPlayerId: "p1" },
+                    ],
+                    carriers: [
+                        {
+                            _id: "c1",
+                            name: "Staged",
+                            ownedByPlayerId: "p0",
+                            orbiting: "s0",
+                            ships: 40,
+                            isGift: false,
+                            waypointsLooped: false,
+                            waypoints: [
+                                {
+                                    source: "s0",
+                                    destination: "s1",
+                                    action: "nothing",
+                                    actionShips: 0,
+                                    delayTicks: 2,
+                                },
+                            ],
+                        },
+                    ],
+                },
+            };
+            const cancelActions = buildPeaceCancellationActions({
+                game,
+                policy,
+                tick: 40,
+                mutateShadow: true,
+            });
+            expect(cancelActions.length).toBe(1);
+            expect(cancelActions[0].type).toBe("SaveWaypoints");
+            if (cancelActions[0].type === "SaveWaypoints") {
+                expect(cancelActions[0].waypoints.length).toBe(0);
+            }
+        });
+
+        it("parses Notes truce: directive (indefinite and timed) and suspends war attacks until expiry", () => {
+            const parsed = parseNotesDirectives(
+                [
+                    "# === AI ===",
+                    "mode: autonomous",
+                    "truce: [IndefFoe, (TimedFoe, 120), LegacyFoe@80]",
+                    "# === END AI ===",
+                ].join("\n"),
+            );
+            expect(parsed.ok).toBeTrue();
+            expect(parsed.directives.truce).toEqual([
+                "IndefFoe",
+                "TimedFoe@120",
+                "LegacyFoe@80",
+            ]);
+
+            const players = [
+                { _id: "p0", alias: "Alpha" },
+                { _id: "p1", alias: "IndefFoe" },
+                { _id: "p2", alias: "TimedFoe" },
+            ];
+            const warStatuses: any[] = [
+                {
+                    playerIdFrom: "p0",
+                    playerIdTo: "p1",
+                    statusFrom: "enemies",
+                    statusTo: "enemies",
+                    actualStatus: "enemies",
+                },
+                {
+                    playerIdFrom: "p0",
+                    playerIdTo: "p2",
+                    statusFrom: "enemies",
+                    statusTo: "enemies",
+                    actualStatus: "enemies",
+                },
+            ];
+
+            // Tick 100: both truces active -> PROTECTED
+            const policyBefore = buildDiplomaticPolicy({
+                myPlayerId: "p0",
+                players,
+                diplomaticStatuses: warStatuses,
+                truceList: parsed.directives.truce,
+                tick: 100,
+            });
+            expect(policyBefore.getTier("p1")).toBe("PROTECTED");
+            expect(policyBefore.getTier("p2")).toBe("PROTECTED");
+            expect(
+                policyBefore.entriesByPlayerId.get("p2")?.truceUntilTick,
+            ).toBe(120);
+
+            // Tick 120: TimedFoe truce expired -> HOSTILE; IndefFoe still PROTECTED
+            const policyAtExpiry = buildDiplomaticPolicy({
+                myPlayerId: "p0",
+                players,
+                diplomaticStatuses: warStatuses,
+                truceList: parsed.directives.truce,
+                tick: 120,
+            });
+            expect(policyAtExpiry.getTier("p1")).toBe("PROTECTED");
+            expect(policyAtExpiry.getTier("p2")).toBe("HOSTILE");
+
+            // Invalid truce syntax surfaces warning and triggers fallback
+            const bad = parseNotesDirectives(
+                [
+                    "# === AI ===",
+                    "truce: [(BadFoe, notanumber)]",
+                    "# === END AI ===",
+                ].join("\n"),
+                parsed.directives,
+            );
+            expect(bad.ok).toBeFalse();
+            expect(bad.fallbackUsed).toBeTrue();
+            expect(bad.directives.truce).toEqual(parsed.directives.truce);
+        });
+    });
+
+    describe("Issue #96: Reclaiming idle carriers parked at allied stars", () => {
+        const makeAlliedParkedSetup = async (opts?: {
+            allyUnderAttack?: boolean;
+            isGift?: boolean;
+        }) => {
+            const { engine, executor } = createShadowEngine();
+            engine.seed(9601);
+            const game = await engine.createGame(
+                engine.loadSettings("standard"),
+            );
+            const p0 = game.galaxy.players[0];
+            const p1 = game.galaxy.players[1];
+            const p2 = game.galaxy.players[2];
+            p0.research.hyperspace.level = 10;
+            p0.research.scanning.level = 10;
+            p0.credits = 500;
+            p0.diplomacy = [{ playerId: p1._id, status: "allies" } as any];
+            p1.diplomacy = [{ playerId: p0._id, status: "allies" } as any];
+
+            const speed = game.settings.specialGalaxy.carrierSpeed as number;
+            const s0 = game.galaxy.stars[0];
+            const s1 = game.galaxy.stars[1];
+            const s2 = game.galaxy.stars[2];
+            s0.ownedByPlayerId = p0._id;
+            s0.location = { x: 0, y: 0 };
+            s0.ships = 10;
+            s0.shipsActual = 10;
+            s1.ownedByPlayerId = p1._id;
+            s1.location = { x: speed * 2, y: 0 };
+            s1.ships = 20;
+            s1.shipsActual = 20;
+            s2.ownedByPlayerId = p2._id;
+            s2.location = { x: speed * 5, y: 0 };
+            s2.ships = 10;
+            s2.shipsActual = 10;
+
+            for (let i = 3; i < game.galaxy.stars.length; i++) {
+                game.galaxy.stars[i].ownedByPlayerId = null;
+                game.galaxy.stars[i].ships = 0;
+                game.galaxy.stars[i].shipsActual = 0;
+                game.galaxy.stars[i].location = {
+                    x: 10000 + i * 50,
+                    y: 10000,
+                };
+            }
+
+            const strandedId = new mongoose.Types.ObjectId();
+            game.galaxy.carriers = [
+                {
+                    _id: strandedId,
+                    ownedByPlayerId: p0._id,
+                    orbiting: s1._id,
+                    location: { ...s1.location },
+                    name: "Stranded I",
+                    ships: 30,
+                    waypoints: [],
+                    waypointsLooped: false,
+                    isGift: Boolean(opts?.isGift),
+                    isScuttled: false,
+                    specialistId: null,
+                    specialistExpireTick: null,
+                    specialist: null,
+                } as any,
+            ];
+
+            if (opts?.allyUnderAttack) {
+                game.galaxy.carriers.push({
+                    _id: new mongoose.Types.ObjectId(),
+                    ownedByPlayerId: p2._id,
+                    orbiting: null,
+                    location: { x: speed * 3.5, y: 0 },
+                    name: "Enemy Raider",
+                    ships: 40,
+                    waypoints: [
+                        {
+                            _id: new mongoose.Types.ObjectId(),
+                            source: s2._id,
+                            destination: s1._id,
+                            action: "nothing",
+                            actionShips: 0,
+                            delayTicks: 0,
+                        },
+                    ],
+                    waypointsLooped: false,
+                    isGift: false,
+                    isScuttled: false,
+                    specialistId: null,
+                    specialistExpireTick: null,
+                    specialist: null,
+                } as any);
+            }
+
+            const diplomacy = buildDiplomaticPolicy({
+                myPlayerId: p0._id.toString(),
+                players: game.galaxy.players,
+                tick: game.state.tick,
+            });
+            const seatMemory = new SeatMemory(game.galaxy.stars.length);
+            seatMemory.update(engine, game, p0);
+            const view = seatMemory.view!;
+            const garrison = new Array(game.galaxy.stars.length).fill(0);
+            garrison[0] = 40;
+            const decision = {
+                attackDesire: new Array(game.galaxy.stars.length).fill(0),
+                garrisonTarget: garrison,
+                autoCarrierSpecialist: false,
+            };
+            return {
+                engine,
+                executor,
+                game,
+                p0,
+                s0,
+                s1,
+                strandedId: strandedId.toString(),
+                diplomacy,
+                seatMemory,
+                view,
+                decision,
+            };
+        };
+
+        it("emits SaveWaypoints to reclaim an unpinned idle carrier parked at a peaceful allied star", async () => {
+            const setup = await makeAlliedParkedSetup();
+            const out = await recordShadowTickActions({
+                engine: setup.engine,
+                executor: setup.executor,
+                shadowGame: setup.game,
+                mySeatIndex: 0,
+                seatMemory: setup.seatMemory,
+                view: setup.view,
+                decision: setup.decision,
+                researchActions: [],
+                diplomacy: setup.diplomacy,
+                pinnedCarrierIds: new Set(),
+                cashReserveCredits: 0,
+                scheduledActionCredits: 0,
+            });
+
+            const wpAct = out.actions.find(
+                (a) =>
+                    a.type === "SaveWaypoints" &&
+                    a.carrierId === setup.strandedId,
+            );
+            expect(wpAct).toBeDefined();
+            if (wpAct && wpAct.type === "SaveWaypoints") {
+                expect(wpAct.waypoints.length).toBe(1);
+                expect(wpAct.waypoints[0].source).toBe(setup.s1._id.toString());
+                expect(wpAct.waypoints[0].destination).toBe(
+                    setup.s0._id.toString(),
+                );
+                expect(wpAct.waypoints[0].action).toBe("dropAll");
+            }
+        });
+
+        it("does NOT reclaim a carrier parked at an allied star while human-pinned, gifted, or defending against an incoming attack", async () => {
+            // 1. Pinned by human -> untouched
+            const pinnedSetup = await makeAlliedParkedSetup();
+            const pinnedOut = await recordShadowTickActions({
+                engine: pinnedSetup.engine,
+                executor: pinnedSetup.executor,
+                shadowGame: pinnedSetup.game,
+                mySeatIndex: 0,
+                seatMemory: pinnedSetup.seatMemory,
+                view: pinnedSetup.view,
+                decision: pinnedSetup.decision,
+                researchActions: [],
+                diplomacy: pinnedSetup.diplomacy,
+                pinnedCarrierIds: new Set([pinnedSetup.strandedId]),
+                cashReserveCredits: 0,
+                scheduledActionCredits: 0,
+            });
+            expect(
+                pinnedOut.actions.some(
+                    (a) =>
+                        a.type === "SaveWaypoints" &&
+                        a.carrierId === pinnedSetup.strandedId,
+                ),
+            ).toBeFalse();
+
+            // 2. Allied star actively under enemy attack -> stay and defend
+            const defendSetup = await makeAlliedParkedSetup({
+                allyUnderAttack: true,
+            });
+            const defendOut = await recordShadowTickActions({
+                engine: defendSetup.engine,
+                executor: defendSetup.executor,
+                shadowGame: defendSetup.game,
+                mySeatIndex: 0,
+                seatMemory: defendSetup.seatMemory,
+                view: defendSetup.view,
+                decision: defendSetup.decision,
+                researchActions: [],
+                diplomacy: defendSetup.diplomacy,
+                pinnedCarrierIds: new Set(),
+                cashReserveCredits: 0,
+                scheduledActionCredits: 0,
+            });
+            expect(
+                defendOut.actions.some(
+                    (a) =>
+                        a.type === "SaveWaypoints" &&
+                        a.carrierId === defendSetup.strandedId,
+                ),
+            ).toBeFalse();
+
+            // 3. Gift carrier -> untouched
+            const giftSetup = await makeAlliedParkedSetup({ isGift: true });
+            const giftOut = await recordShadowTickActions({
+                engine: giftSetup.engine,
+                executor: giftSetup.executor,
+                shadowGame: giftSetup.game,
+                mySeatIndex: 0,
+                seatMemory: giftSetup.seatMemory,
+                view: giftSetup.view,
+                decision: giftSetup.decision,
+                researchActions: [],
+                diplomacy: giftSetup.diplomacy,
+                pinnedCarrierIds: new Set(),
+                cashReserveCredits: 0,
+                scheduledActionCredits: 0,
+            });
+            expect(
+                giftOut.actions.some(
+                    (a) =>
+                        a.type === "SaveWaypoints" &&
+                        a.carrierId === giftSetup.strandedId,
+                ),
+            ).toBeFalse();
+        });
+    });
+
+    describe("Allied-star transit routing in live diplomacy", () => {
+        it("enables allowAlliedStarTransit and preserves multi-hop allied transit while still cancelling terminal allied attacks and protected hops", () => {
+            const alerts: LiveAlert[] = [];
+            const players = [
+                { _id: "p0", alias: "Alpha" },
+                { _id: "p1", alias: "FormalAlly" },
+                { _id: "p2", alias: "NeutralFoe" },
+            ];
+            const statuses: any[] = [
+                {
+                    playerIdFrom: "p0",
+                    playerIdTo: "p1",
+                    statusFrom: "allies",
+                    statusTo: "allies",
+                    actualStatus: "allies",
+                },
+                {
+                    playerIdFrom: "p0",
+                    playerIdTo: "p2",
+                    statusFrom: "neutral",
+                    statusTo: "neutral",
+                    actualStatus: "neutral",
+                },
+            ];
+            const policy = buildDiplomaticPolicy({
+                myPlayerId: "p0",
+                players,
+                diplomaticStatuses: statuses,
+                tick: 25,
+            });
+            expect(policy.toExecutorHooks().allowAlliedStarTransit).toBeTrue();
+
+            const game = {
+                galaxy: {
+                    stars: [
+                        { _id: "s0", name: "OwnOrigin", ownedByPlayerId: "p0" },
+                        { _id: "s1", name: "Ally1", ownedByPlayerId: "p1" },
+                        { _id: "s2", name: "Ally2", ownedByPlayerId: "p1" },
+                        { _id: "s3", name: "OwnDest", ownedByPlayerId: "p0" },
+                        { _id: "s4", name: "NeutStar", ownedByPlayerId: "p2" },
+                    ],
+                    carriers: [
+                        // 1. Orbiting allied transit to own star -> ALLOWED
+                        {
+                            _id: "c_transit_orbit",
+                            name: "TransitOrbit",
+                            ownedByPlayerId: "p0",
+                            orbiting: "s0",
+                            ships: 40,
+                            isGift: false,
+                            waypointsLooped: false,
+                            waypoints: [
+                                {
+                                    source: "s0",
+                                    destination: "s1",
+                                    action: "nothing",
+                                    actionShips: 0,
+                                    delayTicks: 0,
+                                },
+                                {
+                                    source: "s1",
+                                    destination: "s2",
+                                    action: "nothing",
+                                    actionShips: 0,
+                                    delayTicks: 0,
+                                },
+                                {
+                                    source: "s2",
+                                    destination: "s3",
+                                    action: "dropAll",
+                                    actionShips: 0,
+                                    delayTicks: 0,
+                                },
+                            ],
+                        },
+                        // 2. Mid-flight allied transit to own star -> ALLOWED (no UNRECALLABLE_FLEET)
+                        {
+                            _id: "c_transit_flight",
+                            name: "TransitFlight",
+                            ownedByPlayerId: "p0",
+                            orbiting: null,
+                            ships: 40,
+                            isGift: false,
+                            waypointsLooped: false,
+                            waypoints: [
+                                {
+                                    source: "s0",
+                                    destination: "s1",
+                                    action: "nothing",
+                                    actionShips: 0,
+                                    delayTicks: 0,
+                                },
+                                {
+                                    source: "s1",
+                                    destination: "s3",
+                                    action: "dropAll",
+                                    actionShips: 0,
+                                    delayTicks: 0,
+                                },
+                            ],
+                        },
+                        // 3. Orbiting attack terminating at allied star -> STILL CANCELLED
+                        {
+                            _id: "c_ally_terminal",
+                            name: "AllyAttack",
+                            ownedByPlayerId: "p0",
+                            orbiting: "s0",
+                            ships: 40,
+                            isGift: false,
+                            waypointsLooped: false,
+                            waypoints: [
+                                {
+                                    source: "s0",
+                                    destination: "s1",
+                                    action: "nothing",
+                                    actionShips: 0,
+                                    delayTicks: 1,
+                                },
+                            ],
+                        },
+                        // 4. Orbiting route through ally into PROTECTED star -> STILL CANCELLED
+                        {
+                            _id: "c_prot_terminal",
+                            name: "ProtAttack",
+                            ownedByPlayerId: "p0",
+                            orbiting: "s0",
+                            ships: 40,
+                            isGift: false,
+                            waypointsLooped: false,
+                            waypoints: [
+                                {
+                                    source: "s0",
+                                    destination: "s1",
+                                    action: "nothing",
+                                    actionShips: 0,
+                                    delayTicks: 0,
+                                },
+                                {
+                                    source: "s1",
+                                    destination: "s4",
+                                    action: "nothing",
+                                    actionShips: 0,
+                                    delayTicks: 0,
+                                },
+                            ],
+                        },
+                    ],
+                },
+            };
+
+            const actions = buildPeaceCancellationActions({
+                game,
+                policy,
+                tick: 25,
+                onAlert: (a) => alerts.push(a),
+                mutateShadow: true,
+            });
+
+            const cancelledIds = actions
+                .filter((a) => a.type === "SaveWaypoints")
+                .map((a) => (a as any).carrierId)
+                .sort();
+            expect(cancelledIds).toEqual([
+                "c_ally_terminal",
+                "c_prot_terminal",
+            ]);
+            expect(
+                alerts.some((a) => a.code === "UNRECALLABLE_FLEET"),
+            ).toBeFalse();
+        });
+    });
 });
