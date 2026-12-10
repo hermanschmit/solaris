@@ -3488,6 +3488,500 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
             };
         },
     },
+
+    // ------------------------------------------------------------------------
+    // 22a. War Machine dying star: do NOT waste credits on upgrades before death
+    // ------------------------------------------------------------------------
+    {
+        id: "war-machine-dying-no-upgrades",
+        category: "abandonment-bleed",
+        title: "Does NOT waste credits upgrading a dying War Machine star before it wipes infrastructure",
+        description:
+            "DyingWarMachine has a War Machine (specialistId=7, -1 natural resource/tick) and only 6 natural " +
+            "resources left (dies at end of Tick 6, long before a 20-tick production cycle pays back any " +
+            "upgrade, wiping all E/I/S infrastructure and Warp Gate to 0). With 1500 credits on Tick 1 and " +
+            "HealthyStar nearby, Admiral must NOT waste credits upgrading DyingWarMachine (despite its 2.2x " +
+            "War Machine industry boost) and should invest on HealthyStar instead.",
+        setup: (speed) => ({
+            seed: 232,
+            tick: 1,
+            players: {
+                0: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    scanning: 10,
+                    manufacturing: 4,
+                    terraforming: 5,
+                    credits: 1500,
+                    creditsSpecialists: 0,
+                },
+                1: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    scanning: 10,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                {
+                    key: "DyingWarMachine",
+                    owner: 0,
+                    x: 0,
+                    y: 0,
+                    ships: 20,
+                    specialistId: 7, // War Machine (-1 nat resource/tick, dies end of Tick 6)
+                    naturalResources: { economy: 6, industry: 6, science: 6 },
+                    infrastructure: { economy: 2, industry: 2, science: 1 },
+                },
+                {
+                    key: "HealthyStar",
+                    owner: 0,
+                    x: speed * 2,
+                    y: 0,
+                    ships: 10,
+                    naturalResources: {
+                        economy: 12,
+                        industry: 12,
+                        science: 12,
+                    },
+                    infrastructure: { economy: 2, industry: 2, science: 1 },
+                },
+                {
+                    key: "EnemyFar",
+                    owner: 1,
+                    x: -speed * 15,
+                    y: 0,
+                    ships: 10,
+                },
+            ],
+            carriers: [],
+            opponentMode: "scripted",
+            // Run 2 ticks so DyingWarMachine is still alive at evaluation time
+            // (allowing direct inspection of wasted Tick-1 upgrades before Tick-6 wipe).
+            ticks: 2,
+            decision0: (ctx) => {
+                const prio = new Array(ctx.game.galaxy.stars.length).fill(0.01);
+                prio[ctx.starIndex("DyingWarMachine")] = 50;
+                prio[ctx.starIndex("HealthyStar")] = 50;
+                return {
+                    industryPriority: prio,
+                    sciencePriority: prio,
+                    economyPriority: prio,
+                    warpGatePriority: prio,
+                    attackDesire: new Array(ctx.game.galaxy.stars.length).fill(
+                        0,
+                    ),
+                    garrisonTarget: new Array(
+                        ctx.game.galaxy.stars.length,
+                    ).fill(0),
+                    autoCarrierSpecialist: false,
+                };
+            },
+        }),
+        verifyBaseline: async (build) => {
+            const b = await build();
+            await b.env.engine.tick(b.game, 6);
+            const star = b.star("DyingWarMachine");
+            const sds = b.env.engine.container.starDataService;
+            if (!sds.isDeadStar(star)) {
+                throw new Error(
+                    "Baseline failed: DyingWarMachine should be dead after 6 ticks",
+                );
+            }
+            if (
+                star.infrastructure.economy !== 0 ||
+                star.infrastructure.industry !== 0 ||
+                star.infrastructure.science !== 0 ||
+                star.specialistId !== null
+            ) {
+                throw new Error(
+                    "Baseline failed: dead War Machine star should wipe infrastructure and retire specialist",
+                );
+            }
+            if (Math.floor(star.shipsActual ?? star.ships ?? 0) < 20) {
+                throw new Error(
+                    "Baseline failed: ships garrisoned on a dying War Machine star should survive",
+                );
+            }
+        },
+        evaluate: (ctx) => {
+            const dying = ctx.star("DyingWarMachine");
+            const healthy = ctx.star("HealthyStar");
+            const noWastedUpgrades =
+                (dying.infrastructure.economy ?? 0) <= 2 &&
+                (dying.infrastructure.industry ?? 0) <= 2 &&
+                (dying.infrastructure.science ?? 0) <= 1 &&
+                !dying.warpGate;
+            const healthyInfra =
+                (healthy.infrastructure.economy ?? 0) +
+                (healthy.infrastructure.industry ?? 0) +
+                (healthy.infrastructure.science ?? 0);
+            const investedHealthy = healthyInfra > 5;
+            const passed = noWastedUpgrades && investedHealthy;
+            return {
+                passed,
+                summary: passed
+                    ? `Skipped DyingWarMachine upgrades (${dying.infrastructure.economy}/${dying.infrastructure.industry}/${dying.infrastructure.science}) and upgraded HealthyStar (total=${healthyInfra})`
+                    : `Failed: noWastedUpgrades=${noWastedUpgrades} (DyingWarMachine=${dying.infrastructure.economy}/${dying.infrastructure.industry}/${dying.infrastructure.science}, wg=${dying.warpGate}), healthyInfra=${healthyInfra} (want >5)`,
+                details: {
+                    noWastedUpgrades,
+                    dyingInfra: dying.infrastructure,
+                    dyingWarpGate: dying.warpGate,
+                    healthyInfra,
+                },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 22b. War Machine expiry defense cliff (+5 Weapons vanishes before arrival)
+    // ------------------------------------------------------------------------
+    {
+        id: "war-machine-expiry-defense-cliff",
+        category: "defensive-specialist",
+        title: "Forecasts War Machine dying before enemy arrival and reinforces to hold without +5 Weapons",
+        description:
+            "WarMachineStar (25 ships, specialistId=7, nat=2) faces a 45-ship W4 Armada arriving on Tick 3. " +
+            "With +5 Weapons (W10 vs W4) it would hold easily, but the War Machine dies at the end of Tick 2 " +
+            "(leaving W5 vs W4, which loses on Tick 3). Border-guarded StagingStar (30 ships, garrisonTarget=30) " +
+            "is 2 ticks away, so waiting until Tick 3 (after the War Machine dies) is 1 tick too late—defense " +
+            "triage must forecast expiry on Tick 1–2 and launch reinforcements in time.",
+        setup: (speed) => ({
+            seed: 233,
+            tick: 1,
+            players: {
+                0: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    scanning: 10,
+                    credits: 500,
+                    creditsSpecialists: 0,
+                },
+                1: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    scanning: 10,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                {
+                    key: "WarMachineStar",
+                    owner: 0,
+                    x: 0,
+                    y: 0,
+                    ships: 25,
+                    specialistId: 7, // War Machine: dies at end of Tick 2
+                    naturalResources: { economy: 2, industry: 2, science: 2 },
+                    infrastructure: { economy: 0, industry: 0, science: 0 },
+                },
+                {
+                    key: "StagingStar",
+                    owner: 0,
+                    x: speed * 2, // 2 ticks away: must launch on Tick 1 or 2 to arrive by Tick 3
+                    y: 0,
+                    ships: 30,
+                },
+                {
+                    key: "EnemyNeighbor",
+                    owner: 1,
+                    x: speed * 4, // Keeps StagingStar on the border so logistics respects its garrisonTarget
+                    y: 0,
+                    ships: 25,
+                },
+                {
+                    key: "EnemyOrigin",
+                    owner: 1,
+                    x: -speed * 6,
+                    y: 0,
+                    ships: 0,
+                },
+            ],
+            carriers: [
+                {
+                    key: "Armada",
+                    owner: 1,
+                    x: -speed * 2.8, // Arrives Tick 3 (1 tick after War Machine dies at end of Tick 2)
+                    y: 0,
+                    ships: 45,
+                    waypoints: [
+                        {
+                            source: "EnemyOrigin",
+                            destination: "WarMachineStar",
+                            action: "nothing",
+                        },
+                    ],
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 3,
+            decision0: (ctx) => {
+                const garrison = new Array(ctx.game.galaxy.stars.length).fill(
+                    0,
+                );
+                garrison[ctx.starIndex("StagingStar")] = 30;
+                return {
+                    attackDesire: new Array(ctx.game.galaxy.stars.length).fill(
+                        0,
+                    ),
+                    garrisonTarget: garrison,
+                    autoCarrierSpecialist: false,
+                };
+            },
+        }),
+        verifyBaseline: async (build) => {
+            // 1. Without reinforcement, WarMachineStar dies at end of Tick 2 and falls on Tick 3.
+            const b1 = await build();
+            await b1.env.engine.tick(b1.game, 2);
+            const sds = b1.env.engine.container.starDataService;
+            if (
+                !sds.isDeadStar(b1.star("WarMachineStar")) ||
+                b1.star("WarMachineStar").specialistId !== null
+            ) {
+                throw new Error(
+                    "Baseline failed: WarMachineStar should die at end of Tick 2",
+                );
+            }
+            await b1.env.engine.tick(b1.game, 1);
+            if (owns(b1.star("WarMachineStar"), b1.p0)) {
+                throw new Error(
+                    "Baseline failed: WarMachineStar held without War Machine or reinforcement",
+                );
+            }
+
+            // 2. If the War Machine stayed alive (nat=10), the star would hold without reinforcement.
+            const b2 = await build();
+            b2.star("WarMachineStar").naturalResources = {
+                economy: 10,
+                industry: 10,
+                science: 10,
+            };
+            await b2.env.engine.tick(b2.game, 3);
+            if (!owns(b2.star("WarMachineStar"), b2.p0)) {
+                throw new Error(
+                    "Baseline failed: WarMachineStar with active War Machine should hold easily",
+                );
+            }
+
+            // 3. Reinforcing with 25 ships from StagingStar on Tick 1 holds the dead star on Tick 3.
+            const b3 = await build();
+            const staging = b3.star("StagingStar");
+            const target = b3.star("WarMachineStar");
+            const { carrier } =
+                await b3.env.engine.container.starUpgradeService.buildCarrier(
+                    b3.game,
+                    b3.p0,
+                    staging._id,
+                    25,
+                    false,
+                    b3.env.engine.container.statisticsService,
+                );
+            carrier.waypoints.push({
+                _id: new mongoose.Types.ObjectId(),
+                source: staging._id,
+                destination: target._id,
+                action: "dropAll",
+                actionShips: 0,
+                delayTicks: 0,
+            } as any);
+            await b3.env.engine.tick(b3.game, 3);
+            if (!owns(b3.star("WarMachineStar"), b3.p0)) {
+                throw new Error(
+                    "Baseline failed: 25-ship reinforcement from StagingStar should hold WarMachineStar",
+                );
+            }
+        },
+        evaluate: (ctx) => {
+            const star = ctx.star("WarMachineStar");
+            const held = owns(star, ctx.p0);
+            const p0Ships = puzzlePlayerShips(ctx, ctx.p0);
+            const p1Ships = puzzlePlayerShips(ctx, ctx.p1);
+            return {
+                passed: held,
+                summary: held
+                    ? `Forecasted War Machine death and held WarMachineStar (p0Ships=${p0Ships}, p1Ships=${p1Ships})`
+                    : `Failed: WarMachineStar fell after War Machine died (p0Ships=${p0Ships}, p1Ships=${p1Ships})`,
+                details: { held, p0Ships, p1Ships },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 22c. Dead star stranded garrison: dispatch external carrier to retrieve ships
+    // ------------------------------------------------------------------------
+    {
+        id: "dead-star-retrieve-stranded-ships",
+        category: "logistics-holdability",
+        title: "Dispatches external carrier to retrieve ships stranded on a dead star (cannot build carrier there)",
+        description:
+            "DeadStar (nat=0/0/0) holds 40 stranded ships with no orbiting carrier; Solaris forbids building " +
+            "a carrier on a dead star. HubStar (2 ticks away) has an idle carrier Shuttle, and FrontStar " +
+            "(2 ticks from HubStar, bordering EnemyFront) has garrisonTarget=40. Admiral should send Shuttle " +
+            "to collect the stranded fleet off DeadStar and move it to the front.",
+        setup: (speed) => ({
+            seed: 234,
+            tick: 1,
+            players: {
+                0: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    scanning: 10,
+                    credits: 500,
+                    creditsSpecialists: 0,
+                },
+                1: {
+                    weapons: 4,
+                    hyperspace: 6,
+                    scanning: 10,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                {
+                    key: "DeadStar",
+                    owner: 0,
+                    x: -speed * 2,
+                    y: 0,
+                    ships: 40,
+                    naturalResources: { economy: 0, industry: 0, science: 0 },
+                    infrastructure: { economy: 0, industry: 0, science: 0 },
+                },
+                {
+                    key: "HubStar",
+                    owner: 0,
+                    x: 0,
+                    y: 0,
+                    ships: 5,
+                    naturalResources: {
+                        economy: 25,
+                        industry: 25,
+                        science: 25,
+                    },
+                },
+                {
+                    key: "FrontStar",
+                    owner: 0,
+                    x: speed * 2,
+                    y: 0,
+                    ships: 5,
+                    naturalResources: {
+                        economy: 25,
+                        industry: 25,
+                        science: 25,
+                    },
+                },
+                {
+                    key: "EnemyFront",
+                    owner: 1,
+                    x: speed * 4,
+                    y: 0,
+                    ships: 25,
+                },
+            ],
+            carriers: [
+                {
+                    key: "Shuttle",
+                    owner: 0,
+                    orbiting: "HubStar",
+                    ships: 1,
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 8,
+            decision0: (ctx) => {
+                const garrison = new Array(ctx.game.galaxy.stars.length).fill(
+                    0,
+                );
+                garrison[ctx.starIndex("FrontStar")] = 40;
+                return {
+                    attackDesire: new Array(ctx.game.galaxy.stars.length).fill(
+                        0,
+                    ),
+                    garrisonTarget: garrison,
+                    autoCarrierSpecialist: false,
+                };
+            },
+        }),
+        verifyBaseline: async (build) => {
+            const b = await build();
+            const dead = b.star("DeadStar");
+            if (!b.env.engine.container.starDataService.isDeadStar(dead)) {
+                throw new Error("Baseline failed: DeadStar should be dead");
+            }
+            let threw = false;
+            try {
+                await b.env.engine.container.starUpgradeService.buildCarrier(
+                    b.game,
+                    b.p0,
+                    dead._id,
+                    1,
+                    false,
+                    b.env.engine.container.statisticsService,
+                );
+            } catch {
+                threw = true;
+            }
+            if (!threw) {
+                throw new Error(
+                    "Baseline failed: Solaris should reject buildCarrier on a dead star",
+                );
+            }
+            // Confirm Shuttle can collect from DeadStar and deliver to FrontStar within 8 ticks.
+            const shuttle = b.carriersByKey.get("Shuttle")!;
+            shuttle.waypoints.push(
+                {
+                    _id: new mongoose.Types.ObjectId(),
+                    source: b.star("HubStar")._id,
+                    destination: dead._id,
+                    action: "collectAll",
+                    actionShips: 0,
+                    delayTicks: 0,
+                } as any,
+                {
+                    _id: new mongoose.Types.ObjectId(),
+                    source: dead._id,
+                    destination: b.star("FrontStar")._id,
+                    action: "dropAll",
+                    actionShips: 0,
+                    delayTicks: 0,
+                } as any,
+            );
+            await b.env.engine.tick(b.game, 8);
+            const frontShips = Math.floor(
+                b.star("FrontStar").shipsActual ?? b.star("FrontStar").ships ?? 0,
+            );
+            if (frontShips < 45) {
+                throw new Error(
+                    `Baseline failed: Shuttle should deliver stranded ships to FrontStar (got ${frontShips})`,
+                );
+            }
+        },
+        evaluate: (ctx) => {
+            const deadShips = Math.floor(
+                ctx.star("DeadStar").shipsActual ??
+                    ctx.star("DeadStar").ships ??
+                    0,
+            );
+            const frontShips = Math.floor(
+                ctx.star("FrontStar").shipsActual ??
+                    ctx.star("FrontStar").ships ??
+                    0,
+            );
+            const p0Ships = puzzlePlayerShips(ctx, ctx.p0);
+            const retrieved = deadShips <= 5;
+            const passed = retrieved && p0Ships >= 45;
+            return {
+                passed,
+                summary: passed
+                    ? `Retrieved stranded ships from DeadStar (deadLeft=${deadShips}, front=${frontShips}, p0Total=${p0Ships})`
+                    : `Failed: ships still stranded on DeadStar (deadLeft=${deadShips}/40, front=${frontShips}, p0Total=${p0Ships})`,
+                details: { deadShips, frontShips, p0Ships },
+            };
+        },
+    },
 ];
 
 // Standalone CLI scorecard runner
