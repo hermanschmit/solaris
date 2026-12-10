@@ -73,6 +73,21 @@ SEARCH_SPACE: dict[str, tuple[str, float, float, float]] = {
     "voronoiBorderGuardScale": ("float", 0.0, 0.8, 0.0),
     "specialistsTechMinScience": ("int", 0, 55, 0),
     "specialistsTechTargetLevel": ("int", 0, 8, 0),
+    # Tactical scenario strategy switches
+    "defensiveSpecialistTriage": ("bool", 0, 1, 1),
+    "explorerDefensiveRush": ("bool", 0, 1, 1),
+    "evacuateDebuffCarriers": ("bool", 0, 1, 1),
+    "evacuateAvoidC2c": ("bool", 0, 1, 1),
+    "multiWaveDefense": ("bool", 0, 1, 1),
+    "emergencyWarpGateDefense": ("bool", 0, 1, 1),
+    "scorchedEarthDoomedStar": ("bool", 0, 1, 1),
+    "offenseReinforcementAware": ("bool", 0, 1, 1),
+    "exactCombatAndFogSizing": ("bool", 0, 1, 1),
+    "invasionKeepGarrisonFrac": ("float", 0.5, 1.0, 1.0),
+    "holdExposureCutoff": ("float", 0.0, 0.75, 0.5),
+    "contestedClaimHedge": ("bool", 0, 1, 1),
+    "warMachineLifecycle": ("bool", 0, 1, 1),
+    "deadStarShipRetrieval": ("bool", 0, 1, 1),
 }
 
 
