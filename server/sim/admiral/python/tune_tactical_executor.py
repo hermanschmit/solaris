@@ -73,22 +73,65 @@ SEARCH_SPACE: dict[str, tuple[str, float, float, float]] = {
     "voronoiBorderGuardScale": ("float", 0.0, 0.8, 0.0),
     "specialistsTechMinScience": ("int", 0, 55, 0),
     "specialistsTechTargetLevel": ("int", 0, 8, 0),
-    # Tactical scenario strategy switches
+    # Tactical scenario strategy switches & scale-invariant relative thresholds
     "defensiveSpecialistTriage": ("bool", 0, 1, 1),
+    "defensiveSpecMinEmpireShare": ("float", 0.01, 1.0, 0.02),
     "explorerDefensiveRush": ("bool", 0, 1, 1),
+    "explorerRushMinEmpireShare": ("float", 0.01, 1.0, 0.03),
     "evacuateDebuffCarriers": ("bool", 0, 1, 1),
+    "scuttleDebuffMinEmpireShare": ("float", 0.01, 1.0, 0.02),
     "evacuateAvoidC2c": ("bool", 0, 1, 1),
     "multiWaveDefense": ("bool", 0, 1, 1),
     "emergencyWarpGateDefense": ("bool", 0, 1, 1),
+    "emergencyWarpGateMaxCostRatio": ("float", 0.0, 2.0, 0.8),
     "scorchedEarthDoomedStar": ("bool", 0, 1, 1),
+    "demolitionControllerMinEmpireShare": ("float", 0.02, 1.0, 0.08),
     "offenseReinforcementAware": ("bool", 0, 1, 1),
+    "offenseEnemyReserveWeight": ("float", 0.0, 1.0, 1.0),
     "exactCombatAndFogSizing": ("bool", 0, 1, 1),
+    "hiddenGarrisonEnemyMeanMult": ("float", 0.0, 2.5, 1.5),
     "invasionKeepGarrisonFrac": ("float", 0.5, 1.0, 1.0),
     "holdExposureCutoff": ("float", 0.0, 0.75, 0.5),
     "contestedClaimHedge": ("bool", 0, 1, 1),
+    "contestedClaimHedgeMult": ("float", 0.0, 2.2, 1.6),
     "warMachineLifecycle": ("bool", 0, 1, 1),
+    "warMachineFreezeCycles": ("float", 0.0, 2.0, 1.0),
     "deadStarShipRetrieval": ("bool", 0, 1, 1),
+    "deadStarBuyCarrierMinShare": ("float", 0.01, 1.0, 0.03),
 }
+
+# Non-redundant tactical strategy parameters searched by `--tactical-only` (and
+# preferred over redundant `(bool, float)` pairs where the continuous knob smoothly
+# turns the feature off at its boundary: 0.0 or 1.0).
+TACTICAL_WRAPPER_BOOLS: tuple[str, ...] = (
+    "defensiveSpecialistTriage",
+    "explorerDefensiveRush",
+    "emergencyWarpGateDefense",
+    "offenseReinforcementAware",
+    "contestedClaimHedge",
+)
+
+TACTICAL_SEARCH_KEYS: tuple[str, ...] = (
+    "defensiveSpecMinEmpireShare",
+    "explorerRushMinEmpireShare",
+    "evacuateDebuffCarriers",
+    "scuttleDebuffMinEmpireShare",
+    "evacuateAvoidC2c",
+    "multiWaveDefense",
+    "emergencyWarpGateMaxCostRatio",
+    "scorchedEarthDoomedStar",
+    "demolitionControllerMinEmpireShare",
+    "offenseEnemyReserveWeight",
+    "exactCombatAndFogSizing",
+    "hiddenGarrisonEnemyMeanMult",
+    "invasionKeepGarrisonFrac",
+    "holdExposureCutoff",
+    "contestedClaimHedgeMult",
+    "warMachineLifecycle",
+    "warMachineFreezeCycles",
+    "deadStarShipRetrieval",
+    "deadStarBuyCarrierMinShare",
+)
 
 
 def default_config() -> dict:
@@ -141,6 +184,22 @@ class MirrorEvaluator:
         if getattr(args, "init_config", None):
             loaded = json.loads(Path(args.init_config).read_text())
             self.best_config = _round_config({**default_config(), **loaded})
+        self.base_config: dict = dict(self.best_config)
+        if getattr(args, "tactical_only", False):
+            # Ensure wrapper booleans are enabled so the continuous thresholds have
+            # smooth control all the way to their off-boundaries (0.0 or 1.0).
+            for bk in TACTICAL_WRAPPER_BOOLS:
+                self.base_config[bk] = True
+                self.best_config[bk] = True
+            self.active_space = {k: SEARCH_SPACE[k] for k in TACTICAL_SEARCH_KEYS}
+        else:
+            # Exclude redundant wrapper booleans whose continuous knobs already cover OFF.
+            self.active_space = {
+                k: v for k, v in SEARCH_SPACE.items() if k not in TACTICAL_WRAPPER_BOOLS
+            }
+            for bk in TACTICAL_WRAPPER_BOOLS:
+                self.base_config[bk] = True
+                self.best_config[bk] = True
         self.history: list[dict] = []
         self.out_dir = Path(args.out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
@@ -276,14 +335,14 @@ def run_optuna(evaluator: MirrorEvaluator, trials: int, seed: int) -> None:
     sampler = optuna.samplers.TPESampler(seed=seed, multivariate=True, n_startup_trials=8)
     study = optuna.create_study(direction="maximize", sampler=sampler)
     init_trial = {
-        k: (int(v) if isinstance(v, bool) else v)
-        for k, v in evaluator.best_config.items()
+        k: (int(evaluator.best_config[k]) if isinstance(evaluator.best_config[k], bool) else evaluator.best_config[k])
+        for k in evaluator.active_space
     }
     study.enqueue_trial(init_trial)
 
     def objective(trial):
-        cfg = {}
-        for k, (kind, lo, hi, _) in SEARCH_SPACE.items():
+        cfg = dict(evaluator.base_config)
+        for k, (kind, lo, hi, _) in evaluator.active_space.items():
             if kind == "bool":
                 cfg[k] = bool(trial.suggest_int(k, 0, 1))
             elif kind == "int":
@@ -301,7 +360,7 @@ def run_vizier(evaluator: MirrorEvaluator, trials: int, seed: int) -> None:
 
     problem = vz.ProblemStatement()
     root = problem.search_space.root
-    for k, (kind, lo, hi, _) in SEARCH_SPACE.items():
+    for k, (kind, lo, hi, _) in evaluator.active_space.items():
         if kind in ("int", "bool"):
             root.add_int_param(k, int(lo), int(hi))
         else:
@@ -322,7 +381,9 @@ def run_vizier(evaluator: MirrorEvaluator, trials: int, seed: int) -> None:
             continue
         suggestions = study.suggest(count=1)
         s = suggestions[0]
-        cfg = {k: s.parameters[k].value for k in SEARCH_SPACE}
+        cfg = dict(evaluator.base_config)
+        for k in evaluator.active_space:
+            cfg[k] = s.parameters[k].value
         score, _ = evaluator.evaluate(tid, cfg)
         s.complete(vz.Measurement(metrics={"score": score}))
 
@@ -334,14 +395,14 @@ def run_evo(evaluator: MirrorEvaluator, trials: int, seed: int) -> None:
     score0, _ = evaluator.evaluate(0, init_cfg)
     archive: list[tuple[float, dict]] = [(score0, init_cfg)]
 
+    keys = list(evaluator.active_space.keys())
     for tid in range(1, trials):
         # Pick elite parent from top 3 and apply Gaussian perturbation on 3-6 keys
         archive.sort(key=lambda x: x[0], reverse=True)
         parent = dict(archive[int(rng.integers(0, min(3, len(archive))))][1])
-        keys = list(SEARCH_SPACE.keys())
         n_mut = int(rng.integers(3, min(7, len(keys) + 1)))
         for k in rng.choice(keys, size=n_mut, replace=False):
-            kind, lo, hi, _ = SEARCH_SPACE[k]
+            kind, lo, hi, _ = evaluator.active_space[k]
             if kind == "bool":
                 parent[k] = not bool(parent[k])
             else:
@@ -380,6 +441,11 @@ def main() -> None:
         "--init-config",
         default=None,
         help="Optional path to a .json TacticalExecutorConfig to warm-start Trial 0.",
+    )
+    parser.add_argument(
+        "--tactical-only",
+        action="store_true",
+        help="Freeze base/Axis-1 parameters at --init-config (or defaults) and tune only the 19 tactical strategy parameters.",
     )
     parser.add_argument(
         "--lex-band",

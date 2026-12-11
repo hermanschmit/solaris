@@ -14,6 +14,7 @@ import { fork } from "child_process";
 import { performance } from "perf_hooks";
 import { AdmiralEnv } from "./admiralEnv";
 import {
+    DEFAULT_TACTICAL_EXECUTOR_CONFIG,
     LEGACY_TACTICAL_SCENARIOS_OFF,
     TacticalExecutorConfig,
 } from "./tacticalExecutor";
@@ -23,18 +24,29 @@ export interface StrategyCase {
     override: Partial<TacticalExecutorConfig>;
 }
 
+const DEF = DEFAULT_TACTICAL_EXECUTOR_CONFIG;
+
 export const STRATEGY_CASES: StrategyCase[] = [
     {
         name: "S1_defensiveSpecialistTriage",
-        override: { defensiveSpecialistTriage: true },
+        override: {
+            defensiveSpecialistTriage: true,
+            defensiveSpecMinEmpireShare: DEF.defensiveSpecMinEmpireShare,
+        },
     },
     {
         name: "S2_explorerDefensiveRush",
-        override: { explorerDefensiveRush: true },
+        override: {
+            explorerDefensiveRush: true,
+            explorerRushMinEmpireShare: DEF.explorerRushMinEmpireShare,
+        },
     },
     {
         name: "S3_evacuateDebuffCarriers",
-        override: { evacuateDebuffCarriers: true },
+        override: {
+            evacuateDebuffCarriers: true,
+            scuttleDebuffMinEmpireShare: DEF.scuttleDebuffMinEmpireShare,
+        },
     },
     {
         name: "S4_evacuateAvoidC2c",
@@ -46,57 +58,90 @@ export const STRATEGY_CASES: StrategyCase[] = [
     },
     {
         name: "S6_emergencyWarpGateDefense",
-        override: { emergencyWarpGateDefense: true },
+        override: {
+            emergencyWarpGateDefense: true,
+            emergencyWarpGateMaxCostRatio: DEF.emergencyWarpGateMaxCostRatio,
+        },
     },
     {
         name: "S7_scorchedEarthDoomedStar",
-        override: { scorchedEarthDoomedStar: true },
+        override: {
+            scorchedEarthDoomedStar: true,
+            demolitionControllerMinEmpireShare:
+                DEF.demolitionControllerMinEmpireShare,
+        },
     },
     {
         name: "S8_offenseReinforcementAware",
-        override: { offenseReinforcementAware: true },
+        override: {
+            offenseReinforcementAware: true,
+            offenseEnemyReserveWeight: DEF.offenseEnemyReserveWeight,
+        },
     },
     {
         name: "S9_exactCombatAndFogSizing",
-        override: { exactCombatAndFogSizing: true },
+        override: {
+            exactCombatAndFogSizing: true,
+            hiddenGarrisonEnemyMeanMult: DEF.hiddenGarrisonEnemyMeanMult,
+        },
     },
     {
         name: "S10a_invasionKeepGarrisonFrac_1.0",
-        override: { invasionKeepGarrisonFrac: 1.0 },
+        override: { invasionKeepGarrisonFrac: DEF.invasionKeepGarrisonFrac },
     },
     {
         name: "S10b_holdExposureCutoff_0.5",
-        override: { holdExposureCutoff: 0.5 },
+        override: { holdExposureCutoff: DEF.holdExposureCutoff },
     },
     {
         name: "S10c_contestedClaimHedge",
-        override: { contestedClaimHedge: true },
+        override: {
+            contestedClaimHedge: true,
+            contestedClaimHedgeMult: DEF.contestedClaimHedgeMult,
+        },
     },
     {
         name: "S11_warMachineLifecycle",
-        override: { warMachineLifecycle: true },
+        override: {
+            warMachineLifecycle: true,
+            warMachineFreezeCycles: DEF.warMachineFreezeCycles,
+        },
     },
     {
         name: "S12_deadStarShipRetrieval",
-        override: { deadStarShipRetrieval: true },
+        override: {
+            deadStarShipRetrieval: true,
+            deadStarBuyCarrierMinShare: DEF.deadStarBuyCarrierMinShare,
+        },
     },
     {
         name: "ALL_ON",
         override: {
             defensiveSpecialistTriage: true,
+            defensiveSpecMinEmpireShare: DEF.defensiveSpecMinEmpireShare,
             explorerDefensiveRush: true,
+            explorerRushMinEmpireShare: DEF.explorerRushMinEmpireShare,
             evacuateDebuffCarriers: true,
+            scuttleDebuffMinEmpireShare: DEF.scuttleDebuffMinEmpireShare,
             evacuateAvoidC2c: true,
             multiWaveDefense: true,
             emergencyWarpGateDefense: true,
+            emergencyWarpGateMaxCostRatio: DEF.emergencyWarpGateMaxCostRatio,
             scorchedEarthDoomedStar: true,
+            demolitionControllerMinEmpireShare:
+                DEF.demolitionControllerMinEmpireShare,
             offenseReinforcementAware: true,
+            offenseEnemyReserveWeight: DEF.offenseEnemyReserveWeight,
             exactCombatAndFogSizing: true,
-            invasionKeepGarrisonFrac: 1.0,
-            holdExposureCutoff: 0.5,
+            hiddenGarrisonEnemyMeanMult: DEF.hiddenGarrisonEnemyMeanMult,
+            invasionKeepGarrisonFrac: DEF.invasionKeepGarrisonFrac,
+            holdExposureCutoff: DEF.holdExposureCutoff,
             contestedClaimHedge: true,
+            contestedClaimHedgeMult: DEF.contestedClaimHedgeMult,
             warMachineLifecycle: true,
+            warMachineFreezeCycles: DEF.warMachineFreezeCycles,
             deadStarShipRetrieval: true,
+            deadStarBuyCarrierMinShare: DEF.deadStarBuyCarrierMinShare,
         },
     },
 ];

@@ -154,36 +154,74 @@ export interface TacticalExecutorConfig {
     specialistsTechMinScience: number;
     specialistsTechTargetLevel: number;
 
-    // Tactical scenario strategy switches (exact no-op values when off: false / 0 / 0.5)
+    // Tactical scenario strategy switches & scale-invariant relative thresholds
     // S1: Generalized defensive specialist hiring (star + orbiting carrier, cheapest winning tier)
     defensiveSpecialistTriage: boolean;
+    // S1 threshold: min share of empire ships or infra to trigger defensive specialist triage (>=1.0 disables)
+    defensiveSpecMinEmpireShare: number;
     // S2: Explorer (+3 HS, 1.5x speed) emergency defensive rush + drop & escape/scuttle
     explorerDefensiveRush: boolean;
+    // S2 threshold: min share of empire ships (attackers) or infra to spend 3 tokens on Explorer rush (>=1.0 disables)
+    explorerRushMinEmpireShare: number;
     // S3: Strip & evacuate/scuttle orbiting negative-weapons carriers before combat
     evacuateDebuffCarriers: boolean;
+    // S3 scuttle threshold: min share of empire ships on star to scuttle a trapped debuff carrier (>=1.0 never scuttles)
+    scuttleDebuffMinEmpireShare: number;
     // S4: Avoid head-on carrier-to-carrier intercept when evacuating doomed stars
     evacuateAvoidC2c: boolean;
     // S5: Evaluate staggered multi-wave inbound attacks sequentially (reinforce between waves)
     multiWaveDefense: boolean;
     // S6: Build emergency Warp Gate on threatened high-value star when a 3x helper can save it
     emergencyWarpGateDefense: boolean;
+    // S6 budget ratio: max wgCost / estimated star infra replacement value (<=0 disables)
+    emergencyWarpGateMaxCostRatio: number;
     // S7: Destroy Warp Gate (free) and hire Demolition Controller on doomed high-infra stars
     scorchedEarthDoomedStar: boolean;
+    // S7 Demolition Controller threshold: min share of empire infra on doomed star to spend 3 tokens (>=1.0 disables)
+    demolitionControllerMinEmpireShare: number;
     // S8: Account for evident enemy reinforcements (abort doomed strikes, overwhelm, or dual-feint)
     offenseReinforcementAware: boolean;
+    // S8 reserve weight: fraction of visible enemy reserves counted in offense sizing (0.0 disables, 1.0 full)
+    offenseEnemyReserveWeight: number;
     // S9: Exact defender bonus sizing (computeStar / Asteroid + spec) & cautious hidden-garrison floor
     exactCombatAndFogSizing: boolean;
+    // S9 hidden garrison multiplier on mean visible enemy star ships (0.0 treats hidden ships=null as 0)
+    hiddenGarrisonEnemyMeanMult: number;
     // S10a: Fraction of explicit garrisonTarget preserved on border stars during invasions (legacy 0.5, strict 1.0)
     invasionKeepGarrisonFrac: number;
     // S10b: Skip targets where enemyNearestIndDist / ownNearestIndDist < cutoff (0 = disabled, PR #92 = 0.5)
     holdExposureCutoff: number;
     // S10c: Hedge contested neutral claim chains above visible enemy claimer ships (PR #90)
     contestedClaimHedge: boolean;
+    // S10c hedge multiplier on visible racing enemy claim carrier ships (0.0 disables)
+    contestedClaimHedgeMult: number;
     // S11: Suppress upgrades on dying War Machine stars & forecast War Machine death in defense triage
     warMachineLifecycle: boolean;
+    // S11 upgrade-freeze horizon in production cycles before War Machine death (0.0 never freezes)
+    warMachineFreezeCycles: number;
     // S12: Dispatch idle carriers in logistics to retrieve ships stranded on dead stars
     deadStarShipRetrieval: boolean;
+    // S12 buy-carrier threshold: min share of empire ships stranded on a dead star before buying a carrier (>=1.0 idle only)
+    deadStarBuyCarrierMinShare: number;
 }
+
+interface EmpireScaleMetrics {
+    myTotalShips: number;
+    myMeanStarShips: number;
+    myShipsPerCycle: number;
+    myTotalInfra: number;
+    meanVisibleEnemyStarShips: number;
+    ownStarCount: number;
+}
+
+const DEFAULT_EMPIRE_SCALE: EmpireScaleMetrics = {
+    myTotalShips: 1,
+    myMeanStarShips: 1,
+    myShipsPerCycle: 0,
+    myTotalInfra: 1,
+    meanVisibleEnemyStarShips: 0,
+    ownStarCount: 1,
+};
 
 export const DEFAULT_TACTICAL_EXECUTOR_CONFIG: TacticalExecutorConfig = {
     mineralExtractorMinSavings: 150,
@@ -220,39 +258,59 @@ export const DEFAULT_TACTICAL_EXECUTOR_CONFIG: TacticalExecutorConfig = {
     specialistsTechMinScience: 0,
     specialistsTechTargetLevel: 0,
 
-    // Tactical scenario strategy switches
+    // Tactical scenario strategy switches & scale-invariant relative thresholds
     defensiveSpecialistTriage: true,
+    defensiveSpecMinEmpireShare: 0.02,
     explorerDefensiveRush: true,
+    explorerRushMinEmpireShare: 0.03,
     evacuateDebuffCarriers: true,
+    scuttleDebuffMinEmpireShare: 0.02,
     evacuateAvoidC2c: true,
     multiWaveDefense: true,
     emergencyWarpGateDefense: true,
+    emergencyWarpGateMaxCostRatio: 0.8,
     scorchedEarthDoomedStar: true,
+    demolitionControllerMinEmpireShare: 0.08,
     offenseReinforcementAware: true,
+    offenseEnemyReserveWeight: 1.0,
     exactCombatAndFogSizing: true,
+    hiddenGarrisonEnemyMeanMult: 1.5,
     invasionKeepGarrisonFrac: 1.0,
     holdExposureCutoff: 0.5,
     contestedClaimHedge: true,
+    contestedClaimHedgeMult: 1.6,
     warMachineLifecycle: true,
+    warMachineFreezeCycles: 1.0,
     deadStarShipRetrieval: true,
+    deadStarBuyCarrierMinShare: 0.03,
 };
 
-/** Exact legacy no-op values for all 14 tactical scenario switches (bit-identical to pre-PR defaults). */
+/** Exact legacy no-op values for all tactical scenario switches (bit-identical to pre-PR defaults). */
 export const LEGACY_TACTICAL_SCENARIOS_OFF: Partial<TacticalExecutorConfig> = {
     defensiveSpecialistTriage: false,
+    defensiveSpecMinEmpireShare: 1.0,
     explorerDefensiveRush: false,
+    explorerRushMinEmpireShare: 1.0,
     evacuateDebuffCarriers: false,
+    scuttleDebuffMinEmpireShare: 1.0,
     evacuateAvoidC2c: false,
     multiWaveDefense: false,
     emergencyWarpGateDefense: false,
+    emergencyWarpGateMaxCostRatio: 0.0,
     scorchedEarthDoomedStar: false,
+    demolitionControllerMinEmpireShare: 1.0,
     offenseReinforcementAware: false,
+    offenseEnemyReserveWeight: 0.0,
     exactCombatAndFogSizing: false,
+    hiddenGarrisonEnemyMeanMult: 0.0,
     invasionKeepGarrisonFrac: 0.5,
     holdExposureCutoff: 0,
     contestedClaimHedge: false,
+    contestedClaimHedgeMult: 0.0,
     warMachineLifecycle: false,
+    warMachineFreezeCycles: 0.0,
     deadStarShipRetrieval: false,
+    deadStarBuyCarrierMinShare: 1.0,
 };
 
 export interface TacticalExecutionOptions {
@@ -282,6 +340,7 @@ export class TacticalExecutor {
     private cfg: TacticalExecutorConfig = DEFAULT_TACTICAL_EXECUTOR_CONFIG;
     private activeBlockedEdges?: Set<string>;
     private activeContestedStars?: Set<number>;
+    private activeEmpireScale: EmpireScaleMetrics = DEFAULT_EMPIRE_SCALE;
 
     constructor(
         container: DependencyContainer,
@@ -591,6 +650,7 @@ export class TacticalExecutor {
         const prevCfg = this.cfg;
         const prevBlocked = this.activeBlockedEdges;
         const prevContested = this.activeContestedStars;
+        const prevScale = this.activeEmpireScale;
         this.activeOptions = options;
         this.cfg = options?.executorConfig
             ? {
@@ -605,14 +665,54 @@ export class TacticalExecutor {
             const S = stars.length;
             const starIndexById = new Map<string, number>();
             const ownStarIndices: number[] = [];
+            let myTotalShips = 0;
+            let myShipsPerCycle = 0;
+            let myTotalInfra = 0;
+            let visEnemyShips = 0;
+            let visEnemyCount = 0;
 
             for (let i = 0; i < S; i++) {
-                starIndexById.set(stars[i]._id.toString(), i);
-                if (stars[i].ownedByPlayerId?.toString() === pid) {
+                const s = stars[i];
+                starIndexById.set(s._id.toString(), i);
+                if (s.ownedByPlayerId?.toString() === pid) {
                     ownStarIndices.push(i);
+                    myTotalShips += Math.floor(s.shipsActual ?? s.ships ?? 0);
+                    myShipsPerCycle += this._starShipsPerCycle(game, s);
+                    myTotalInfra +=
+                        (s.infrastructure?.economy ?? 0) +
+                        (s.infrastructure?.industry ?? 0) +
+                        (s.infrastructure?.science ?? 0);
+                } else if (
+                    s.ownedByPlayerId &&
+                    this._isEnemy(game, player, s.ownedByPlayerId) &&
+                    (starVisibility == null || starVisibility[i] === VISIBLE) &&
+                    (s.shipsActual != null || s.ships != null)
+                ) {
+                    visEnemyShips += Math.floor(s.shipsActual ?? s.ships ?? 0);
+                    visEnemyCount++;
                 }
             }
             if (!ownStarIndices.length) return;
+            for (const c of game.galaxy.carriers) {
+                if (
+                    c.ownedByPlayerId?.toString() === pid &&
+                    !c.isGift &&
+                    !c.isScuttled
+                ) {
+                    myTotalShips += c.ships ?? 0;
+                }
+            }
+            this.activeEmpireScale = {
+                myTotalShips: Math.max(1, myTotalShips),
+                myMeanStarShips:
+                    Math.max(1, myTotalShips) /
+                    Math.max(1, ownStarIndices.length),
+                myShipsPerCycle,
+                myTotalInfra: Math.max(1, myTotalInfra),
+                meanVisibleEnemyStarShips:
+                    visEnemyCount > 0 ? visEnemyShips / visEnemyCount : 0,
+                ownStarCount: ownStarIndices.length,
+            };
 
             if (options?.diplomacy) {
                 const dip = options.diplomacy;
@@ -1079,6 +1179,7 @@ export class TacticalExecutor {
                 let builtEmergencyWg = false;
                 if (
                     this.cfg.emergencyWarpGateDefense &&
+                    this.cfg.emergencyWarpGateMaxCostRatio > 0 &&
                     totalReachable < neededExtra * triageThreshold
                 ) {
                     builtEmergencyWg =
@@ -1121,9 +1222,12 @@ export class TacticalExecutor {
 
                 // S1: Generalized defensive specialist swing (star + orbiting carrier,
                 // cheapest winning tier). Legacy mode only ran star specs when `options != null`.
+                const s1Active =
+                    this.cfg.defensiveSpecialistTriage &&
+                    this.cfg.defensiveSpecMinEmpireShare < 1.0;
                 if (
                     totalReachable < neededExtra * triageThreshold &&
-                    (this.cfg.defensiveSpecialistTriage
+                    (s1Active
                         ? options?.allowEmergencySpecialistDip !== false
                         : options != null &&
                           options.allowEmergencySpecialistDip !== false)
@@ -1153,6 +1257,7 @@ export class TacticalExecutor {
                 // S2: Explorer (+3 HS, 1.5x speed) emergency rush + drop & escape before combat.
                 if (
                     this.cfg.explorerDefensiveRush &&
+                    this.cfg.explorerRushMinEmpireShare < 1.0 &&
                     totalReachable < neededExtra * triageThreshold &&
                     decision.autoCarrierSpecialist !== false &&
                     wave.ticksUntil >= 2
@@ -1578,6 +1683,7 @@ export class TacticalExecutor {
             this.cfg = prevCfg;
             this.activeBlockedEdges = prevBlocked;
             this.activeContestedStars = prevContested;
+            this.activeEmpireScale = prevScale;
         }
     }
 
@@ -1681,10 +1787,11 @@ export class TacticalExecutor {
     }
 
     private _isDyingWarMachine(game: Game, star: Star): boolean {
+        if (this.cfg.warMachineFreezeCycles <= 0) return false;
         const ticksLeft = this._warMachineTicksLeft(star);
         if (ticksLeft === null) return false;
         const prodTicks = game.settings.galaxy.productionTicks ?? 20;
-        return ticksLeft < prodTicks;
+        return ticksLeft < prodTicks * this.cfg.warMachineFreezeCycles;
     }
 
     private _isNegativeWeaponsCarrier(game: Game, carrier: Carrier): boolean {
@@ -2048,7 +2155,18 @@ export class TacticalExecutor {
                 } catch (e: any) {
                     if (!(e instanceof ValidationError)) throw e;
                 }
-            } else if (wave.ticksUntil <= 1 && (defStar.ships ?? 0) >= 5) {
+            } else if (
+                wave.ticksUntil <= 1 &&
+                this.cfg.scuttleDebuffMinEmpireShare < 1.0 &&
+                (defStar.ships ?? 0) >=
+                    Math.max(
+                        5,
+                        Math.floor(
+                            this.activeEmpireScale.myTotalShips *
+                                this.cfg.scuttleDebuffMinEmpireShare,
+                        ),
+                    )
+            ) {
                 // Mark carrier scuttled in memory (Solaris GameTickService._scuttleCarriers removes it).
                 c.isScuttled = true;
             }
@@ -2088,23 +2206,34 @@ export class TacticalExecutor {
         ) {
             return false;
         }
+        if (this.cfg.emergencyWarpGateMaxCostRatio <= 0) return false;
+        const scale = this.activeEmpireScale;
         const infraTotal =
             (defStar.infrastructure?.economy ?? 0) +
             (defStar.infrastructure?.industry ?? 0) +
             (defStar.infrastructure?.science ?? 0);
-        if (infraTotal < 15 && !defStar.homeStar && !defStar.isBinaryStar) {
+        const minInfra = Math.max(8, Math.floor(scale.myTotalInfra * 0.04));
+        if (
+            infraTotal < minInfra &&
+            !defStar.homeStar &&
+            !defStar.isBinaryStar
+        ) {
             return false;
         }
         const waveAttackerShips = wave.carriers.reduce(
             (s, c) => s + (c.ships ?? 0),
             0,
         );
-        if (waveAttackerShips < 25) return false;
+        const minAttackers = Math.max(15, Math.floor(scale.myTotalShips * 0.02));
+        if (waveAttackerShips < minAttackers) return false;
         const wgCost = this._warpGateCost(game, defStar);
         if (wgCost == null || wgCost <= 0) return false;
-        const starValBudget =
-            Math.max(infraTotal, defStar.homeStar || defStar.isBinaryStar ? 15 : 0) * 20;
-        if (wgCost > starValBudget) return false;
+        const starInfraValue =
+            infraTotal * 25 +
+            (defStar.homeStar || defStar.isBinaryStar ? 200 : 0);
+        if (wgCost > starInfraValue * this.cfg.emergencyWarpGateMaxCostRatio) {
+            return false;
+        }
 
         const stars = game.galaxy.stars;
         const S = stars.length;
@@ -2192,7 +2321,9 @@ export class TacticalExecutor {
             return fail;
         }
         // Only spend 3 specialist tokens on an Explorer defensive rush when the
-        // battle or star is genuinely worth 3 tokens (avoid burning tokens on tiny rocks).
+        // battle or star represents a meaningful share of the empire.
+        if (this.cfg.explorerRushMinEmpireShare >= 1.0) return fail;
+        const scale = this.activeEmpireScale;
         const attackerShips = wave.carriers.reduce(
             (s, c) => s + (c.ships ?? 0),
             0,
@@ -2201,9 +2332,17 @@ export class TacticalExecutor {
             (defStar.infrastructure?.economy ?? 0) +
             (defStar.infrastructure?.industry ?? 0) +
             (defStar.infrastructure?.science ?? 0);
+        const minAttackers = Math.max(
+            15,
+            Math.floor(scale.myTotalShips * this.cfg.explorerRushMinEmpireShare),
+        );
+        const minInfra = Math.max(
+            4,
+            Math.floor(scale.myTotalInfra * this.cfg.explorerRushMinEmpireShare),
+        );
         if (
-            attackerShips < 25 &&
-            infraTotal < 6 &&
+            attackerShips < minAttackers &&
+            infraTotal < minInfra &&
             !defStar.warpGate &&
             !defStar.homeStar
         ) {
@@ -2388,8 +2527,16 @@ export class TacticalExecutor {
             (defStar.infrastructure?.economy ?? 0) +
             (defStar.infrastructure?.industry ?? 0) +
             (defStar.infrastructure?.science ?? 0);
+        const minDemoInfra = Math.max(
+            12,
+            Math.floor(
+                this.activeEmpireScale.myTotalInfra *
+                    this.cfg.demolitionControllerMinEmpireShare,
+            ),
+        );
         if (
-            infraTotal >= 20 &&
+            this.cfg.demolitionControllerMinEmpireShare < 1.0 &&
+            infraTotal >= minDemoInfra &&
             defStar.specialistId == null &&
             !this.container.starDataService.isDeadStar(defStar) &&
             this._canAffordStarSpecialist(game, player, 9)
@@ -3863,7 +4010,10 @@ export class TacticalExecutor {
             number,
             { ships: number; eta: number }
         >();
-        if (this.cfg.contestedClaimHedge) {
+        if (
+            this.cfg.contestedClaimHedge &&
+            this.cfg.contestedClaimHedgeMult > 0
+        ) {
             const starIdxById = new Map<string, number>();
             for (let i = 0; i < S; i++) {
                 starIdxById.set(stars[i]._id.toString(), i);
@@ -4159,7 +4309,11 @@ export class TacticalExecutor {
             // claim route, hedge with enough ships to win the tie-breaker/combat AND
             // survive with >= 1 ship to keep claiming downstream stars.
             let contestMinShips = 1;
-            if (this.cfg.contestedClaimHedge && enemyInboundToNeutral.size > 0) {
+            if (
+                this.cfg.contestedClaimHedge &&
+                this.cfg.contestedClaimHedgeMult > 0 &&
+                enemyInboundToNeutral.size > 0
+            ) {
                 let cumEta = 0;
                 let prevNode = bestSrc;
                 for (let wi = 0; wi < wps.length; wi++) {
@@ -4181,7 +4335,10 @@ export class TacticalExecutor {
                         // enemy gets defender bonus) and still have >= 1 ship left.
                         const needToWin = Math.max(
                             contested.ships + 2,
-                            Math.ceil(contested.ships * 1.6) + 1,
+                            Math.ceil(
+                                contested.ships *
+                                    this.cfg.contestedClaimHedgeMult,
+                            ) + 1,
                         );
                         if (needToWin > contestMinShips) {
                             contestMinShips = needToWin;
@@ -4861,7 +5018,9 @@ export class TacticalExecutor {
         committedArrivals: { eta: number; ships: number }[] = [],
     ): Promise<number | null> {
         if (game.settings.specialGalaxy.specialistCost === "none") return null;
-        const generalized = this.cfg.defensiveSpecialistTriage;
+        const generalized =
+            this.cfg.defensiveSpecialistTriage &&
+            this.cfg.defensiveSpecMinEmpireShare < 1.0;
         if (!generalized && defStar.specialistId != null) return null;
 
         const pid = player._id.toString();
@@ -4889,6 +5048,7 @@ export class TacticalExecutor {
         if (!canTryStar && !orbitingNoSpec) return null;
 
         if (generalized) {
+            const scale = this.activeEmpireScale;
             const orbitingShips = game.galaxy.carriers
                 .filter(
                     (c) =>
@@ -4905,10 +5065,22 @@ export class TacticalExecutor {
                 (defStar.infrastructure?.economy ?? 0) +
                 (defStar.infrastructure?.industry ?? 0) +
                 (defStar.infrastructure?.science ?? 0);
+            const minShips = Math.max(
+                6,
+                Math.floor(
+                    scale.myTotalShips * this.cfg.defensiveSpecMinEmpireShare,
+                ),
+            );
+            const minInfra = Math.max(
+                2,
+                Math.floor(
+                    scale.myTotalInfra * this.cfg.defensiveSpecMinEmpireShare,
+                ),
+            );
             if (
                 !this.activeOptions &&
-                totalDefShips < 10 &&
-                infraTotal < 3 &&
+                totalDefShips < minShips &&
+                infraTotal < minInfra &&
                 !defStar.warpGate &&
                 !defStar.homeStar
             ) {
@@ -5342,12 +5514,24 @@ export class TacticalExecutor {
         // S9: Do NOT treat hidden Nebula/Scrambler garrisons (ships === null) as 0!
         let baseStarShips = targetStar.shipsActual ?? targetStar.ships;
         if (baseStarShips == null) {
-            if (this.cfg.exactCombatAndFogSizing) {
+            if (
+                this.cfg.exactCombatAndFogSizing &&
+                this.cfg.hiddenGarrisonEnemyMeanMult > 0
+            ) {
                 if (believedShips != null && believedShips > 0) {
                     baseStarShips = believedShips;
                 } else {
-                    const cycleProd = this._starShipsPerCycle(game, targetStar);
-                    baseStarShips = Math.max(25, Math.ceil(cycleProd * 1.5));
+                    const mult = this.cfg.hiddenGarrisonEnemyMeanMult;
+                    const scale = this.activeEmpireScale;
+                    const cycleEst = Math.ceil(
+                        this._starShipsPerCycle(game, targetStar) * mult,
+                    );
+                    const refStarShips =
+                        scale.meanVisibleEnemyStarShips > 0
+                            ? scale.meanVisibleEnemyStarShips
+                            : scale.myMeanStarShips;
+                    const epochEst = Math.ceil(refStarShips * mult);
+                    baseStarShips = Math.max(10, cycleEst, epochEst);
                 }
             } else {
                 baseStarShips = 0;
@@ -5452,7 +5636,8 @@ export class TacticalExecutor {
     } {
         const reserveShipsByStar = new Map<number, number>();
         let totalReserveShips = 0;
-        if (strikeEta <= 1) {
+        const weight = this.cfg.offenseEnemyReserveWeight;
+        if (strikeEta <= 1 || weight <= 0) {
             return { totalReserveShips, reserveShipsByStar };
         }
         const stars = game.galaxy.stars;
@@ -5476,6 +5661,12 @@ export class TacticalExecutor {
                 (orbitingByStarId.get(sid) ?? 0) + (c.ships ?? 0),
             );
         }
+
+        const targetDefShips =
+            Math.floor(
+                stars[targetIdx].shipsActual ?? stars[targetIdx].ships ?? 0,
+            ) + (orbitingByStarId.get(stars[targetIdx]._id.toString()) ?? 0);
+        const minReserveShips = Math.max(5, Math.floor(targetDefShips * 0.15));
 
         for (let r = 0; r < S; r++) {
             if (r === targetIdx) continue;
@@ -5501,9 +5692,12 @@ export class TacticalExecutor {
             const rShips =
                 Math.floor(stars[r].shipsActual ?? stars[r].ships ?? 0) +
                 (orbitingByStarId.get(rSid) ?? 0);
-            if (rShips >= 5) {
-                reserveShipsByStar.set(r, rShips);
-                totalReserveShips += rShips;
+            if (rShips >= minReserveShips) {
+                const weighted = Math.round(rShips * weight);
+                if (weighted > 0) {
+                    reserveShipsByStar.set(r, weighted);
+                    totalReserveShips += weighted;
+                }
             }
         }
         return { totalReserveShips, reserveShipsByStar };
@@ -6929,9 +7123,17 @@ export class TacticalExecutor {
                         lockedShips[h],
                     );
                     if (hubAvail < 1) continue;
+                    const minBuySurplus = Math.max(
+                        10,
+                        Math.floor(
+                            this.activeEmpireScale.myTotalShips *
+                                this.cfg.deadStarBuyCarrierMinShare,
+                        ),
+                    );
                     if (
                         !hubHasIdle &&
-                        (surplus < 20 ||
+                        (this.cfg.deadStarBuyCarrierMinShare >= 1.0 ||
+                            surplus < minBuySurplus ||
                             !this._canBuildCarrier(
                                 game,
                                 player,
