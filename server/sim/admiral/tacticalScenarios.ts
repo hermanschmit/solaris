@@ -27,7 +27,7 @@ import { seededRng } from "../random";
 import { AdmiralEnv } from "./admiralEnv";
 import {
     AdmiralDecision,
-    TacticalExecuteOptions,
+    TacticalExecutionOptions,
     TacticalExecutor,
     TacticalExecutorConfig,
 } from "./tacticalExecutor";
@@ -124,8 +124,8 @@ export interface ScenarioSetup {
     decision0?: (ctx: BuiltScenario) => AdmiralDecision;
     /** Decision fed to reactive opponent TacticalExecutor (seat 1). */
     decision1?: (ctx: BuiltScenario) => AdmiralDecision;
-    /** Optional TacticalExecuteOptions (e.g., diplomacy hooks) for seat 0. */
-    options0?: (ctx: BuiltScenario) => TacticalExecuteOptions;
+    /** Optional TacticalExecutionOptions (e.g., diplomacy hooks) for seat 0. */
+    options0?: (ctx: BuiltScenario) => TacticalExecutionOptions;
     /** Optional TacticalExecutorConfig overrides for seat 0. */
     executorConfig0?: Partial<TacticalExecutorConfig>;
 }
