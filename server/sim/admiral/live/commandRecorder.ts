@@ -6,6 +6,7 @@ import { SeatView } from "../../beliefData";
 import {
     AdmiralDecision,
     TacticalExecutor,
+    TacticalExecutorConfig,
     TacticalExecutionOptions,
 } from "../tacticalExecutor";
 import { installFastCombat } from "../fastDefense";
@@ -84,6 +85,7 @@ export async function recordShadowTickActions(params: {
     specialistReserveTokens?: number;
     allowEmergencySpecialistDip?: boolean;
     bannedStarSpecialists?: ReadonlySet<number>;
+    executorConfig?: Partial<TacticalExecutorConfig>;
 }): Promise<ShadowPlanOutput> {
     const {
         engine,
@@ -345,6 +347,7 @@ export async function recordShadowTickActions(params: {
             params.allowEmergencyDefenseReserveDip ?? true,
         specialistReserveTokens: specReserve,
         allowEmergencySpecialistDip: params.allowEmergencySpecialistDip ?? true,
+        executorConfig: params.executorConfig,
         onAlert: (ev) => {
             if (ev.kind === "surprise_attack") {
                 emitAlert({

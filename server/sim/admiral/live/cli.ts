@@ -13,7 +13,7 @@
 import path from "path";
 import readline from "readline";
 import { formatLiveAction } from "./commandRecorder";
-import { LiveAdmiralDaemon } from "./daemon";
+import { LiveAdmiralDaemon, parseExecutorConfigJson } from "./daemon";
 import { parseStringList } from "./notesParser";
 import {
     LiveAction,
@@ -74,6 +74,7 @@ async function main() {
                 "  --checkpoint <path>         Model A AdmiralNet checkpoint (.pt); uses iter-0 priors if omitted",
                 "  --checkpoint-b <path>       Optional Model B AdmiralNet checkpoint (.pt) for head mixing",
                 "  --head-mix <spec>           5-gene head-mix spec S-B-K-M-F (e.g. 'A-B-B-B-AB', default: A-A-A-A-AB)",
+                "  --executor-config <path|json> TacticalExecutorConfig JSON file (hot-reloaded per tick) or inline JSON",
                 "  --state <path>              SQLite (.db) or JSON (.json) persistence file",
                 "  --cash-reserve <n>          Protected credit reserve for manual GUI trades (default: 100)",
                 "  --specialist-reserve <n>    Protected specialist tokens for human/battle-swing use (default: 0)",
@@ -98,6 +99,20 @@ async function main() {
         args.state ??
             path.join(process.cwd(), "data", "live", `admiral_${gameId}.db`),
     );
+
+    const rawExecCfg =
+        args["executor-config"] && typeof args["executor-config"] === "string"
+            ? String(args["executor-config"]).trim()
+            : "";
+    let inlineExecutorConfig: LiveDaemonConfig["executorConfig"];
+    let executorConfigPath: string | undefined;
+    if (rawExecCfg) {
+        if (rawExecCfg.startsWith("{")) {
+            inlineExecutorConfig = parseExecutorConfigJson(rawExecCfg).config;
+        } else {
+            executorConfigPath = path.resolve(rawExecCfg);
+        }
+    }
 
     const cfg: LiveDaemonConfig = {
         apiUrl: String(
@@ -143,6 +158,8 @@ async function main() {
             ? String(args["checkpoint-b"])
             : undefined,
         headMix: args["head-mix"] ? String(args["head-mix"]) : undefined,
+        executorConfig: inlineExecutorConfig,
+        executorConfigPath,
         useSearchPlanner: Boolean(args.search),
         searchPlans:
             args["search-plans"] !== undefined
@@ -202,8 +219,13 @@ async function main() {
     const mixNote = cfg.checkpointPathB
         ? `, headMix=${cfg.headMix ?? "A-A-A-A-AB"}`
         : "";
+    const execCfgNote = cfg.executorConfigPath
+        ? `, execCfg=${path.basename(cfg.executorConfigPath)}`
+        : cfg.executorConfig
+          ? `, execCfg=inline(${Object.keys(cfg.executorConfig).length})`
+          : "";
     console.log(
-        `Initialized LiveAdmiralDaemon as '${info.alias}' on ${gameLabel} at tick ${info.tick}${startNote} [mode=${mode}, rps=${cfg.maxRequestsPerSecond}, reserve=${cfg.cashReserveCredits}cr, specReserve=${cfg.specialistReserveTokens}${mixNote}].`,
+        `Initialized LiveAdmiralDaemon as '${info.alias}' on ${gameLabel} at tick ${info.tick}${startNote} [mode=${mode}, rps=${cfg.maxRequestsPerSecond}, reserve=${cfg.cashReserveCredits}cr, specReserve=${cfg.specialistReserveTokens}${mixNote}${execCfgNote}].`,
     );
 
     if (args.once) {

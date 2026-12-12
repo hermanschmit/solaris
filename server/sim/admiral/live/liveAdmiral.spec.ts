@@ -24,6 +24,7 @@ import {
     estimateScheduledActionsReserve,
     formatLiveAction,
     hydrateShadowFromGalaxy,
+    parseExecutorConfigJson,
     parseNotesDirectives,
     recordAiCommittedCarriers,
     recordShadowTickActions,
@@ -3039,6 +3040,234 @@ describe("Live Diplomatic Admiral stack", () => {
             expect(
                 alerts.some((a) => a.code === "UNRECALLABLE_FLEET"),
             ).toBeFalse();
+        });
+    });
+
+    describe("TacticalExecutorConfig (--executor-config) loading & hot-reload", () => {
+        it("parses flat JSON, wrapped { config } JSON, reports unknown keys, and rejects invalid shapes", () => {
+            const flat = parseExecutorConfigJson(
+                JSON.stringify({
+                    frontierNearMult: 2.15,
+                    borderGuardCap: 18,
+                }),
+            );
+            expect(flat.config).toEqual({
+                frontierNearMult: 2.15,
+                borderGuardCap: 18,
+            });
+            expect(flat.unknownKeys).toEqual([]);
+
+            const wrapped = parseExecutorConfigJson(
+                JSON.stringify({
+                    meta: { trial: 42 },
+                    config: {
+                        frontierNearMult: 2.6,
+                        bogusParam: 99,
+                    },
+                }),
+            );
+            expect(wrapped.config).toEqual({
+                frontierNearMult: 2.6,
+                bogusParam: 99,
+            } as any);
+            expect(wrapped.unknownKeys).toEqual(["bogusParam"]);
+
+            expect(() => parseExecutorConfigJson("[1, 2, 3]")).toThrowError(
+                /plain JSON object/,
+            );
+            expect(() => parseExecutorConfigJson('"hello"')).toThrowError(
+                /plain JSON object/,
+            );
+            expect(() => parseExecutorConfigJson("{not-json")).toThrow();
+        });
+
+        it("hot-reloads file changes on mtimeMs, falls back safely on malformed edits, and merges inline overrides", () => {
+            const tmpDir = fs.mkdtempSync(
+                path.join(os.tmpdir(), "solaris-live-exec-cfg-"),
+            );
+            const cfgFile = path.join(tmpDir, "best_config.json");
+            const stateFile = path.join(tmpDir, "state.sqlite");
+            const alerts: LiveAlert[] = [];
+
+            try {
+                // Missing file throws in strict mode (startup)
+                const missingDaemon = new LiveAdmiralDaemon({
+                    apiUrl: "http://example.test",
+                    gameId: "g_exec_missing",
+                    mode: "advisor",
+                    autoReady: false,
+                    cashReserveCredits: 100,
+                    neutralBorderPosture: "defend",
+                    maxRequestsPerSecond: 100,
+                    carrierGraceTicks: 2,
+                    allowEmergencyDefenseReserveDip: true,
+                    tickOffsetMs: 0,
+                    pollIntervalMs: 1000,
+                    deadlineSafetyMs: 0,
+                    statePath: stateFile,
+                    enableSockets: false,
+                    executorConfigPath: cfgFile,
+                });
+                expect(() =>
+                    missingDaemon.resolveExecutorConfig(0, { strict: true }),
+                ).toThrow();
+
+                // Initial valid file + inline override
+                fs.writeFileSync(
+                    cfgFile,
+                    JSON.stringify({
+                        frontierNearMult: 2.1,
+                        borderGuardCap: 15,
+                    }),
+                    "utf8",
+                );
+                const t1 = new Date(Date.now() - 10_000);
+                fs.utimesSync(cfgFile, t1, t1);
+
+                const daemon = new LiveAdmiralDaemon({
+                    apiUrl: "http://example.test",
+                    gameId: "g_exec_hot",
+                    mode: "advisor",
+                    autoReady: false,
+                    cashReserveCredits: 100,
+                    neutralBorderPosture: "defend",
+                    maxRequestsPerSecond: 100,
+                    carrierGraceTicks: 2,
+                    allowEmergencyDefenseReserveDip: true,
+                    tickOffsetMs: 0,
+                    pollIntervalMs: 1000,
+                    deadlineSafetyMs: 0,
+                    statePath: stateFile,
+                    enableSockets: false,
+                    executorConfigPath: cfgFile,
+                    executorConfig: {
+                        borderGuardCap: 30,
+                    },
+                    onAlert: (a) => alerts.push(a),
+                });
+
+                const initial = daemon.resolveExecutorConfig(1, {
+                    strict: true,
+                });
+                expect(initial).toEqual({
+                    frontierNearMult: 2.1,
+                    borderGuardCap: 30,
+                });
+                expect(
+                    alerts.some((a) => a.code === "EXECUTOR_CONFIG_RELOADED"),
+                ).toBeFalse();
+
+                // Update file with a newer mtime -> hot-reloads and emits EXECUTOR_CONFIG_RELOADED
+                fs.writeFileSync(
+                    cfgFile,
+                    JSON.stringify({
+                        frontierNearMult: 2.75,
+                        borderGuardCap: 12,
+                    }),
+                    "utf8",
+                );
+                const t2 = new Date(Date.now() - 5_000);
+                fs.utimesSync(cfgFile, t2, t2);
+
+                const reloaded = daemon.resolveExecutorConfig(2);
+                expect(reloaded).toEqual({
+                    frontierNearMult: 2.75,
+                    borderGuardCap: 30,
+                });
+                expect(
+                    alerts.some((a) => a.code === "EXECUTOR_CONFIG_RELOADED"),
+                ).toBeTrue();
+
+                // Corrupt mid-edit file -> keeps previous valid config & emits EXECUTOR_CONFIG_WARNING
+                fs.writeFileSync(cfgFile, "{ invalid json", "utf8");
+                const t3 = new Date(Date.now());
+                fs.utimesSync(cfgFile, t3, t3);
+
+                const fallback = daemon.resolveExecutorConfig(3);
+                expect(fallback).toEqual({
+                    frontierNearMult: 2.75,
+                    borderGuardCap: 30,
+                });
+                expect(
+                    alerts.some((a) => a.code === "EXECUTOR_CONFIG_WARNING"),
+                ).toBeTrue();
+            } finally {
+                fs.rmSync(tmpDir, { recursive: true, force: true });
+            }
+        });
+
+        it("forwards executorConfig through recordShadowTickActions into TacticalExecutor.executeTick", async () => {
+            const { engine, executor } = createShadowEngine();
+            engine.seed(77);
+            const shadowGame = await engine.createGame(
+                engine.loadSettings("standard"),
+            );
+            const me = shadowGame.galaxy.players[0];
+            const mem = new SeatMemory(shadowGame.galaxy.stars.length);
+            mem.update(engine, shadowGame, me);
+
+            const capturedOptions: any[] = [];
+            const origExecuteTick = executor.executeTick.bind(executor);
+            spyOn(executor, "executeTick").and.callFake(
+                (
+                    g: any,
+                    p: any,
+                    dec: any,
+                    believedInd: any,
+                    viewStars: any,
+                    opts?: any,
+                ) => {
+                    capturedOptions.push(opts);
+                    return origExecuteTick(
+                        g,
+                        p,
+                        dec,
+                        believedInd,
+                        viewStars,
+                        opts,
+                    );
+                },
+            );
+
+            const customExecCfg = {
+                frontierNearMult: 2.85,
+                borderGuardCap: 14,
+            };
+
+            await recordShadowTickActions({
+                engine,
+                executor,
+                shadowGame,
+                mySeatIndex: 0,
+                seatMemory: mem,
+                view: mem.view!,
+                decision: {
+                    budgetSplit: [0.4, 0.3, 0.15, 0.1, 0.05],
+                    attackDesire: new Array(shadowGame.galaxy.stars.length).fill(
+                        0,
+                    ),
+                    attackMargin: 1.3,
+                    autoCarrierSpecialist: false,
+                },
+                researchActions: [],
+                diplomacy: buildDiplomaticPolicy({
+                    myPlayerId: me._id.toString(),
+                    players: shadowGame.galaxy.players.map((p: any) => ({
+                        _id: p._id.toString(),
+                        alias: p.alias,
+                    })),
+                    diplomaticStatuses: [],
+                    neutralBorderPosture: "defend",
+                    tick: 1,
+                }),
+                pinnedCarrierIds: new Set<string>(),
+                cashReserveCredits: 100,
+                scheduledActionCredits: 0,
+                executorConfig: customExecCfg,
+            });
+
+            expect(capturedOptions.length).toBe(1);
+            expect(capturedOptions[0]?.executorConfig).toEqual(customExecCfg);
         });
     });
 });

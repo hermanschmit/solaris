@@ -1,8 +1,13 @@
 import "../../env";
+import fs from "fs";
 import { SeatMemory, seatFrame } from "../../fog";
 import { VISIBLE, HIDDEN } from "../../beliefData";
 import { BeliefWorld } from "../admiralEnv";
-import { AdmiralDecision } from "../tacticalExecutor";
+import {
+    AdmiralDecision,
+    DEFAULT_TACTICAL_EXECUTOR_CONFIG,
+    TacticalExecutorConfig,
+} from "../tacticalExecutor";
 import {
     DiplomaticPolicy,
     buildDiplomaticPolicy,
@@ -104,6 +109,52 @@ export function computeNextTickDate(
     return null;
 }
 
+const KNOWN_EXECUTOR_CONFIG_KEYS = new Set<string>(
+    Object.keys(DEFAULT_TACTICAL_EXECUTOR_CONFIG),
+);
+
+/**
+ * Parses a JSON string representing a `Partial<TacticalExecutorConfig>` (either
+ * a flat object like `best_config.json` from `tune_tactical_executor.py`, or a
+ * wrapper `{ config: { ... } }`) and returns the validated object plus any
+ * unrecognized key names.
+ */
+export function parseExecutorConfigJson(raw: string): {
+    config: Partial<TacticalExecutorConfig>;
+    unknownKeys: string[];
+} {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error(
+            "TacticalExecutorConfig JSON must be a plain JSON object.",
+        );
+    }
+    const candidate =
+        parsed.config &&
+        typeof parsed.config === "object" &&
+        !Array.isArray(parsed.config) &&
+        Object.keys(parsed).every(
+            (k) =>
+                k === "config" ||
+                !KNOWN_EXECUTOR_CONFIG_KEYS.has(k),
+        )
+            ? parsed.config
+            : parsed;
+
+    const unknownKeys: string[] = [];
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(candidate)) {
+        if (!KNOWN_EXECUTOR_CONFIG_KEYS.has(k)) {
+            unknownKeys.push(k);
+        }
+        out[k] = v;
+    }
+    return {
+        config: out as Partial<TacticalExecutorConfig>,
+        unknownKeys,
+    };
+}
+
 export class LiveAdmiralDaemon {
     readonly config: LiveDaemonConfig;
     readonly client: SolarisLiveClient;
@@ -129,6 +180,9 @@ export class LiveAdmiralDaemon {
     private monthlyBannedStarSpecs: number[] = [];
     private monthlyBannedCarrierSpecs: number[] = [];
     private playerAliasById = new Map<string, string>();
+    private cachedFileExecutorConfig: Partial<TacticalExecutorConfig> | null =
+        null;
+    private cachedFileExecutorConfigMtimeMs = -1;
 
     constructor(config: LiveDaemonConfig) {
         this.config = config;
@@ -149,6 +203,81 @@ export class LiveAdmiralDaemon {
 
     getPlayerId(): string | null {
         return this.myPlayerId;
+    }
+
+    /**
+     * Resolves the active `Partial<TacticalExecutorConfig>` for this tick.
+     * When `config.executorConfigPath` is set, checks file `mtimeMs` and
+     * hot-reloads on change (falling back to the last valid config with a
+     * warning alert if a mid-edit reload fails; throwing on initial startup
+     * when `strict === true`). Inline `config.executorConfig` keys take
+     * precedence over file keys.
+     */
+    resolveExecutorConfig(
+        tick = 0,
+        options?: { strict?: boolean },
+    ): Partial<TacticalExecutorConfig> | undefined {
+        const cfgPath = this.config.executorConfigPath;
+        if (cfgPath) {
+            try {
+                const st = fs.statSync(cfgPath);
+                if (st.mtimeMs !== this.cachedFileExecutorConfigMtimeMs) {
+                    const raw = fs.readFileSync(cfgPath, "utf8");
+                    const { config: parsed, unknownKeys } =
+                        parseExecutorConfigJson(raw);
+                    const wasLoaded =
+                        this.cachedFileExecutorConfigMtimeMs >= 0;
+                    this.cachedFileExecutorConfig = parsed;
+                    this.cachedFileExecutorConfigMtimeMs = st.mtimeMs;
+
+                    if (unknownKeys.length > 0) {
+                        this.emitAlert({
+                            timestamp: new Date().toISOString(),
+                            tick,
+                            severity: "warn",
+                            code: "EXECUTOR_CONFIG_WARNING",
+                            message: `Ignoring/passing unrecognized TacticalExecutorConfig key(s) from '${cfgPath}': ${unknownKeys.join(", ")}`,
+                            details: { path: cfgPath, unknownKeys },
+                        });
+                    }
+                    if (wasLoaded) {
+                        this.emitAlert({
+                            timestamp: new Date().toISOString(),
+                            tick,
+                            severity: "info",
+                            code: "EXECUTOR_CONFIG_RELOADED",
+                            message: `Hot-reloaded TacticalExecutorConfig from '${cfgPath}' (${Object.keys(parsed).length} key(s)).`,
+                            details: {
+                                path: cfgPath,
+                                keys: Object.keys(parsed),
+                            },
+                        });
+                    }
+                }
+            } catch (err: any) {
+                if (options?.strict) {
+                    throw new Error(
+                        `Failed to load TacticalExecutorConfig from '${cfgPath}': ${err?.message ?? err}`,
+                    );
+                }
+                this.emitAlert({
+                    timestamp: new Date().toISOString(),
+                    tick,
+                    severity: "warn",
+                    code: "EXECUTOR_CONFIG_WARNING",
+                    message: `Failed to reload TacticalExecutorConfig from '${cfgPath}' (${err?.message ?? err}); keeping previous valid config.`,
+                    details: { path: cfgPath },
+                });
+            }
+        }
+
+        const fileCfg = this.cachedFileExecutorConfig;
+        const inlineCfg = this.config.executorConfig;
+        if (!fileCfg && !inlineCfg) return undefined;
+        return {
+            ...(fileCfg ?? {}),
+            ...(inlineCfg ?? {}),
+        };
     }
 
     private sleepInterruptible(ms: number): Promise<void> {
@@ -260,6 +389,7 @@ export class LiveAdmiralDaemon {
         startDate?: string | null;
         tick: number;
     }> {
+        this.resolveExecutorConfig(0, { strict: true });
         await this.client.login();
 
         // Wire callbacks early so auth-renewal / expiry alerts work during lobby wait too:
@@ -947,6 +1077,8 @@ export class LiveAdmiralDaemon {
             ...this.monthlyBannedStarSpecs,
         ];
 
+        const executorConfig = this.resolveExecutorConfig(tick);
+
         // 6. Query Python `AdmiralNet` + `BeliefTracker` (with optional 1-cycle lookahead).
         let chosenDecision: AdmiralDecision;
         let resLogits: number[];
@@ -973,6 +1105,7 @@ export class LiveAdmiralDaemon {
                 diplomacy,
                 pinnedCarrierIds,
                 cashReserve,
+                executorConfig,
             });
         } else {
             const pyOut = await this.python.decide({
@@ -1032,6 +1165,7 @@ export class LiveAdmiralDaemon {
             allowEmergencySpecialistDip:
                 this.config.allowEmergencySpecialistDip ?? true,
             bannedStarSpecialists: new Set(allBannedStarSpecs),
+            executorConfig,
         });
         for (const a of recorded.alerts) {
             recordAlert(a);
@@ -1210,9 +1344,17 @@ export class LiveAdmiralDaemon {
         diplomacy: DiplomaticPolicy;
         pinnedCarrierIds: ReadonlySet<string>;
         cashReserve: number;
+        executorConfig?: Partial<TacticalExecutorConfig>;
     }): Promise<AdmiralDecision> {
-        const { hyd, plans, worlds, diplomacy, pinnedCarrierIds, cashReserve } =
-            params;
+        const {
+            hyd,
+            plans,
+            worlds,
+            diplomacy,
+            pinnedCarrierIds,
+            cashReserve,
+            executorConfig,
+        } = params;
         if (plans.length <= 1) return plans[0] ?? {};
 
         const engine = this.shadow.engine;
@@ -1287,6 +1429,7 @@ export class LiveAdmiralDaemon {
                                 pinnedCarrierIds,
                                 respectIgnoreBulkUpgrade: true,
                                 cashReserveCredits: cashReserve,
+                                executorConfig,
                             },
                         );
                         await engine.tick(simGame, 1);
