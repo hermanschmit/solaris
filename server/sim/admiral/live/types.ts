@@ -1,4 +1,5 @@
 import { InfrastructureType } from "../../../services/types/Star";
+import { TacticalExecutorConfig } from "../tacticalExecutor";
 
 export type OperatingMode =
     "paused" | "advisor" | "approval" | "autonomous" | "override";
@@ -126,7 +127,9 @@ export type LiveAlertCode =
     | "CHAT_MESSAGE_NOTIFICATION"
     | "WAITING_FOR_PLAYERS"
     | "AUTH_RENEWED"
-    | "AUTO_READY_SKIPPED";
+    | "AUTO_READY_SKIPPED"
+    | "EXECUTOR_CONFIG_RELOADED"
+    | "EXECUTOR_CONFIG_WARNING";
 
 export interface LiveAlert {
     timestamp: string;
@@ -257,6 +260,8 @@ export interface LiveDaemonConfig {
     checkpointPath?: string;
     checkpointPathB?: string;
     headMix?: string;
+    executorConfig?: Partial<TacticalExecutorConfig>;
+    executorConfigPath?: string;
     useSearchPlanner?: boolean;
     searchPlans?: number;
     searchWorlds?: number;
