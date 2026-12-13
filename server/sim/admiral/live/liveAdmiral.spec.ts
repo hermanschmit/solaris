@@ -3494,4 +3494,179 @@ describe("Live Diplomatic Admiral stack", () => {
             expect(html).toContain("Enemy Unseen-Ship Conservation");
         });
     });
+
+    describe("Stale multi-hop waypoint pruning on ownership & diplomacy changes", () => {
+        it("emits SaveWaypoints truncating downstream legs when a friendly stop flips to enemy or diplomacy forbids it", async () => {
+            const { engine, executor } = createShadowEngine();
+            engine.seed(88);
+            const game = await engine.createGame(
+                engine.loadSettings("standard"),
+            );
+            game.state.tick = 10;
+            const me = game.galaxy.players[0];
+            const foe = game.galaxy.players[1];
+            const ally = game.galaxy.players[2];
+            me.credits = 0;
+            game.galaxy.carriers = [];
+
+            const ownStars = game.galaxy.stars.filter(
+                (s) => s.ownedByPlayerId?.toString() === me._id.toString(),
+            );
+            const foeStar = game.galaxy.stars.find(
+                (s) => s.ownedByPlayerId?.toString() === foe._id.toString(),
+            )!;
+            const allyStar = game.galaxy.stars.find(
+                (s) => s.ownedByPlayerId?.toString() === ally._id.toString(),
+            )!;
+            const rear = ownStars[0];
+            const alkonost = ownStars[1];
+            foeStar.ships = 120;
+            foeStar.shipsActual = 120;
+            allyStar.ships = 5;
+            allyStar.shipsActual = 5;
+
+            const loraId = new mongoose.Types.ObjectId();
+            const dipCarrierId = new mongoose.Types.ObjectId();
+            game.galaxy.carriers.push(
+                {
+                    _id: loraId,
+                    name: "Lora 1",
+                    ownedByPlayerId: me._id,
+                    orbiting: null,
+                    isGift: false,
+                    isScuttled: false,
+                    ships: 13,
+                    specialistId: null,
+                    location: { ...rear.location },
+                    locationNext: { ...alkonost.location },
+                    waypointsLooped: true,
+                    waypoints: [
+                        {
+                            _id: new mongoose.Types.ObjectId(),
+                            source: rear._id,
+                            destination: alkonost._id,
+                            action: "nothing",
+                            actionShips: 0,
+                            delayTicks: 0,
+                        },
+                        {
+                            _id: new mongoose.Types.ObjectId(),
+                            source: alkonost._id,
+                            destination: foeStar._id,
+                            action: "dropAll",
+                            actionShips: 0,
+                            delayTicks: 0,
+                        },
+                        {
+                            _id: new mongoose.Types.ObjectId(),
+                            source: foeStar._id,
+                            destination: rear._id,
+                            action: "nothing",
+                            actionShips: 0,
+                            delayTicks: 0,
+                        },
+                    ],
+                } as any,
+                {
+                    _id: dipCarrierId,
+                    name: "AllyTransit 1",
+                    ownedByPlayerId: me._id,
+                    orbiting: null,
+                    isGift: false,
+                    isScuttled: false,
+                    ships: 25,
+                    specialistId: null,
+                    location: { ...rear.location },
+                    locationNext: { ...alkonost.location },
+                    waypointsLooped: false,
+                    waypoints: [
+                        {
+                            _id: new mongoose.Types.ObjectId(),
+                            source: rear._id,
+                            destination: alkonost._id,
+                            action: "nothing",
+                            actionShips: 0,
+                            delayTicks: 0,
+                        },
+                        {
+                            _id: new mongoose.Types.ObjectId(),
+                            source: alkonost._id,
+                            destination: allyStar._id,
+                            action: "dropAll",
+                            actionShips: 0,
+                            delayTicks: 0,
+                        },
+                    ],
+                } as any,
+            );
+
+            const mem = new SeatMemory(game.galaxy.stars.length);
+            mem.update(engine, game, me);
+
+            const diplomacy = buildDiplomaticPolicy({
+                myPlayerId: me._id.toString(),
+                players: game.galaxy.players.map((p: any) => ({
+                    _id: p._id.toString(),
+                    alias: p.alias,
+                })),
+                diplomaticStatuses: [
+                    {
+                        playerIdFrom: me._id.toString(),
+                        playerIdTo: ally._id.toString(),
+                        playerFromAlias: me.alias,
+                        playerToAlias: ally.alias,
+                        statusFrom: "allies",
+                        statusTo: "allies",
+                        actualStatus: "allies",
+                    },
+                ],
+                neutralBorderPosture: "defend",
+                tick: 10,
+            });
+
+            const plan = await recordShadowTickActions({
+                engine,
+                executor,
+                shadowGame: game,
+                mySeatIndex: 0,
+                seatMemory: mem,
+                view: mem.view!,
+                decision: {
+                    budgetSplit: [0.4, 0.3, 0.15, 0.1, 0.05],
+                    attackDesire: new Array(game.galaxy.stars.length).fill(0),
+                    attackMargin: 1.35,
+                    autoCarrierSpecialist: false,
+                },
+                researchActions: [],
+                diplomacy,
+                pinnedCarrierIds: new Set<string>(),
+                cashReserveCredits: 100,
+                scheduledActionCredits: 0,
+            });
+
+            const loraSave = plan.actions.find(
+                (a) =>
+                    a.type === "SaveWaypoints" &&
+                    a.carrierId === loraId.toString(),
+            ) as any;
+            expect(loraSave).toBeDefined();
+            expect(loraSave.waypoints.length).toBe(1);
+            expect(loraSave.waypoints[0].destination).toBe(
+                alkonost._id.toString(),
+            );
+            expect(loraSave.looped).toBeFalse();
+
+            const dipSave = plan.actions.find(
+                (a) =>
+                    a.type === "SaveWaypoints" &&
+                    a.carrierId === dipCarrierId.toString(),
+            ) as any;
+            expect(dipSave).toBeDefined();
+            expect(dipSave.waypoints.length).toBe(1);
+            expect(dipSave.waypoints[0].destination).toBe(
+                alkonost._id.toString(),
+            );
+            expect(dipSave.looped).toBeFalse();
+        });
+    });
 });

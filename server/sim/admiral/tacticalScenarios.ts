@@ -4096,6 +4096,151 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
             };
         },
     },
+
+    // =========================================================================
+    // 35. STALE MULTI-HOP FERRY: LOST FRONTIER STAR (Alkonost -> Arietis)
+    // =========================================================================
+    {
+        id: "stale-ferry-lost-frontier-star",
+        category: "logistics-holdability",
+        title: "Truncate in-flight multi-hop ferry when a future friendly stop flips to a heavily defended enemy star",
+        description:
+            "A 13-ship backline ferry is mid-flight to friendly Alkonost with pre-queued waypoints continuing to Arietis, which has since fallen to an enemy with 120 ships. TacticalExecutor must prune the stale Arietis leg so the ferry stops safely at Alkonost instead of suiciding.",
+        setup: (speed) => ({
+            stars: [
+                { key: "Rear", owner: 0, x: -speed * 6, y: 0, ships: 10 },
+                { key: "Alkonost", owner: 0, x: 0, y: 0, ships: 20 },
+                { key: "Arietis", owner: 1, x: speed * 4, y: 0, ships: 120 },
+            ],
+            carriers: [
+                {
+                    key: "Lora1",
+                    owner: 0,
+                    x: -speed * 2,
+                    y: 0,
+                    ships: 13,
+                    waypoints: [
+                        {
+                            source: "Rear",
+                            destination: "Alkonost",
+                            action: "nothing",
+                        },
+                        {
+                            source: "Alkonost",
+                            destination: "Arietis",
+                            action: "dropAll",
+                        },
+                        {
+                            source: "Arietis",
+                            destination: "Alkonost",
+                            action: "nothing",
+                        },
+                        {
+                            source: "Alkonost",
+                            destination: "Rear",
+                            action: "nothing",
+                        },
+                    ],
+                },
+            ],
+            p0Credits: 0,
+            p1Credits: 0,
+            opponentMode: "scripted",
+            ticks: 10,
+            decision0: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            }),
+            decision1: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            }),
+        }),
+        evaluate: (ctx) => {
+            const p0Ships = puzzlePlayerShips(ctx, ctx.p0);
+            const passed = p0Ships >= 43;
+            return {
+                passed,
+                summary: passed
+                    ? `Truncated stale Arietis ferry leg at Alkonost (p0Ships=${p0Ships}/43 preserved)`
+                    : `Ferry flew into lost frontier star Arietis (p0Ships dropped to ${p0Ships}/43)`,
+                details: { p0Ships },
+            };
+        },
+    },
+
+    // =========================================================================
+    // 36. STALE EXPANSION CHAIN: STOLEN NEUTRAL STAR MID-CHAIN
+    // =========================================================================
+    {
+        id: "stale-expansion-chain-stolen-star",
+        category: "logistics-holdability",
+        title: "Truncate in-flight expansion claim chain when a downstream neutral star is captured by an enemy",
+        description:
+            "A 2-ship expansion explorer is mid-flight to unowned Claim1 with pre-queued hops to Stolen2 -> Claim3, where an enemy has already captured Stolen2 with 8 ships. TacticalExecutor must truncate the chain after Claim1 so the explorer claims Claim1 and survives.",
+        setup: (speed) => ({
+            stars: [
+                { key: "Home", owner: 0, x: 0, y: 0, ships: 5 },
+                { key: "Claim1", owner: null, x: speed * 2, y: 0, ships: 0 },
+                { key: "Stolen2", owner: 1, x: speed * 5, y: 0, ships: 8 },
+                { key: "Claim3", owner: null, x: speed * 8, y: 0, ships: 0 },
+            ],
+            carriers: [
+                {
+                    key: "Explorer1",
+                    owner: 0,
+                    x: speed * 1,
+                    y: 0,
+                    ships: 2,
+                    waypoints: [
+                        {
+                            source: "Home",
+                            destination: "Claim1",
+                            action: "nothing",
+                        },
+                        {
+                            source: "Claim1",
+                            destination: "Stolen2",
+                            action: "nothing",
+                        },
+                        {
+                            source: "Stolen2",
+                            destination: "Claim3",
+                            action: "nothing",
+                        },
+                    ],
+                },
+            ],
+            p0Credits: 0,
+            p1Credits: 0,
+            opponentMode: "scripted",
+            ticks: 8,
+            decision0: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            }),
+            decision1: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            }),
+        }),
+        evaluate: (ctx) => {
+            const claimed1 = owns(ctx.star("Claim1"), ctx.p0);
+            const p0Ships = puzzlePlayerShips(ctx, ctx.p0);
+            const passed = claimed1 && p0Ships >= 7;
+            return {
+                passed,
+                summary: passed
+                    ? `Claimed Claim1 and truncated stolen Stolen2 leg (p0Ships=${p0Ships}/7 preserved)`
+                    : `Explorer failed or suicided into stolen star Stolen2 (claimed1=${claimed1}, p0Ships=${p0Ships}/7)`,
+                details: { claimed1, p0Ships },
+            };
+        },
+    },
 ];
 
 // Standalone CLI scorecard runner

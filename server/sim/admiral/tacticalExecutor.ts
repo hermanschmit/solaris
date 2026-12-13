@@ -716,6 +716,188 @@ export class TacticalExecutor {
         return (player.credits ?? 0) - reserveCredits >= cost;
     }
 
+    /**
+     * Re-evaluates queued waypoints on all unpinned own carriers whenever star
+     * ownership or diplomatic status changes:
+     * - Truncates future hops into stars that flipped to an enemy garrison the
+     *   combined friendly force heading to that star cannot defeat (e.g. a lost
+     *   frontier ferry stop like Alkonost -> Arietis, a stolen neutral star in
+     *   an expansion claim chain, or an ally-turned-enemy transit stop).
+     * - Truncates future hops into stars owned by `ALLIED` / `PROTECTED` players
+     *   (outside valid allied transit hops) or contested neutrals when diplomacy
+     *   forbids them.
+     * - Respects Solaris's mid-flight lock on `waypoints[0]`: when a carrier is
+     *   in transit (`!c.orbiting`), `waypoints[0]` is never altered, and only
+     *   `waypoints[1..]` / `waypointsLooped` are pruned.
+     */
+    private _pruneStaleCarrierWaypoints(
+        game: Game,
+        player: Player,
+        pid: string,
+        stars: Star[],
+        starIndexById: Map<string, number>,
+        decision: AdmiralDecision,
+        believedIndustry?: (starIndex: number) => number | undefined,
+        starVisibility?: Uint8Array | null,
+    ): void {
+        const dip = this.activeOptions?.diplomacy;
+
+        // Precompute total own ships committed to each star across all own
+        // carriers so synchronized multi-carrier assaults are not misclassified
+        // as underpowered solo strikes.
+        const committedOwnByStar = new Map<number, number>();
+        for (const c of game.galaxy.carriers) {
+            if (
+                c.ownedByPlayerId?.toString() !== pid ||
+                c.isGift ||
+                c.isScuttled ||
+                !c.waypoints?.length
+            ) {
+                continue;
+            }
+            const seen = new Set<number>();
+            const cShips = c.ships ?? 0;
+            for (const wp of c.waypoints) {
+                const dIdx = starIndexById.get(wp.destination.toString());
+                if (dIdx !== undefined && !seen.has(dIdx)) {
+                    seen.add(dIdx);
+                    committedOwnByStar.set(
+                        dIdx,
+                        (committedOwnByStar.get(dIdx) ?? 0) + cShips,
+                    );
+                }
+            }
+        }
+
+        const isForbiddenDestRaw = (starIdx: number): boolean => {
+            if (!dip) return false;
+            const s = stars[starIdx];
+            const owner = s.ownedByPlayerId?.toString() ?? null;
+            if (!owner) {
+                return Boolean(this.activeContestedStars?.has(starIdx));
+            }
+            if (owner === pid) return false;
+            return dip.isProtected(owner) || dip.isAllied(owner);
+        };
+
+        const isForbiddenDiplomaticHop = (
+            starIdx: number,
+            waypoints: any[],
+            hopIdx: number,
+        ): boolean => {
+            if (!dip) return false;
+            const s = stars[starIdx];
+            const owner = s.ownedByPlayerId?.toString() ?? null;
+            if (!owner) {
+                return Boolean(this.activeContestedStars?.has(starIdx));
+            }
+            if (owner === pid) return false;
+            if (dip.isProtected(owner)) return true;
+            if (dip.isAllied(owner)) {
+                if (
+                    hopIdx < waypoints.length - 1 &&
+                    (waypoints[hopIdx]?.action ?? "nothing") === "nothing"
+                ) {
+                    const lastIdx = starIndexById.get(
+                        waypoints[waypoints.length - 1].destination.toString(),
+                    );
+                    if (lastIdx !== undefined && !isForbiddenDestRaw(lastIdx)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            return false;
+        };
+
+        for (const c of game.galaxy.carriers) {
+            if (
+                c.ownedByPlayerId?.toString() !== pid ||
+                c.isGift ||
+                c.isScuttled ||
+                !c.waypoints?.length ||
+                this._isCarrierPinned(c)
+            ) {
+                continue;
+            }
+
+            let extraAttackerWep = 0;
+            if (c.specialistId != null) {
+                const spec =
+                    this.container.specialistService.getByIdCarrier(
+                        c.specialistId,
+                    );
+                extraAttackerWep = spec?.modifiers?.local?.weapons ?? 0;
+            }
+
+            let badHop = -1;
+            for (let k = 0; k < c.waypoints.length; k++) {
+                const wp = c.waypoints[k];
+                const dIdx = starIndexById.get(wp.destination.toString());
+                if (dIdx === undefined) continue;
+
+                if (isForbiddenDiplomaticHop(dIdx, c.waypoints, k)) {
+                    badHop = k;
+                    break;
+                }
+
+                const dStar = stars[dIdx];
+                const dOwner = dStar.ownedByPlayerId?.toString() ?? null;
+                if (
+                    dOwner &&
+                    dOwner !== pid &&
+                    this._isEnemy(game, player, dStar.ownedByPlayerId)
+                ) {
+                    const isVisible =
+                        starVisibility == null ||
+                        starVisibility[dIdx] === VISIBLE;
+                    const belShips = decision.beliefs?.ships?.[dIdx] ?? null;
+                    const knownShips = dStar.shipsActual ?? dStar.ships;
+                    const hasGarrisonInfo =
+                        (isVisible && knownShips != null) ||
+                        belShips != null ||
+                        (this.cfg.exactCombatAndFogSizing &&
+                            this.cfg.hiddenGarrisonEnemyMeanMult > 0);
+                    if (!hasGarrisonInfo) continue;
+
+                    const req = this._requiredShipsForTarget(
+                        game,
+                        player,
+                        dStar,
+                        dIdx,
+                        0,
+                        1.0,
+                        believedIndustry,
+                        extraAttackerWep,
+                        0,
+                        belShips,
+                    );
+                    const committed =
+                        committedOwnByStar.get(dIdx) ?? c.ships ?? 0;
+                    if (req > 0 && committed < req) {
+                        badHop = k;
+                        break;
+                    }
+                }
+            }
+
+            if (badHop < 0) continue;
+
+            if (c.orbiting != null) {
+                c.waypoints = c.waypoints.slice(0, badHop);
+                c.waypointsLooped = false;
+            } else if (badHop === 0) {
+                if (c.waypoints.length > 1 || c.waypointsLooped) {
+                    c.waypoints = [c.waypoints[0]];
+                    c.waypointsLooped = false;
+                }
+            } else {
+                c.waypoints = c.waypoints.slice(0, badHop);
+                c.waypointsLooped = false;
+            }
+        }
+    }
+
     async executeTick(
         game: Game,
         player: Player,
@@ -892,6 +1074,20 @@ export class TacticalExecutor {
                     player.researchingNow = "specialists" as any;
                 }
             }
+
+            // 0. Prune stale multi-hop carrier waypoints whenever star ownership
+            //    or diplomatic status changed (lost frontier ferry stops, stolen
+            //    expansion-chain neutrals, or diplomatic flips).
+            this._pruneStaleCarrierWaypoints(
+                game,
+                player,
+                pid,
+                stars,
+                starIndexById,
+                decision,
+                believedIndustry,
+                starVisibility,
+            );
 
             // 1. Pool ships on idle orbiting own carriers back onto their stars so
             //    garrison/attack/defense allocation sees one unified ship pool.
