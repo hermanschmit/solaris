@@ -1,5 +1,6 @@
 import "../env";
 import { AdmiralEnv } from "./admiralEnv";
+import { ALL_TACTICAL_SCENARIOS_ON } from "./tacticalExecutor";
 import {
     TACTICAL_SCENARIOS,
     buildScenario,
@@ -54,6 +55,7 @@ describe("TacticalExecutor synthetic scenarios", () => {
             it(`[${scenario.category}] ${scenario.id}: ${scenario.title}`, async () => {
                 const { result } = await runScenario(scenario, {
                     clutter: false,
+                    executorConfig: ALL_TACTICAL_SCENARIOS_ON,
                 });
                 expect(result.passed).withContext(result.summary).toBeTrue();
             });
@@ -65,6 +67,7 @@ describe("TacticalExecutor synthetic scenarios", () => {
             it(`[${scenario.category}] ${scenario.id} (cluttered): ${scenario.title}`, async () => {
                 const { ctx, result } = await runScenario(scenario, {
                     clutter: { count: 150 },
+                    executorConfig: ALL_TACTICAL_SCENARIOS_ON,
                 });
                 expect(result.passed)
                     .withContext(

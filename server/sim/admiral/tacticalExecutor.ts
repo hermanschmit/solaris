@@ -259,6 +259,36 @@ export const DEFAULT_TACTICAL_EXECUTOR_CONFIG: TacticalExecutorConfig = {
     specialistsTechTargetLevel: 0,
 
     // Tactical scenario strategy switches & scale-invariant relative thresholds
+    // (promoted from Optuna --tactical-only run + holdExposureCutoff=0.75 sweep;
+    // +0.456 ± 0.099 vs v1 / +0.164 ± 0.101 vs Axis-1 baseline, +0.143 at 0.75).
+    defensiveSpecialistTriage: true,
+    defensiveSpecMinEmpireShare: 0.9022,
+    explorerDefensiveRush: true,
+    explorerRushMinEmpireShare: 0.8427,
+    evacuateDebuffCarriers: false,
+    scuttleDebuffMinEmpireShare: 0.2562,
+    evacuateAvoidC2c: false,
+    multiWaveDefense: true,
+    emergencyWarpGateDefense: true,
+    emergencyWarpGateMaxCostRatio: 0.4137,
+    scorchedEarthDoomedStar: true,
+    demolitionControllerMinEmpireShare: 0.441,
+    offenseReinforcementAware: true,
+    offenseEnemyReserveWeight: 0.6605,
+    exactCombatAndFogSizing: true,
+    hiddenGarrisonEnemyMeanMult: 0.3804,
+    invasionKeepGarrisonFrac: 0.9516,
+    holdExposureCutoff: 0.75,
+    contestedClaimHedge: true,
+    contestedClaimHedgeMult: 1.8169,
+    warMachineLifecycle: true,
+    warMachineFreezeCycles: 1.9849,
+    deadStarShipRetrieval: true,
+    deadStarBuyCarrierMinShare: 0.0971,
+};
+
+/** Full-activation tactical scenario override used by synthetic unit scenario specs. */
+export const ALL_TACTICAL_SCENARIOS_ON: Partial<TacticalExecutorConfig> = {
     defensiveSpecialistTriage: true,
     defensiveSpecMinEmpireShare: 0.02,
     explorerDefensiveRush: true,

@@ -1079,10 +1079,13 @@ def evaluate_suite(
 def _parse_executor_config_arg(raw: str | None) -> dict | None:
     if not raw:
         return None
-    p = Path(raw)
+    s = raw.strip()
+    if s.startswith("{"):
+        return json.loads(s)
+    p = Path(s)
     if p.exists() and p.is_file():
         return json.loads(p.read_text())
-    return json.loads(raw)
+    return json.loads(s)
 
 
 def main():
