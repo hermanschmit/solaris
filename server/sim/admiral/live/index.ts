@@ -9,3 +9,4 @@ export * from "./commandRecorder";
 export * from "./solarisClient";
 export * from "./pythonRpc";
 export * from "./daemon";
+export * from "./renderBeliefMap";

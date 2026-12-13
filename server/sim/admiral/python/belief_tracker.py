@@ -99,12 +99,14 @@ class BeliefTracker:
         self._ghosts: list[tuple[int, float, int, int]] = []
         self._last_tick = -1
 
-        # Static natural resource richness score per star (0 for nebulas).
+        # Static natural resource richness score per star (placeholder 25 for nebulas).
         self._nat_eco = np.zeros(self.S, np.float32)
         self._nat_ind = np.zeros(self.S, np.float32)
         self._nat_sci = np.zeros(self.S, np.float32)
+        self._is_nebula = np.zeros(self.S, dtype=bool)
         for i, s in enumerate(static.header["stars"]):
             if s.get("isNebula"):
+                self._is_nebula[i] = True
                 self._nat_eco[i] = 25.0
                 self._nat_ind[i] = 25.0
                 self._nat_sci[i] = 25.0
@@ -285,6 +287,7 @@ class BeliefTracker:
         infrastructure before neural residual adjustments."""
         tick = int(frame["tick"])
         owner = np.asarray(frame["owner"], dtype=np.int32)
+        vis = np.asarray(frame["visibility"], dtype=np.int32)
         seen_tick = np.asarray(frame["seen_tick"], dtype=np.int32)
         mem_ships = np.asarray(frame["mem_ships"], dtype=np.float32)
         mem_infra = np.asarray(frame["mem_infra"], dtype=np.float32)
@@ -328,15 +331,41 @@ class BeliefTracker:
                 eco_prior[i] = np.log1p(max(0.5, float(mem_infra[i, 0])))
                 ind_prior[i] = np.log1p(max(0.5, float(mem_infra[i, 1])))
                 sci_prior[i] = np.log1p(max(0.5, float(mem_infra[i, 2])))
+            elif int(vis[i]) == VISIBLE_NO_SHIPS:
+                # Scanned Nebula or Scrambler: exact infrastructure is known even
+                # though ships are masked (seen_tick remains -1). Incorporate known
+                # industry output and frontier ambush weighting rather than flat natRes.
+                mfg = float(levels[q, self._mfg_idx])
+                ind = float(mem_infra[i, 1])
+                cycle_prod = ind * (mfg + 5.0)
+                avg_ships = max(
+                    4.0, float(stats[q, 1]) / max(1.0, float(stats[q, 0]))
+                )
+                neb_bonus = 0.35 * float(frontier_boost[i]) if self._is_nebula[i] else 0.0
+                shape_factor = (
+                    0.65
+                    + 0.70 * float(home_boost[i])
+                    + 0.75 * float(frontier_boost[i])
+                    + neb_bonus
+                )
+                est_hidden = max(avg_ships * shape_factor, cycle_prod * 1.5) + float(
+                    ghost_bonus[i]
+                )
+                ship_prior[i] = float(np.log1p(max(est_hidden, 0.5)))
+                eco_prior[i] = np.log1p(max(0.5, float(mem_infra[i, 0])))
+                ind_prior[i] = np.log1p(max(0.5, ind))
+                sci_prior[i] = np.log1p(max(0.5, float(mem_infra[i, 2])))
             else:
                 avg_ships = max(
                     4.0, float(stats[q, 1]) / max(1.0, float(stats[q, 0]))
                 )
+                neb_bonus = 0.25 * float(frontier_boost[i]) if self._is_nebula[i] else 0.0
                 shape_factor = (
                     0.55
-                    + 0.70 * home_boost[i]
-                    + 0.55 * frontier_boost[i]
-                    + 0.01 * self._nat_ind[i]
+                    + 0.70 * float(home_boost[i])
+                    + 0.55 * float(frontier_boost[i])
+                    + 0.01 * float(self._nat_ind[i])
+                    + neb_bonus
                 )
                 est_unseen = avg_ships * shape_factor + float(ghost_bonus[i])
                 ship_prior[i] = float(np.log1p(max(est_unseen, 0.5)))
