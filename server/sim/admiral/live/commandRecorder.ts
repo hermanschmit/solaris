@@ -8,6 +8,7 @@ import {
     TacticalExecutor,
     TacticalExecutorConfig,
     TacticalExecutionOptions,
+    TacticalOffenseTraceEntry,
 } from "../tacticalExecutor";
 import { installFastCombat } from "../fastDefense";
 import { Game } from "../../../services/types/Game";
@@ -24,6 +25,7 @@ export interface ShadowPlanOutput {
     actions: LiveAction[];
     postShadowGame: Game;
     alerts: LiveAlert[];
+    offenseTrace: TacticalOffenseTraceEntry[];
 }
 
 export interface DispatchBatchResult {
@@ -86,6 +88,7 @@ export async function recordShadowTickActions(params: {
     allowEmergencySpecialistDip?: boolean;
     bannedStarSpecialists?: ReadonlySet<number>;
     executorConfig?: Partial<TacticalExecutorConfig>;
+    collectOffenseTrace?: boolean;
 }): Promise<ShadowPlanOutput> {
     const {
         engine,
@@ -101,6 +104,7 @@ export async function recordShadowTickActions(params: {
     const myId = player._id.toString();
     const tick = shadowGame.state.tick;
     const alerts: LiveAlert[] = [];
+    const offenseTrace: TacticalOffenseTraceEntry[] = [];
 
     const emitAlert = (a: LiveAlert) => alerts.push(a);
 
@@ -348,6 +352,9 @@ export async function recordShadowTickActions(params: {
         specialistReserveTokens: specReserve,
         allowEmergencySpecialistDip: params.allowEmergencySpecialistDip ?? true,
         executorConfig: params.executorConfig,
+        onOffenseTrace: params.collectOffenseTrace
+            ? (entry) => offenseTrace.push(entry)
+            : undefined,
         onAlert: (ev) => {
             if (ev.kind === "surprise_attack") {
                 emitAlert({
@@ -644,6 +651,7 @@ export async function recordShadowTickActions(params: {
         actions,
         postShadowGame: shadowGame,
         alerts,
+        offenseTrace,
     };
 }
 

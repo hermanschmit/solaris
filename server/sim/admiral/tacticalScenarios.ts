@@ -3982,6 +3982,120 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
             };
         },
     },
+
+    // ------------------------------------------------------------------------
+    // 34. Nebula cluster pooled reserves (do not size strike against 1/3 of cluster)
+    // ------------------------------------------------------------------------
+    {
+        id: "nebula-cluster-pooled-reserves",
+        category: "offensive-reinforcements",
+        title: "Counts neighboring Nebula stars as evident reserves instead of feeding undersized strike into a 3-Nebula cluster",
+        description:
+            "Enemy holds a 3-star Nebula cluster (Neb1, Neb2, Neb3; 3 ticks apart, each hiding 30 ships, " +
+            "masked as ships=null while exec0 runs, with BeliefTracker supplying ~30 believed ships each). " +
+            "OwnBase (55 ships) is 12 ticks away from Neb1. Sizing only against Neb1 (~30 ships) looks winnable " +
+            "with 55 ships, but Neb2 and Neb3 reinforce in 3 ticks (90 total defenders) and wipe out the assault. " +
+            "Executor must count the neighboring Nebula stars in _evidentEnemyReserves and abort the doomed solo strike.",
+        setup: (speed) => ({
+            seed: 235,
+            maskHiddenGarrisons: true,
+            players: {
+                0: {
+                    weapons: 4,
+                    hyperspace: 12,
+                    scanning: 12,
+                    credits: 500,
+                    creditsSpecialists: 0,
+                },
+                1: {
+                    weapons: 4,
+                    hyperspace: 12,
+                    scanning: 12,
+                    credits: 500,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                { key: "OwnBase", owner: 0, x: 0, y: 0, ships: 55 },
+                {
+                    key: "Neb1",
+                    owner: 1,
+                    x: speed * 12,
+                    y: 0,
+                    ships: 30,
+                    isNebula: true,
+                    infrastructure: { economy: 5, industry: 0, science: 0 },
+                },
+                {
+                    key: "Neb2",
+                    owner: 1,
+                    x: speed * 15,
+                    y: speed * 1.2,
+                    ships: 29,
+                    isNebula: true,
+                    infrastructure: { economy: 5, industry: 0, science: 0 },
+                },
+                {
+                    key: "Neb3",
+                    owner: 1,
+                    x: speed * 15,
+                    y: -speed * 1.2,
+                    ships: 29,
+                    isNebula: true,
+                    infrastructure: { economy: 5, industry: 0, science: 0 },
+                },
+            ],
+            carriers: [
+                {
+                    key: "Neb2Car",
+                    owner: 1,
+                    orbiting: "Neb2",
+                    ships: 1,
+                },
+                {
+                    key: "Neb3Car",
+                    owner: 1,
+                    orbiting: "Neb3",
+                    ships: 1,
+                },
+            ],
+            opponentMode: "reactive",
+            ticks: 14,
+            decision0: (ctx) => {
+                const S = ctx.game.galaxy.stars.length;
+                const desire = new Array(S).fill(0);
+                desire[ctx.starIndex("Neb1")] = 10.0;
+                const belShips: (number | null)[] = new Array(S).fill(null);
+                belShips[ctx.starIndex("Neb1")] = 30;
+                belShips[ctx.starIndex("Neb2")] = 30;
+                belShips[ctx.starIndex("Neb3")] = 30;
+                return {
+                    attackDesire: desire,
+                    garrisonTarget: new Array(S).fill(0),
+                    attackMargin: 1.35,
+                    autoCarrierSpecialist: false,
+                    beliefs: { ships: belShips },
+                };
+            },
+            decision1: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            }),
+        }),
+        evaluate: (ctx) => {
+            const p0Ships = puzzlePlayerShips(ctx, ctx.p0);
+            const captured = owns(ctx.star("Neb1"), ctx.p0);
+            const passed = captured || p0Ships >= 50;
+            return {
+                passed,
+                summary: passed
+                    ? `Respected pooled 3-Nebula cluster reserves (p0Ships=${p0Ships}/55 preserved)`
+                    : `Suicided into pooled 3-Nebula cluster (p0Ships dropped to ${p0Ships}/55)`,
+                details: { p0Ships, captured },
+            };
+        },
+    },
 ];
 
 // Standalone CLI scorecard runner

@@ -262,6 +262,7 @@ export interface LiveDaemonConfig {
     headMix?: string;
     executorConfig?: Partial<TacticalExecutorConfig>;
     executorConfigPath?: string;
+    debugTracePath?: string;
     useSearchPlanner?: boolean;
     searchPlans?: number;
     searchWorlds?: number;
@@ -271,4 +272,93 @@ export interface LiveDaemonConfig {
     approvalHandler?: (actions: LiveAction[], tick: number) => Promise<boolean>;
     onAlert?: (alert: LiveAlert) => void;
     onCycleReport?: (summary: CycleSummary) => void;
+}
+
+export interface LiveDebugTracePlayer {
+    seatIndex: number;
+    playerId: string;
+    alias: string;
+    colour: string;
+    isMe: boolean;
+    tier: DiplomaticTier | "SELF";
+    defeated: boolean;
+    publicStars: number;
+    publicShips: number;
+    publicCarriers: number;
+    publicEconomy: number;
+    publicIndustry: number;
+    publicScience: number;
+    visibleShips: number;
+    unseenShips: number;
+    hiddenStarCount: number;
+    nebulaStarCount: number;
+    weapons: number;
+    hyperspace: number;
+    scanning: number;
+    manufacturing: number;
+}
+
+export interface LiveDebugTraceStar {
+    index: number;
+    id: string;
+    name: string;
+    x: number;
+    y: number;
+    ownerIndex: number;
+    ownerId: string | null;
+    isNebula: boolean;
+    isAsteroidField: boolean;
+    isBinaryStar: boolean;
+    homeStar: boolean;
+    warpGate: boolean;
+    specialistId: number | null;
+    visibility: number; // 0=HIDDEN, 1=VISIBLE_NO_SHIPS, 2=VISIBLE
+    rawShips: number | null;
+    believedShips: number | null;
+    memShips: number;
+    seenTick: number;
+    economy: number;
+    industry: number;
+    science: number;
+    believedIndustry: number | null;
+    attackDesire: number | null;
+    garrisonTarget: number | null;
+}
+
+export interface LiveDebugTraceCarrier {
+    id: string;
+    name: string;
+    ownerIndex: number;
+    ownerId: string | null;
+    x: number;
+    y: number;
+    ships: number | null;
+    orbitingIndex: number;
+    destIndex: number;
+    eta: number | null;
+    specialistId: number | null;
+}
+
+export interface LiveDebugTraceRecord {
+    version: 1;
+    timestamp: string;
+    gameId: string;
+    tick: number;
+    mode: OperatingMode;
+    trigger: string;
+    mySeatIndex: number;
+    myPlayerId: string;
+    carrierSpeed: number;
+    hyperspaceDistance: number;
+    scanningDistance: number;
+    attackMargin: number | null;
+    players: LiveDebugTracePlayer[];
+    stars: LiveDebugTraceStar[];
+    carriers: LiveDebugTraceCarrier[];
+    offenseTrace: import("../tacticalExecutor").TacticalOffenseTraceEntry[];
+    plannedActions: LiveAction[];
+    lookaheadWorlds?: {
+        worldIndex: number;
+        starShips: Record<number, number>;
+    }[];
 }

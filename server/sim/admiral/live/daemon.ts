@@ -1,7 +1,8 @@
 import "../../env";
 import fs from "fs";
+import path from "path";
 import { SeatMemory, seatFrame } from "../../fog";
-import { VISIBLE, HIDDEN } from "../../beliefData";
+import { VISIBLE, VISIBLE_NO_SHIPS, HIDDEN } from "../../beliefData";
 import { BeliefWorld } from "../admiralEnv";
 import {
     AdmiralDecision,
@@ -41,6 +42,10 @@ import {
     LiveAction,
     LiveAlert,
     LiveDaemonConfig,
+    LiveDebugTraceCarrier,
+    LiveDebugTracePlayer,
+    LiveDebugTraceRecord,
+    LiveDebugTraceStar,
     OperatingMode,
     PersistedGameState,
 } from "./types";
@@ -1082,6 +1087,7 @@ export class LiveAdmiralDaemon {
         // 6. Query Python `AdmiralNet` + `BeliefTracker` (with optional 1-cycle lookahead).
         let chosenDecision: AdmiralDecision;
         let resLogits: number[];
+        let sampledWorlds: BeliefWorld[] | undefined;
 
         if (this.config.useSearchPlanner && isCycleStart) {
             const prop = await this.python.proposeSearch({
@@ -1097,6 +1103,7 @@ export class LiveAdmiralDaemon {
                 temperature: this.config.searchTemperature ?? 0.85,
             });
             resLogits = prop.resLogits;
+            sampledWorlds = prop.worlds;
             this.persisted.beliefTracker = prop.trackerState;
             chosenDecision = await this._selectBestPlanViaLookahead({
                 hyd,
@@ -1145,6 +1152,34 @@ export class LiveAdmiralDaemon {
             hyd.myPlayer,
         );
 
+        const wantDebugTrace = Boolean(this.config.debugTracePath);
+        const rawStarShipsBeforeShadow = wantDebugTrace
+            ? galaxy.galaxy.stars.map((s: any) =>
+                  s.ships != null ? Number(s.ships) : null,
+              )
+            : null;
+        const preShadowCarriers = wantDebugTrace
+            ? hyd.shadowGame.galaxy.carriers.map((c) => ({
+                  id: c._id.toString(),
+                  name: c.name,
+                  ownerId: c.ownedByPlayerId?.toString() ?? null,
+                  x: c.location.x,
+                  y: c.location.y,
+                  ships: hyd.view.carrierShips.has(c) ? (c.ships ?? 0) : null,
+                  orbitingId: c.orbiting?.toString() ?? null,
+                  destId: c.waypoints?.[0]?.destination?.toString() ?? null,
+                  eta:
+                      c.orbiting == null && c.waypoints?.length
+                          ? this.shadow.engine.container.waypointService.calculateWaypointTicksEta(
+                                hyd.shadowGame,
+                                c,
+                                c.waypoints[0],
+                            ) || 1
+                          : null,
+                  specialistId: c.specialistId ?? null,
+              }))
+            : null;
+
         const recorded = await recordShadowTickActions({
             engine: this.shadow.engine,
             executor: this.shadow.executor,
@@ -1166,9 +1201,27 @@ export class LiveAdmiralDaemon {
                 this.config.allowEmergencySpecialistDip ?? true,
             bannedStarSpecialists: new Set(allBannedStarSpecs),
             executorConfig,
+            collectOffenseTrace: wantDebugTrace,
         });
         for (const a of recorded.alerts) {
             recordAlert(a);
+        }
+
+        if (this.config.debugTracePath) {
+            this._appendDebugTrace({
+                tracePath: this.config.debugTracePath,
+                rawGalaxy: galaxy,
+                hyd,
+                diplomacy,
+                effectiveMode,
+                trigger,
+                decision: chosenDecision,
+                rawStarShipsBeforeShadow: rawStarShipsBeforeShadow!,
+                preShadowCarriers: preShadowCarriers!,
+                offenseTrace: recorded.offenseTrace,
+                plannedActions: recorded.actions,
+                sampledWorlds,
+            });
         }
 
         // 9. Handle Operating Mode (`advisor` | `approval` | `autonomous` | `override`).
@@ -1545,6 +1598,246 @@ export class LiveAdmiralDaemon {
                     Math.max(1000, this.config.pollIntervalMs),
                 );
             }
+        }
+    }
+
+    private _appendDebugTrace(params: {
+        tracePath: string;
+        rawGalaxy: any;
+        hyd: ReturnType<typeof hydrateShadowFromGalaxy>;
+        diplomacy: DiplomaticPolicy;
+        effectiveMode: OperatingMode;
+        trigger: string;
+        decision: AdmiralDecision;
+        rawStarShipsBeforeShadow: (number | null)[];
+        preShadowCarriers: {
+            id: string;
+            name: string;
+            ownerId: string | null;
+            x: number;
+            y: number;
+            ships: number | null;
+            orbitingId: string | null;
+            destId: string | null;
+            eta: number | null;
+            specialistId: number | null;
+        }[];
+        offenseTrace: import("../tacticalExecutor").TacticalOffenseTraceEntry[];
+        plannedActions: LiveAction[];
+        sampledWorlds?: BeliefWorld[];
+    }): void {
+        const {
+            tracePath,
+            rawGalaxy,
+            hyd,
+            diplomacy,
+            effectiveMode,
+            trigger,
+            decision,
+            rawStarShipsBeforeShadow,
+            preShadowCarriers,
+            offenseTrace,
+            plannedActions,
+            sampledWorlds,
+        } = params;
+        const game = hyd.shadowGame;
+        const myId = hyd.myPlayer._id.toString();
+        const starIdxById = new Map<string, number>();
+        game.galaxy.stars.forEach((s, i) => starIdxById.set(s._id.toString(), i));
+        const playerIdxById = new Map<string, number>();
+        game.galaxy.players.forEach((p, i) =>
+            playerIdxById.set(p._id.toString(), i),
+        );
+
+        const obsStats: number[][] = (hyd.observation as any).stats ?? [];
+        const rawPlayers: any[] = rawGalaxy?.galaxy?.players ?? [];
+        const visibleShipsBySeat = new Array<number>(
+            game.galaxy.players.length,
+        ).fill(0);
+        const hiddenStarsBySeat = new Array<number>(
+            game.galaxy.players.length,
+        ).fill(0);
+        const nebulaStarsBySeat = new Array<number>(
+            game.galaxy.players.length,
+        ).fill(0);
+
+        const stars: LiveDebugTraceStar[] = game.galaxy.stars.map((s, i) => {
+            const ownerId = s.ownedByPlayerId?.toString() ?? null;
+            const ownerIndex =
+                ownerId != null ? (playerIdxById.get(ownerId) ?? -1) : -1;
+            const vis = hyd.view.stars[i];
+            const rawSh = rawStarShipsBeforeShadow[i] ?? null;
+            if (ownerIndex >= 0) {
+                if (vis === VISIBLE && rawSh != null) {
+                    visibleShipsBySeat[ownerIndex] += Math.floor(rawSh);
+                } else if (vis !== VISIBLE) {
+                    hiddenStarsBySeat[ownerIndex]++;
+                }
+                if (s.isNebula) {
+                    nebulaStarsBySeat[ownerIndex]++;
+                }
+            }
+            return {
+                index: i,
+                id: s._id.toString(),
+                name: s.name,
+                x: s.location.x,
+                y: s.location.y,
+                ownerIndex,
+                ownerId,
+                isNebula: Boolean(s.isNebula),
+                isAsteroidField: Boolean(s.isAsteroidField),
+                isBinaryStar: Boolean(s.isBinaryStar),
+                homeStar: Boolean(s.homeStar),
+                warpGate: Boolean(s.warpGate),
+                specialistId: s.specialistId ?? null,
+                visibility: vis,
+                rawShips: rawSh,
+                believedShips: decision.beliefs?.ships?.[i] ?? null,
+                memShips: Math.round(this.seatMemory?.ships[i] ?? 0),
+                seenTick: this.seatMemory?.seenTick[i] ?? -1,
+                economy: Number(s.infrastructure?.economy ?? 0),
+                industry: Number(s.infrastructure?.industry ?? 0),
+                science: Number(s.infrastructure?.science ?? 0),
+                believedIndustry: decision.beliefs?.industry?.[i] ?? null,
+                attackDesire:
+                    decision.attackDesire?.[i] != null
+                        ? Number(decision.attackDesire[i])
+                        : null,
+                garrisonTarget:
+                    decision.garrisonTarget?.[i] != null
+                        ? Number(decision.garrisonTarget[i])
+                        : null,
+            };
+        });
+
+        const carriers: LiveDebugTraceCarrier[] = preShadowCarriers.map((c) => {
+            const ownerIndex =
+                c.ownerId != null ? (playerIdxById.get(c.ownerId) ?? -1) : -1;
+            if (ownerIndex >= 0 && c.ships != null) {
+                visibleShipsBySeat[ownerIndex] += c.ships;
+            }
+            return {
+                id: c.id,
+                name: c.name,
+                ownerIndex,
+                ownerId: c.ownerId,
+                x: c.x,
+                y: c.y,
+                ships: c.ships,
+                orbitingIndex:
+                    c.orbitingId != null
+                        ? (starIdxById.get(c.orbitingId) ?? -1)
+                        : -1,
+                destIndex:
+                    c.destId != null ? (starIdxById.get(c.destId) ?? -1) : -1,
+                eta: c.eta,
+                specialistId: c.specialistId,
+            };
+        });
+
+        const players: LiveDebugTracePlayer[] = game.galaxy.players.map(
+            (p, i) => {
+                const pid = p._id.toString();
+                const row = obsStats[i] ?? [0, 0, 0, 0, 0, 0];
+                const rawP = rawPlayers[i];
+                const colour =
+                    rawP?.colour?.value ??
+                    (p as any)?.colour?.value ??
+                    "#94a3b8";
+                const pubShips = Math.round(Number(row[1] ?? 0));
+                const visShips = visibleShipsBySeat[i] ?? 0;
+                return {
+                    seatIndex: i,
+                    playerId: pid,
+                    alias: p.alias || `Seat ${i}`,
+                    colour: String(colour),
+                    isMe: pid === myId,
+                    tier:
+                        pid === myId
+                            ? "SELF"
+                            : (diplomacy.tiersBySeatIndex[i] ?? "HOSTILE"),
+                    defeated: Boolean(p.defeated),
+                    publicStars: Math.round(Number(row[0] ?? 0)),
+                    publicShips: pubShips,
+                    publicCarriers: Math.round(Number(row[2] ?? 0)),
+                    publicEconomy: Math.round(Number(row[3] ?? 0)),
+                    publicIndustry: Math.round(Number(row[4] ?? 0)),
+                    publicScience: Math.round(Number(row[5] ?? 0)),
+                    visibleShips: visShips,
+                    unseenShips: Math.max(0, pubShips - visShips),
+                    hiddenStarCount: hiddenStarsBySeat[i] ?? 0,
+                    nebulaStarCount: nebulaStarsBySeat[i] ?? 0,
+                    weapons: Number(p.research?.weapons?.level ?? 1),
+                    hyperspace: Number(p.research?.hyperspace?.level ?? 1),
+                    scanning: Number(p.research?.scanning?.level ?? 1),
+                    manufacturing: Number(
+                        p.research?.manufacturing?.level ?? 1,
+                    ),
+                };
+            },
+        );
+
+        const hsDist =
+            this.shadow.engine.container.distanceService.getHyperspaceDistance(
+                game,
+                Number(hyd.myPlayer.research?.hyperspace?.level ?? 1),
+            );
+        const scanDist =
+            this.shadow.engine.container.distanceService.getScanningDistance(
+                game,
+                Number(hyd.myPlayer.research?.scanning?.level ?? 1),
+            );
+
+        let lookaheadWorlds: LiveDebugTraceRecord["lookaheadWorlds"];
+        if (sampledWorlds && sampledWorlds.length > 0) {
+            lookaheadWorlds = sampledWorlds.map((w, wi) => {
+                const starShips: Record<number, number> = {};
+                for (let i = 0; i < stars.length; i++) {
+                    if (
+                        stars[i].ownerIndex >= 0 &&
+                        stars[i].ownerIndex !== hyd.mySeatIndex &&
+                        stars[i].visibility !== VISIBLE &&
+                        w.ships?.[i] != null
+                    ) {
+                        starShips[i] = Math.round(Number(w.ships[i]) * 10) / 10;
+                    }
+                }
+                return { worldIndex: wi, starShips };
+            });
+        }
+
+        const rec: LiveDebugTraceRecord = {
+            version: 1,
+            timestamp: new Date().toISOString(),
+            gameId: this.config.gameId,
+            tick: game.state.tick,
+            mode: effectiveMode,
+            trigger,
+            mySeatIndex: hyd.mySeatIndex,
+            myPlayerId: myId,
+            carrierSpeed: Number(
+                game.settings.specialGalaxy.carrierSpeed ?? 0.025,
+            ),
+            hyperspaceDistance: hsDist,
+            scanningDistance: scanDist,
+            attackMargin:
+                decision.attackMargin != null
+                    ? Number(decision.attackMargin)
+                    : null,
+            players,
+            stars,
+            carriers,
+            offenseTrace,
+            plannedActions,
+            lookaheadWorlds,
+        };
+
+        try {
+            fs.mkdirSync(path.dirname(tracePath), { recursive: true });
+            fs.appendFileSync(tracePath, JSON.stringify(rec) + "\n", "utf8");
+        } catch {
+            // Never fail live execution because of optional debug trace I/O.
         }
     }
 
