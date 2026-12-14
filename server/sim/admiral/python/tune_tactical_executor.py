@@ -99,6 +99,8 @@ SEARCH_SPACE: dict[str, tuple[str, float, float, float]] = {
     "warMachineFreezeCycles": ("float", 0.0, 2.0, 1.9849),
     "deadStarShipRetrieval": ("bool", 0, 1, 1),
     "deadStarBuyCarrierMinShare": ("float", 0.01, 1.0, 0.0971),
+    "emergencyIndustryDefense": ("bool", 0, 1, 1),
+    "emergencyIndustryMaxCostRatio": ("float", 0.0, 2.0, 1.0),
 }
 
 # Non-redundant tactical strategy parameters searched by `--tactical-only` (and
@@ -108,6 +110,7 @@ TACTICAL_WRAPPER_BOOLS: tuple[str, ...] = (
     "defensiveSpecialistTriage",
     "explorerDefensiveRush",
     "emergencyWarpGateDefense",
+    "emergencyIndustryDefense",
     "offenseReinforcementAware",
     "contestedClaimHedge",
 )
@@ -120,6 +123,7 @@ TACTICAL_SEARCH_KEYS: tuple[str, ...] = (
     "evacuateAvoidC2c",
     "multiWaveDefense",
     "emergencyWarpGateMaxCostRatio",
+    "emergencyIndustryMaxCostRatio",
     "scorchedEarthDoomedStar",
     "demolitionControllerMinEmpireShare",
     "offenseEnemyReserveWeight",

@@ -203,6 +203,10 @@ export interface TacticalExecutorConfig {
     deadStarShipRetrieval: boolean;
     // S12 buy-carrier threshold: min share of empire ships stranded on a dead star before buying a carrier (>=1.0 idle only)
     deadStarBuyCarrierMinShare: number;
+    // S13: Build emergency Industry on a threatened star when pre-combat ship production saves the star
+    emergencyIndustryDefense: boolean;
+    // S13 budget ratio: max totalIndustryCost / estimated star save value (<=0 disables)
+    emergencyIndustryMaxCostRatio: number;
 }
 
 interface EmpireScaleMetrics {
@@ -285,6 +289,8 @@ export const DEFAULT_TACTICAL_EXECUTOR_CONFIG: TacticalExecutorConfig = {
     warMachineFreezeCycles: 1.9849,
     deadStarShipRetrieval: true,
     deadStarBuyCarrierMinShare: 0.0971,
+    emergencyIndustryDefense: true,
+    emergencyIndustryMaxCostRatio: 1.0,
 };
 
 /** Full-activation tactical scenario override used by synthetic unit scenario specs. */
@@ -313,6 +319,8 @@ export const ALL_TACTICAL_SCENARIOS_ON: Partial<TacticalExecutorConfig> = {
     warMachineFreezeCycles: 1.0,
     deadStarShipRetrieval: true,
     deadStarBuyCarrierMinShare: 0.03,
+    emergencyIndustryDefense: true,
+    emergencyIndustryMaxCostRatio: 1.0,
 };
 
 /** Exact legacy no-op values for all tactical scenario switches (bit-identical to pre-PR defaults). */
@@ -341,6 +349,8 @@ export const LEGACY_TACTICAL_SCENARIOS_OFF: Partial<TacticalExecutorConfig> = {
     warMachineFreezeCycles: 0.0,
     deadStarShipRetrieval: false,
     deadStarBuyCarrierMinShare: 1.0,
+    emergencyIndustryDefense: false,
+    emergencyIndustryMaxCostRatio: 0.0,
 };
 
 export interface TacticalExecutionOptions {
@@ -1204,6 +1214,54 @@ export class TacticalExecutor {
 
                 let { list: helpers, reach: totalReachable } = collectHelpers();
 
+                // S13: Emergency Industry build on threatened star when pre-combat ship
+                // production can save the star (alone or combined with reachable helpers).
+                if (
+                    this.cfg.emergencyIndustryDefense &&
+                    this.cfg.emergencyIndustryMaxCostRatio > 0 &&
+                    totalReachable < neededExtra * triageThreshold
+                ) {
+                    const creditsBeforeInd = player.credits ?? 0;
+                    const indNeeded = await this._tryEmergencyIndustryDefense(
+                        game,
+                        player,
+                        defStar,
+                        defIdx,
+                        wave,
+                        totalReachable,
+                        this.cfg.multiWaveDefense
+                            ? (committedArrivals.get(defIdx) ?? [])
+                                  .filter((a) => a.eta <= wave.ticksUntil)
+                                  .reduce((s, a) => s + a.ships, 0)
+                            : (committedTargets.get(defIdx) ?? 0),
+                        priorWaves,
+                        committedArrivals.get(defIdx) ?? [],
+                        defReserveFloor,
+                        helpers,
+                        idleCarriersAt,
+                    );
+                    if (indNeeded != null) {
+                        neededExtra = indNeeded;
+                        if (
+                            allowEmergencyDip &&
+                            !emergencyDipUsed &&
+                            creditsBeforeInd >= protectedCash &&
+                            (player.credits ?? 0) < protectedCash
+                        ) {
+                            emergencyDipUsed = true;
+                            options?.onAlert?.({
+                                kind: "emergency_reserve_dip",
+                                starIndex: defIdx,
+                                starId: defStar._id.toString(),
+                                starName: defStar.name,
+                                ships: 0,
+                                ticksUntil: wave.ticksUntil,
+                                message: `Emergency Industry built at ${defStar.name} dipping into cash reserve to repel incoming attack.`,
+                            });
+                        }
+                    }
+                }
+
                 // S6: Emergency Warp Gate on threatened high-value star when a 3x-speed
                 // helper with an existing Warp Gate can then reach it in time.
                 let builtEmergencyWg = false;
@@ -1877,52 +1935,109 @@ export class TacticalExecutor {
         const prodTicksBeforeCombat =
             this.cfg.emergencyWarpGateDefense ||
             this.cfg.multiWaveDefense ||
-            this.cfg.warMachineLifecycle
+            this.cfg.warMachineLifecycle ||
+            this.cfg.emergencyIndustryDefense
                 ? Math.max(0, ticksUntil - 1)
                 : ticksUntil;
 
         try {
-            let produced: number;
-            if (wmDiesBeforeArrival) {
-                // Only produces ships while War Machine is still alive, then infra wipes to 0.
-                const aliveTechs =
-                    this.container.technologyService.getStarEffectiveTechnologyLevels(
-                        game,
-                        defStar,
-                        true,
-                    );
-                produced = Math.floor(
-                    this.container.shipService.calculateStarShipsByTicks(
-                        aliveTechs.manufacturing,
-                        defStar.infrastructure?.industry ?? 0,
-                        Math.min(wmTicksLeft!, prodTicksBeforeCombat),
-                        game.settings.galaxy.productionTicks,
-                    ),
+            let projected: number;
+            if (this.cfg.emergencyIndustryDefense) {
+                const cap = this.container.shipService.calculatePopulationCap(
+                    game,
+                    player._id,
                 );
-                defStar.specialistId = null;
-                defStar.warpGate = false;
-            } else {
-                const techs =
-                    this.container.technologyService.getStarEffectiveTechnologyLevels(
-                        game,
-                        defStar,
-                        true,
-                    );
-                produced = Math.floor(
-                    this.container.shipService.calculateStarShipsByTicks(
-                        techs.manufacturing,
-                        defStar.infrastructure?.industry ?? 0,
+                const maxAllowed = cap ? Math.max(cap.difference, 0) : null;
+                let effectiveProdTicks = prodTicksBeforeCombat;
+                let mfgLevel: number;
+                if (wmDiesBeforeArrival) {
+                    const aliveTechs =
+                        this.container.technologyService.getStarEffectiveTechnologyLevels(
+                            game,
+                            defStar,
+                            true,
+                        );
+                    mfgLevel = aliveTechs.manufacturing;
+                    effectiveProdTicks = Math.min(
+                        wmTicksLeft!,
                         prodTicksBeforeCombat,
-                        game.settings.galaxy.productionTicks,
-                    ),
-                );
-            }
+                    );
+                    defStar.specialistId = null;
+                    defStar.warpGate = false;
+                } else {
+                    const techs =
+                        this.container.technologyService.getStarEffectiveTechnologyLevels(
+                            game,
+                            defStar,
+                            true,
+                        );
+                    mfgLevel = techs.manufacturing;
+                }
+                const ind = defStar.infrastructure?.industry ?? 0;
+                const rawPerTick =
+                    ind > 0 && !cap?.isPopulationCapped
+                        ? this.container.shipService.calculateStarShipsByTicks(
+                              mfgLevel,
+                              ind,
+                              1,
+                              game.settings.galaxy.productionTicks,
+                          )
+                        : 0;
+                let accActual = origActual ?? origShips ?? 0;
+                let capRem = maxAllowed;
+                for (let t = 0; t < effectiveProdTicks; t++) {
+                    if (rawPerTick <= 0) break;
+                    const stepProd =
+                        capRem != null
+                            ? Math.min(rawPerTick, Math.max(0, capRem))
+                            : rawPerTick;
+                    accActual += stepProd;
+                    if (capRem != null) capRem -= stepProd;
+                }
+                projected = Math.floor(accActual) + friendlyEnRouteShips;
+            } else {
+                let produced: number;
+                if (wmDiesBeforeArrival) {
+                    // Only produces ships while War Machine is still alive, then infra wipes to 0.
+                    const aliveTechs =
+                        this.container.technologyService.getStarEffectiveTechnologyLevels(
+                            game,
+                            defStar,
+                            true,
+                        );
+                    produced = Math.floor(
+                        this.container.shipService.calculateStarShipsByTicks(
+                            aliveTechs.manufacturing,
+                            defStar.infrastructure?.industry ?? 0,
+                            Math.min(wmTicksLeft!, prodTicksBeforeCombat),
+                            game.settings.galaxy.productionTicks,
+                        ),
+                    );
+                    defStar.specialistId = null;
+                    defStar.warpGate = false;
+                } else {
+                    const techs =
+                        this.container.technologyService.getStarEffectiveTechnologyLevels(
+                            game,
+                            defStar,
+                            true,
+                        );
+                    produced = Math.floor(
+                        this.container.shipService.calculateStarShipsByTicks(
+                            techs.manufacturing,
+                            defStar.infrastructure?.industry ?? 0,
+                            prodTicksBeforeCombat,
+                            game.settings.galaxy.productionTicks,
+                        ),
+                    );
+                }
 
-            // Temporarily project star ships at arrival for combatService.computeStar.
-            const projected =
-                Math.floor(origActual ?? origShips ?? 0) +
-                produced +
-                friendlyEnRouteShips;
+                // Temporarily project star ships at arrival for combatService.computeStar.
+                projected =
+                    Math.floor(origActual ?? origShips ?? 0) +
+                    produced +
+                    friendlyEnRouteShips;
+            }
             defStar.ships = projected;
             defStar.shipsActual = projected;
 
@@ -1935,6 +2050,18 @@ export class TacticalExecutor {
             const defGroup =
                 this.container.combatService.getDefenderDetailed(result);
             if (!defGroup || defGroup.shipsAfter > 0) return 0;
+            if (this.cfg.emergencyIndustryDefense) {
+                const allAttackersEliminated = result.groups.every(
+                    (g) => g === defGroup || g.shipsAfter <= 0,
+                );
+                if (allAttackersEliminated) return 0;
+                const totalNeeded = this.container.combatService.estimateNeeded(
+                    result,
+                    defGroup,
+                    "eliminateOtherGroups",
+                );
+                return Math.max(0, totalNeeded - defGroup.shipsBefore);
+            }
             const totalNeeded = this.container.combatService.estimateNeeded(
                 result,
                 defGroup,
@@ -1985,28 +2112,52 @@ export class TacticalExecutor {
         const prodTicks = game.settings.galaxy.productionTicks;
 
         try {
-            let curShips = Math.floor(origActual ?? origShips ?? 0);
+            const cap = this.cfg.emergencyIndustryDefense
+                ? this.container.shipService.calculatePopulationCap(
+                      game,
+                      player._id,
+                  )
+                : null;
+            let curShipsActual = this.cfg.emergencyIndustryDefense
+                ? (origActual ?? origShips ?? 0)
+                : Math.floor(origActual ?? origShips ?? 0);
             let prevTick = 0;
 
-            const prodBetween = (t0: number, t1: number): number => {
-                if (t1 <= t0) return 0;
+            const addProdBetween = (t0: number, t1: number): void => {
+                if (t1 <= t0) return;
                 const aliveEnd =
                     wmTicksLeft !== null ? Math.min(t1, wmTicksLeft) : t1;
-                if (aliveEnd <= t0) return 0;
+                if (aliveEnd <= t0) return;
                 const techs =
                     this.container.technologyService.getStarEffectiveTechnologyLevels(
                         game,
                         defStar,
                         true,
                     );
-                return Math.floor(
-                    this.container.shipService.calculateStarShipsByTicks(
-                        techs.manufacturing,
-                        defStar.infrastructure?.industry ?? 0,
-                        aliveEnd - t0,
-                        prodTicks,
-                    ),
-                );
+                if (this.cfg.emergencyIndustryDefense) {
+                    const ind = defStar.infrastructure?.industry ?? 0;
+                    if (ind <= 0 || cap?.isPopulationCapped) return;
+                    const perTick =
+                        this.container.shipService.calculateStarShipsByTicks(
+                            techs.manufacturing,
+                            ind,
+                            1,
+                            prodTicks,
+                        );
+                    const dt = aliveEnd - t0;
+                    for (let t = 0; t < dt; t++) {
+                        curShipsActual += perTick;
+                    }
+                } else {
+                    curShipsActual += Math.floor(
+                        this.container.shipService.calculateStarShipsByTicks(
+                            techs.manufacturing,
+                            defStar.infrastructure?.industry ?? 0,
+                            aliveEnd - t0,
+                            prodTicks,
+                        ),
+                    );
+                }
             };
 
             const arrivalsBetween = (t0: number, t1: number): number =>
@@ -2016,15 +2167,20 @@ export class TacticalExecutor {
 
             for (let wi = 0; wi < priorWaves.length; wi++) {
                 const pw = priorWaves[wi];
-                curShips +=
-                    prodBetween(prevTick, pw.ticksUntil) +
-                    arrivalsBetween(prevTick, pw.ticksUntil);
+                const prodEnd =
+                    this.cfg.emergencyIndustryDefense && wi === 0
+                        ? Math.max(0, pw.ticksUntil - 1)
+                        : pw.ticksUntil;
+                addProdBetween(prevTick, prodEnd);
+                curShipsActual += arrivalsBetween(prevTick, pw.ticksUntil);
                 if (wmTicksLeft !== null && pw.ticksUntil > wmTicksLeft) {
                     defStar.specialistId = null;
                     defStar.warpGate = false;
                 }
-                defStar.ships = curShips;
-                defStar.shipsActual = curShips;
+                const wholeBefore = Math.floor(curShipsActual);
+                const frac = curShipsActual - wholeBefore;
+                defStar.ships = wholeBefore;
+                defStar.shipsActual = wholeBefore;
                 const res = this.container.combatService.computeStar(
                     game,
                     defStar,
@@ -2035,19 +2191,32 @@ export class TacticalExecutor {
                 const defGroup = res
                     ? this.container.combatService.getDefenderDetailed(res)
                     : null;
-                curShips = defGroup ? Math.max(0, defGroup.shipsAfter) : curShips;
-                prevTick = pw.ticksUntil;
+                curShipsActual = defGroup
+                    ? Math.max(0, defGroup.shipsAfter) +
+                      (this.cfg.emergencyIndustryDefense ? frac : 0)
+                    : curShipsActual;
+                prevTick = this.cfg.emergencyIndustryDefense
+                    ? Math.max(0, pw.ticksUntil - 1)
+                    : pw.ticksUntil;
             }
 
-            curShips +=
-                prodBetween(prevTick, currentWave.ticksUntil) +
-                arrivalsBetween(prevTick, currentWave.ticksUntil);
+            const finalProdEnd = this.cfg.emergencyIndustryDefense
+                ? Math.max(0, currentWave.ticksUntil - 1)
+                : currentWave.ticksUntil;
+            addProdBetween(prevTick, finalProdEnd);
+            curShipsActual += arrivalsBetween(
+                priorWaves.length > 0
+                    ? priorWaves[priorWaves.length - 1].ticksUntil
+                    : 0,
+                currentWave.ticksUntil,
+            );
             if (wmTicksLeft !== null && currentWave.ticksUntil > wmTicksLeft) {
                 defStar.specialistId = null;
                 defStar.warpGate = false;
             }
-            defStar.ships = curShips;
-            defStar.shipsActual = curShips;
+            const finalWhole = Math.floor(curShipsActual);
+            defStar.ships = finalWhole;
+            defStar.shipsActual = finalWhole;
 
             const result = this.container.combatService.computeStar(
                 game,
@@ -2058,6 +2227,18 @@ export class TacticalExecutor {
             const defGroup =
                 this.container.combatService.getDefenderDetailed(result);
             if (!defGroup || defGroup.shipsAfter > 0) return 0;
+            if (this.cfg.emergencyIndustryDefense) {
+                const allAttackersEliminated = result.groups.every(
+                    (g) => g === defGroup || g.shipsAfter <= 0,
+                );
+                if (allAttackersEliminated) return 0;
+                const totalNeeded = this.container.combatService.estimateNeeded(
+                    result,
+                    defGroup,
+                    "eliminateOtherGroups",
+                );
+                return Math.max(0, totalNeeded - defGroup.shipsBefore);
+            }
             const totalNeeded = this.container.combatService.estimateNeeded(
                 result,
                 defGroup,
@@ -2207,6 +2388,154 @@ export class TacticalExecutor {
                 if (idx >= 0) list.splice(idx, 1);
             }
         }
+    }
+
+    // S13: Build emergency Industry on a threatened star when pre-combat ship
+    // production can save the star (alone or combined with already-reachable helpers)
+    // within `emergencyIndustryMaxCostRatio` of the star's estimated save value.
+    private async _tryEmergencyIndustryDefense(
+        game: Game,
+        player: Player,
+        defStar: Star,
+        defIdx: number,
+        wave: IncomingWave,
+        totalReachable: number,
+        friendlyEnRouteShips: number,
+        priorWaves: IncomingWave[],
+        arrivals: { eta: number; ships: number }[],
+        reserveFloor: number,
+        helpers: { src: number; eta: number; avail: number }[],
+        idleCarriersAt: Map<number, Carrier[]>,
+    ): Promise<number | null> {
+        if (
+            !this.cfg.emergencyIndustryDefense ||
+            this.cfg.emergencyIndustryMaxCostRatio <= 0
+        ) {
+            return null;
+        }
+        if (this.container.starDataService.isDeadStar(defStar)) return null;
+        if (
+            this.cfg.warMachineLifecycle &&
+            this._isDyingWarMachine(game, defStar)
+        ) {
+            return null;
+        }
+        const prodTicksBeforeCombat = Math.max(0, wave.ticksUntil - 1);
+        if (prodTicksBeforeCombat <= 0) return null;
+
+        const popCap = this.container.shipService.calculatePopulationCap(
+            game,
+            player._id,
+        );
+        if (popCap?.isPopulationCapped) return null;
+
+        const availableCash = Math.max(
+            0,
+            (player.credits ?? 0) - reserveFloor,
+        );
+        if (availableCash <= 0) return null;
+
+        const nr = defStar.naturalResources ?? {
+            economy: 0,
+            industry: 0,
+            science: 0,
+        };
+        const nrAvg =
+            ((nr.economy ?? 0) + (nr.industry ?? 0) + (nr.science ?? 0)) / 3;
+        const infraTotal =
+            (defStar.infrastructure?.economy ?? 0) +
+            (defStar.infrastructure?.industry ?? 0) +
+            (defStar.infrastructure?.science ?? 0);
+        const starSaveValue =
+            30 +
+            nrAvg * 1.5 +
+            infraTotal * 30 +
+            (defStar.warpGate ? 100 : 0) +
+            (defStar.homeStar || defStar.isBinaryStar ? 200 : 0);
+        const maxBudget = Math.min(
+            availableCash,
+            starSaveValue * this.cfg.emergencyIndustryMaxCostRatio,
+        );
+        if (maxBudget <= 0) return null;
+
+        const carrierCost = this._carrierCost(game);
+        const sortedHelpers = [...helpers].sort((a, b) => a.eta - b.eta);
+        const helperCarrierCostFor = (need: number): number => {
+            if (need <= 0) return 0;
+            let covered = 0;
+            let cost = 0;
+            for (const h of sortedHelpers) {
+                if (covered >= need) break;
+                const hasIdle = (idleCarriersAt.get(h.src)?.length ?? 0) > 0;
+                if (!hasIdle) cost += carrierCost;
+                const contrib = this.cfg.multiWaveDefense
+                    ? Math.max(0, h.avail - 1)
+                    : h.avail;
+                covered += contrib;
+            }
+            return covered >= need ? cost : Infinity;
+        };
+
+        if (!defStar.infrastructure) {
+            defStar.infrastructure = { economy: 0, industry: 0, science: 0 };
+        }
+        const origInd = defStar.infrastructure.industry ?? 0;
+        let bestAdd = 0;
+        let bestCost = 0;
+        let bestNeeded = Infinity;
+
+        try {
+            let totalCost = 0;
+            for (let addInd = 1; addInd <= 5; addInd++) {
+                const stepCost = this._upgradeCost(game, defStar, "industry");
+                if (stepCost == null || stepCost <= 0) break;
+                totalCost += stepCost;
+                if (totalCost > maxBudget) break;
+
+                defStar.infrastructure.industry = origInd + addInd;
+
+                const newNeeded =
+                    this.cfg.multiWaveDefense && priorWaves.length > 0
+                        ? this._shipsNeededToHoldSequential(
+                              game,
+                              player,
+                              defStar,
+                              defIdx,
+                              priorWaves,
+                              wave,
+                              arrivals,
+                          )
+                        : this._shipsNeededToHold(
+                              game,
+                              player,
+                              defStar,
+                              defIdx,
+                              wave.ticksUntil,
+                              wave.carriers,
+                              friendlyEnRouteShips,
+                          );
+
+                const extraCarrierCost = helperCarrierCostFor(newNeeded);
+                if (
+                    newNeeded <= 0 ||
+                    (totalReachable >= newNeeded &&
+                        totalCost + extraCarrierCost <= availableCash)
+                ) {
+                    bestAdd = addInd;
+                    bestCost = totalCost;
+                    bestNeeded = newNeeded;
+                    break;
+                }
+            }
+        } finally {
+            defStar.infrastructure.industry = origInd;
+        }
+
+        if (bestAdd <= 0) return null;
+
+        defStar.infrastructure.industry = origInd + bestAdd;
+        player.credits = (player.credits ?? 0) - bestCost;
+        return bestNeeded;
     }
 
     // S6: Build an emergency Warp Gate on a threatened high-value star when doing so

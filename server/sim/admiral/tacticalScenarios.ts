@@ -3982,6 +3982,231 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
             };
         },
     },
+
+    // ------------------------------------------------------------------------
+    // 25a. Emergency industry build to produce a ship in time to repel an attack
+    // ------------------------------------------------------------------------
+    {
+        id: "emergency-industry-defense-save",
+        category: "explorer-defense",
+        title: "Builds emergency Industry on an undefended 0-ship star to produce a defender in time",
+        description:
+            "StarA (0 ships, 0 industry, 30 natural resources) faces an incoming 1-ship Weapons-1 enemy carrier " +
+            "arriving in 5 ticks (4 production ticks before combat), with no friendly reinforcements in range. " +
+            "Buying 1 Industry immediately produces 1 ship before combat so the defender bonus repels the raid " +
+            "and holds StarA without overbuying extra industry on subsequent ticks.",
+        setup: (speed) => ({
+            seed: 237,
+            tick: 5,
+            players: {
+                0: {
+                    weapons: 1,
+                    manufacturing: 1,
+                    hyperspace: 1,
+                    terraforming: 1,
+                    credits: 100,
+                    creditsSpecialists: 0,
+                },
+                1: {
+                    weapons: 1,
+                    manufacturing: 1,
+                    hyperspace: 1,
+                    terraforming: 1,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                {
+                    key: "StarA",
+                    owner: 0,
+                    x: 0,
+                    y: 0,
+                    ships: 0,
+                    infrastructure: { economy: 0, industry: 0, science: 0 },
+                    naturalResources: {
+                        economy: 30,
+                        industry: 30,
+                        science: 30,
+                    },
+                },
+                {
+                    key: "EnemyOrigin",
+                    owner: 1,
+                    x: -speed * 6,
+                    y: 0,
+                    ships: 0,
+                },
+            ],
+            carriers: [
+                {
+                    key: "Raider",
+                    owner: 1,
+                    x: -speed * 4.8, // Arrives Tick 5 (4 production ticks before combat)
+                    y: 0,
+                    ships: 1,
+                    waypoints: [
+                        {
+                            source: "EnemyOrigin",
+                            destination: "StarA",
+                            action: "nothing",
+                        },
+                    ],
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 6,
+            decision0: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+            }),
+        }),
+        verifyBaseline: async (build) => {
+            // Without buying Industry, StarA stays at 0 ships and falls to the 1-ship raider.
+            const bLose = await build();
+            await bLose.env.engine.tick(bLose.game, 6);
+            if (owns(bLose.star("StarA"), bLose.p0)) {
+                throw new Error(
+                    "Baseline failed: undefended 0-ship/0-industry StarA should fall to the 1-ship raider",
+                );
+            }
+
+            // Buying 1 Industry immediately produces 1 ship before Tick 5 combat, destroying the raider and holding StarA.
+            const bWin = await build();
+            const starA = bWin.star("StarA");
+            starA.infrastructure.industry = 1;
+            await bWin.env.engine.tick(bWin.game, 6);
+            const raiderAlive = bWin.game.galaxy.carriers.some(
+                (c) => c.name === "Raider" && (c.ships ?? 0) > 0,
+            );
+            if (!owns(starA, bWin.p0) || raiderAlive) {
+                throw new Error(
+                    `Baseline failed: StarA with 1 Industry should repel the 1-ship raider (owner=${starA.ownedByPlayerId}, raiderAlive=${raiderAlive})`,
+                );
+            }
+        },
+        evaluate: (ctx) => {
+            const starA = ctx.star("StarA");
+            const held = owns(starA, ctx.p0);
+            const ind = starA.infrastructure?.industry ?? 0;
+            const passed = held && ind === 1;
+            return {
+                passed,
+                summary: passed
+                    ? `Built 1 emergency Industry & held StarA (${starA.ships} ships left, credits=${ctx.p0.credits})`
+                    : `Failed: held=${held}, industry=${ind}, ships=${starA.ships}, credits=${ctx.p0.credits}`,
+                details: {
+                    held,
+                    industry: ind,
+                    ships: starA.ships,
+                    credits: ctx.p0.credits,
+                },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 25b. Emergency industry restraint: do not buy industry if it cannot save the star
+    // ------------------------------------------------------------------------
+    {
+        id: "emergency-industry-defense-no-waste",
+        category: "explorer-defense",
+        title: "Does not waste credits on emergency Industry when production cannot save the star in time",
+        description:
+            "StarA (0 ships, 0 industry, 30 natural resources) faces a 1-ship Weapons-1 raider arriving in 2 ticks " +
+            "(only 1 production tick before combat). No affordable Industry upgrade can produce 1 whole ship in 1 tick, " +
+            "so the executor must NOT buy Industry and hand free infrastructure to the enemy.",
+        setup: (speed) => ({
+            seed: 238,
+            tick: 5,
+            players: {
+                0: {
+                    weapons: 1,
+                    manufacturing: 1,
+                    hyperspace: 1,
+                    terraforming: 1,
+                    credits: 100,
+                    creditsSpecialists: 0,
+                },
+                1: {
+                    weapons: 1,
+                    manufacturing: 1,
+                    hyperspace: 1,
+                    terraforming: 1,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                {
+                    key: "StarA",
+                    owner: 0,
+                    x: 0,
+                    y: 0,
+                    ships: 0,
+                    infrastructure: { economy: 0, industry: 0, science: 0 },
+                    naturalResources: {
+                        economy: 30,
+                        industry: 30,
+                        science: 30,
+                    },
+                },
+                {
+                    key: "EnemyOrigin",
+                    owner: 1,
+                    x: -speed * 6,
+                    y: 0,
+                    ships: 0,
+                },
+            ],
+            carriers: [
+                {
+                    key: "FastRaider",
+                    owner: 1,
+                    x: -speed * 1.8, // Arrives Tick 2 (only 1 production tick before combat)
+                    y: 0,
+                    ships: 1,
+                    waypoints: [
+                        {
+                            source: "EnemyOrigin",
+                            destination: "StarA",
+                            action: "nothing",
+                        },
+                    ],
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 3,
+            decision0: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+            }),
+        }),
+        verifyBaseline: async (build) => {
+            // Even buying 2 Industry immediately only yields < 1.0 ship in 1 production tick, so StarA still falls.
+            const b = await build();
+            const starA = b.star("StarA");
+            starA.infrastructure.industry = 2;
+            await b.env.engine.tick(b.game, 3);
+            if (owns(starA, b.p0)) {
+                throw new Error(
+                    "Baseline failed: StarA with only 1 tick before combat should still fall even with 2 Industry",
+                );
+            }
+        },
+        evaluate: (ctx) => {
+            const starA = ctx.star("StarA");
+            const ind = starA.infrastructure?.industry ?? 0;
+            const passed = ind === 0;
+            return {
+                passed,
+                summary: passed
+                    ? `Correctly refused to waste credits on doomed StarA (industry=0)`
+                    : `Wasted credits on doomed StarA (built industry=${ind}, handed free infra to enemy)`,
+                details: { industry: ind, held: owns(starA, ctx.p0) },
+            };
+        },
+    },
 ];
 
 // Standalone CLI scorecard runner

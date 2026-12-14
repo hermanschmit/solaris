@@ -51,5 +51,7 @@
   "warMachineLifecycle": true,
   "warMachineFreezeCycles": 1.9849,
   "deadStarShipRetrieval": true,
-  "deadStarBuyCarrierMinShare": 0.0971
+  "deadStarBuyCarrierMinShare": 0.0971,
+  "emergencyIndustryDefense": true,
+  "emergencyIndustryMaxCostRatio": 1.0
 }
