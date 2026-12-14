@@ -4241,6 +4241,74 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
             };
         },
     },
+
+    // =========================================================================
+    // 37. PATHFINDER REPOSITION TO LAUNCH STAR (Gare -> Khooni -> Leyarsu)
+    // =========================================================================
+    {
+        id: "pathfinder-reposition-to-launch-star",
+        category: "logistics-holdability",
+        title: "Reposition an idle Pathfinder through a friendly star to claim an unowned star beyond normal hyperspace",
+        description:
+            "At HS 2 (normal range 175, Pathfinder range 225), an idle Pathfinder sits on Gare (distance 235 to unowned Leyarsu — out of direct range), while friendly Khooni is 90 units away and 212 units from Leyarsu (in Pathfinder range). _dispatchExplorers must route Gare -> Khooni -> Leyarsu instead of leaving Pathfinder stranded on Gare.",
+        setup: (speed) => ({
+            players: {
+                0: {
+                    weapons: 1,
+                    hyperspace: 2,
+                    scanning: 1,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+                1: {
+                    weapons: 1,
+                    hyperspace: 1,
+                    scanning: 1,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                { key: "Gare", owner: 0, x: 0, y: 0, ships: 0 },
+                { key: "Khooni", owner: 0, x: 89, y: 0, ships: 0 },
+                { key: "Leyarsu", owner: null, x: 230, y: 155, ships: 0 },
+                { key: "EnemyHome", owner: 1, x: -speed * 60, y: 0, ships: 10 },
+            ],
+            carriers: [
+                {
+                    key: "Ithar2",
+                    owner: 0,
+                    orbiting: "Gare",
+                    ships: 1,
+                    specialistId: 14, // Pathfinder (+1 HS -> range 225)
+                },
+            ],
+            p0Credits: 0,
+            p1Credits: 0,
+            opponentMode: "scripted",
+            ticks: 24,
+            decision0: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: true,
+            }),
+            decision1: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            }),
+        }),
+        evaluate: (ctx) => {
+            const claimed = owns(ctx.star("Leyarsu"), ctx.p0);
+            return {
+                passed: claimed,
+                summary: claimed
+                    ? "Repositioned Pathfinder Gare -> Khooni -> Leyarsu and claimed Leyarsu"
+                    : "Pathfinder sat idle on Gare instead of repositioning via Khooni to claim Leyarsu",
+                details: { claimed },
+            };
+        },
+    },
 ];
 
 // Standalone CLI scorecard runner
