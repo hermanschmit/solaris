@@ -24,10 +24,12 @@ import {
     estimateScheduledActionsReserve,
     formatLiveAction,
     hydrateShadowFromGalaxy,
+    parseDebugTraceJsonl,
     parseExecutorConfigJson,
     parseNotesDirectives,
     recordAiCommittedCarriers,
     recordShadowTickActions,
+    renderBeliefMapHtml,
     serializeSeatMemory,
     updateCarrierPins,
 } from "./index";
@@ -3268,6 +3270,403 @@ describe("Live Diplomatic Admiral stack", () => {
 
             expect(capturedOptions.length).toBe(1);
             expect(capturedOptions[0]?.executorConfig).toEqual(customExecCfg);
+        });
+    });
+
+    describe("Debug Trace Logging, Nebula Cluster Reserves & Belief Map Renderer", () => {
+        it("records VISIBLE_NO_SHIPS Nebula cluster neighbors in offenseTrace and renders standalone belief map HTML", async () => {
+            const { engine, executor } = createShadowEngine();
+            engine.seed(889);
+            const shadowGame = await engine.createGame(
+                engine.loadSettings("standard"),
+            );
+            const me = shadowGame.galaxy.players[0];
+            const enemy = shadowGame.galaxy.players[1];
+            me.research.hyperspace.level = 12;
+            me.research.scanning.level = 12;
+            me.research.weapons.level = 4;
+            enemy.research.hyperspace.level = 12;
+            enemy.research.weapons.level = 4;
+            const speed = Number(
+                shadowGame.settings.specialGalaxy.carrierSpeed ?? 0.025,
+            );
+
+            // Set up a tight 3-Nebula enemy cluster 12 ticks from our staging star.
+            const ownStar = shadowGame.galaxy.stars.find(
+                (s) => s.ownedByPlayerId?.toString() === me._id.toString(),
+            )!;
+            const enemyStars = shadowGame.galaxy.stars
+                .filter(
+                    (s) =>
+                        s.ownedByPlayerId?.toString() === enemy._id.toString(),
+                )
+                .slice(0, 3);
+            expect(enemyStars.length).toBe(3);
+
+            ownStar.location = { x: 0, y: 0 };
+            ownStar.ships = 55;
+            ownStar.shipsActual = 55;
+            enemyStars[0].name = "NebClusterAlpha";
+            enemyStars[0].location = { x: speed * 12, y: 0 };
+            enemyStars[1].name = "NebClusterBeta";
+            enemyStars[1].location = { x: speed * 15, y: speed * 1.2 };
+            enemyStars[2].name = "NebClusterGamma";
+            enemyStars[2].location = { x: speed * 15, y: -speed * 1.2 };
+            for (const ns of enemyStars) {
+                ns.isNebula = true;
+                ns.ships = null;
+                ns.shipsActual = null as any;
+                ns.infrastructure = { economy: 5, industry: 2, science: 0 };
+            }
+
+            const S = shadowGame.galaxy.stars.length;
+            const idxOf = (st: any) => shadowGame.galaxy.stars.indexOf(st);
+            const i0 = idxOf(enemyStars[0]);
+            const i1 = idxOf(enemyStars[1]);
+            const i2 = idxOf(enemyStars[2]);
+
+            const mem = new SeatMemory(S);
+            const viewStars = new Uint8Array(S).fill(HIDDEN);
+            for (let i = 0; i < S; i++) {
+                if (
+                    shadowGame.galaxy.stars[i].ownedByPlayerId?.toString() ===
+                    me._id.toString()
+                ) {
+                    viewStars[i] = VISIBLE;
+                }
+            }
+            viewStars[i0] = VISIBLE_NO_SHIPS;
+            viewStars[i1] = VISIBLE_NO_SHIPS;
+            viewStars[i2] = VISIBLE_NO_SHIPS;
+            mem.view = {
+                stars: viewStars,
+                carriers: new Set(),
+                carrierShips: new Set(),
+            };
+
+            const desire = new Array(S).fill(0);
+            desire[i0] = 10.0;
+            const belShips: (number | null)[] = new Array(S).fill(null);
+            belShips[i0] = 30;
+            belShips[i1] = 30;
+            belShips[i2] = 30;
+
+            const recorded = await recordShadowTickActions({
+                engine,
+                executor,
+                shadowGame,
+                mySeatIndex: 0,
+                seatMemory: mem,
+                view: mem.view,
+                decision: {
+                    budgetSplit: [0.4, 0.3, 0.15, 0.1, 0.05],
+                    attackDesire: desire,
+                    garrisonTarget: new Array(S).fill(0),
+                    attackMargin: 1.35,
+                    autoCarrierSpecialist: false,
+                    beliefs: { ships: belShips },
+                },
+                researchActions: [],
+                diplomacy: buildDiplomaticPolicy({
+                    myPlayerId: me._id.toString(),
+                    players: shadowGame.galaxy.players.map((p: any) => ({
+                        _id: p._id.toString(),
+                        alias: p.alias,
+                    })),
+                    diplomaticStatuses: [
+                        {
+                            playerIdFrom: me._id.toString(),
+                            playerIdTo: enemy._id.toString(),
+                            playerFromAlias: me.alias,
+                            playerToAlias: enemy.alias,
+                            statusFrom: "enemies",
+                            statusTo: "enemies",
+                            actualStatus: "enemies",
+                        },
+                    ],
+                    neutralBorderPosture: "defend",
+                    tick: 1,
+                }),
+                pinnedCarrierIds: new Set<string>(),
+                cashReserveCredits: 100,
+                scheduledActionCredits: 0,
+                collectOffenseTrace: true,
+            });
+
+            const nebEntry = recorded.offenseTrace.find(
+                (e) => e.starIndex === i0,
+            );
+            expect(nebEntry).toBeDefined();
+            expect(nebEntry!.isNebula).toBeTrue();
+            expect(nebEntry!.extraEnemyReserves).toBeGreaterThan(0);
+            const nebReserveNames = nebEntry!.reserveBreakdown
+                .filter((r) => r.isNebula)
+                .map((r) => r.starName);
+            expect(nebReserveNames).toContain("NebClusterBeta");
+            expect(nebReserveNames).toContain("NebClusterGamma");
+
+            // Round-trip through JSONL parser and HTML renderer
+            const traceRecord = {
+                version: 1 as const,
+                timestamp: new Date().toISOString(),
+                gameId: "test-game",
+                tick: shadowGame.state.tick,
+                mode: "advisor" as const,
+                trigger: "test",
+                mySeatIndex: 0,
+                myPlayerId: me._id.toString(),
+                carrierSpeed: speed,
+                hyperspaceDistance: speed * 12,
+                scanningDistance: speed * 12,
+                attackMargin: 1.35,
+                players: shadowGame.galaxy.players.map((p: any, idx: number) => ({
+                    seatIndex: idx,
+                    playerId: p._id.toString(),
+                    alias: p.alias || `Seat ${idx}`,
+                    colour: "#38bdf8",
+                    isMe: idx === 0,
+                    tier: idx === 0 ? ("SELF" as const) : ("HOSTILE" as const),
+                    defeated: false,
+                    publicStars: 3,
+                    publicShips: 90,
+                    publicCarriers: 2,
+                    publicEconomy: 15,
+                    publicIndustry: 6,
+                    publicScience: 0,
+                    visibleShips: 0,
+                    unseenShips: 90,
+                    hiddenStarCount: 3,
+                    nebulaStarCount: 3,
+                    weapons: 4,
+                    hyperspace: 12,
+                    scanning: 12,
+                    manufacturing: 1,
+                })),
+                stars: shadowGame.galaxy.stars.map((s, idx) => ({
+                    index: idx,
+                    id: s._id.toString(),
+                    name: s.name,
+                    x: s.location.x,
+                    y: s.location.y,
+                    ownerIndex:
+                        s.ownedByPlayerId?.toString() === me._id.toString()
+                            ? 0
+                            : s.ownedByPlayerId?.toString() ===
+                                enemy._id.toString()
+                              ? 1
+                              : -1,
+                    ownerId: s.ownedByPlayerId?.toString() ?? null,
+                    isNebula: Boolean(s.isNebula),
+                    isAsteroidField: Boolean(s.isAsteroidField),
+                    isBinaryStar: Boolean(s.isBinaryStar),
+                    homeStar: Boolean(s.homeStar),
+                    warpGate: Boolean(s.warpGate),
+                    specialistId: s.specialistId ?? null,
+                    visibility: viewStars[idx],
+                    rawShips: s.ships ?? null,
+                    believedShips: belShips[idx],
+                    memShips: 0,
+                    seenTick: -1,
+                    economy: s.infrastructure?.economy ?? 0,
+                    industry: s.infrastructure?.industry ?? 0,
+                    science: s.infrastructure?.science ?? 0,
+                    believedIndustry: null,
+                    attackDesire: desire[idx],
+                    garrisonTarget: 0,
+                })),
+                carriers: [],
+                offenseTrace: recorded.offenseTrace,
+                plannedActions: recorded.actions,
+            };
+
+            const parsed = parseDebugTraceJsonl(
+                `${JSON.stringify(traceRecord)}\n`,
+            );
+            expect(parsed.length).toBe(1);
+            expect(parsed[0].offenseTrace.length).toBe(
+                recorded.offenseTrace.length,
+            );
+
+            const html = renderBeliefMapHtml(parsed);
+            expect(html).toContain("<!DOCTYPE html>");
+            expect(html).toContain("NebClusterAlpha");
+            expect(html).toContain("NebClusterBeta");
+            expect(html).toContain("Enemy Unseen-Ship Conservation");
+        });
+    });
+
+    describe("Stale multi-hop waypoint pruning on ownership & diplomacy changes", () => {
+        it("emits SaveWaypoints truncating downstream legs when a friendly stop flips to enemy or diplomacy forbids it", async () => {
+            const { engine, executor } = createShadowEngine();
+            engine.seed(88);
+            const game = await engine.createGame(
+                engine.loadSettings("standard"),
+            );
+            game.state.tick = 10;
+            const me = game.galaxy.players[0];
+            const foe = game.galaxy.players[1];
+            const ally = game.galaxy.players[2];
+            me.credits = 0;
+            game.galaxy.carriers = [];
+
+            const ownStars = game.galaxy.stars.filter(
+                (s) => s.ownedByPlayerId?.toString() === me._id.toString(),
+            );
+            const foeStar = game.galaxy.stars.find(
+                (s) => s.ownedByPlayerId?.toString() === foe._id.toString(),
+            )!;
+            const allyStar = game.galaxy.stars.find(
+                (s) => s.ownedByPlayerId?.toString() === ally._id.toString(),
+            )!;
+            const rear = ownStars[0];
+            const alkonost = ownStars[1];
+            foeStar.ships = 120;
+            foeStar.shipsActual = 120;
+            allyStar.ships = 5;
+            allyStar.shipsActual = 5;
+
+            const loraId = new mongoose.Types.ObjectId();
+            const dipCarrierId = new mongoose.Types.ObjectId();
+            game.galaxy.carriers.push(
+                {
+                    _id: loraId,
+                    name: "Lora 1",
+                    ownedByPlayerId: me._id,
+                    orbiting: null,
+                    isGift: false,
+                    isScuttled: false,
+                    ships: 13,
+                    specialistId: null,
+                    location: { ...rear.location },
+                    locationNext: { ...alkonost.location },
+                    waypointsLooped: true,
+                    waypoints: [
+                        {
+                            _id: new mongoose.Types.ObjectId(),
+                            source: rear._id,
+                            destination: alkonost._id,
+                            action: "nothing",
+                            actionShips: 0,
+                            delayTicks: 0,
+                        },
+                        {
+                            _id: new mongoose.Types.ObjectId(),
+                            source: alkonost._id,
+                            destination: foeStar._id,
+                            action: "dropAll",
+                            actionShips: 0,
+                            delayTicks: 0,
+                        },
+                        {
+                            _id: new mongoose.Types.ObjectId(),
+                            source: foeStar._id,
+                            destination: rear._id,
+                            action: "nothing",
+                            actionShips: 0,
+                            delayTicks: 0,
+                        },
+                    ],
+                } as any,
+                {
+                    _id: dipCarrierId,
+                    name: "AllyTransit 1",
+                    ownedByPlayerId: me._id,
+                    orbiting: null,
+                    isGift: false,
+                    isScuttled: false,
+                    ships: 25,
+                    specialistId: null,
+                    location: { ...rear.location },
+                    locationNext: { ...alkonost.location },
+                    waypointsLooped: false,
+                    waypoints: [
+                        {
+                            _id: new mongoose.Types.ObjectId(),
+                            source: rear._id,
+                            destination: alkonost._id,
+                            action: "nothing",
+                            actionShips: 0,
+                            delayTicks: 0,
+                        },
+                        {
+                            _id: new mongoose.Types.ObjectId(),
+                            source: alkonost._id,
+                            destination: allyStar._id,
+                            action: "dropAll",
+                            actionShips: 0,
+                            delayTicks: 0,
+                        },
+                    ],
+                } as any,
+            );
+
+            const mem = new SeatMemory(game.galaxy.stars.length);
+            mem.update(engine, game, me);
+
+            const diplomacy = buildDiplomaticPolicy({
+                myPlayerId: me._id.toString(),
+                players: game.galaxy.players.map((p: any) => ({
+                    _id: p._id.toString(),
+                    alias: p.alias,
+                })),
+                diplomaticStatuses: [
+                    {
+                        playerIdFrom: me._id.toString(),
+                        playerIdTo: ally._id.toString(),
+                        playerFromAlias: me.alias,
+                        playerToAlias: ally.alias,
+                        statusFrom: "allies",
+                        statusTo: "allies",
+                        actualStatus: "allies",
+                    },
+                ],
+                neutralBorderPosture: "defend",
+                tick: 10,
+            });
+
+            const plan = await recordShadowTickActions({
+                engine,
+                executor,
+                shadowGame: game,
+                mySeatIndex: 0,
+                seatMemory: mem,
+                view: mem.view!,
+                decision: {
+                    budgetSplit: [0.4, 0.3, 0.15, 0.1, 0.05],
+                    attackDesire: new Array(game.galaxy.stars.length).fill(0),
+                    attackMargin: 1.35,
+                    autoCarrierSpecialist: false,
+                },
+                researchActions: [],
+                diplomacy,
+                pinnedCarrierIds: new Set<string>(),
+                cashReserveCredits: 100,
+                scheduledActionCredits: 0,
+            });
+
+            const loraSave = plan.actions.find(
+                (a) =>
+                    a.type === "SaveWaypoints" &&
+                    a.carrierId === loraId.toString(),
+            ) as any;
+            expect(loraSave).toBeDefined();
+            expect(loraSave.waypoints.length).toBe(1);
+            expect(loraSave.waypoints[0].destination).toBe(
+                alkonost._id.toString(),
+            );
+            expect(loraSave.looped).toBeFalse();
+
+            const dipSave = plan.actions.find(
+                (a) =>
+                    a.type === "SaveWaypoints" &&
+                    a.carrierId === dipCarrierId.toString(),
+            ) as any;
+            expect(dipSave).toBeDefined();
+            expect(dipSave.waypoints.length).toBe(1);
+            expect(dipSave.waypoints[0].destination).toBe(
+                alkonost._id.toString(),
+            );
+            expect(dipSave.looped).toBeFalse();
         });
     });
 });

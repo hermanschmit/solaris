@@ -3984,7 +3984,334 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
     },
 
     // ------------------------------------------------------------------------
-    // 25a. Emergency industry build to produce a ship in time to repel an attack
+    // 34. Nebula cluster pooled reserves (do not size strike against 1/3 of cluster)
+    // ------------------------------------------------------------------------
+    {
+        id: "nebula-cluster-pooled-reserves",
+        category: "offensive-reinforcements",
+        title: "Counts neighboring Nebula stars as evident reserves instead of feeding undersized strike into a 3-Nebula cluster",
+        description:
+            "Enemy holds a 3-star Nebula cluster (Neb1, Neb2, Neb3; 3 ticks apart, each hiding 30 ships, " +
+            "masked as ships=null while exec0 runs, with BeliefTracker supplying ~30 believed ships each). " +
+            "OwnBase (55 ships) is 12 ticks away from Neb1. Sizing only against Neb1 (~30 ships) looks winnable " +
+            "with 55 ships, but Neb2 and Neb3 reinforce in 3 ticks (90 total defenders) and wipe out the assault. " +
+            "Executor must count the neighboring Nebula stars in _evidentEnemyReserves and abort the doomed solo strike.",
+        setup: (speed) => ({
+            seed: 235,
+            maskHiddenGarrisons: true,
+            players: {
+                0: {
+                    weapons: 4,
+                    hyperspace: 12,
+                    scanning: 12,
+                    credits: 500,
+                    creditsSpecialists: 0,
+                },
+                1: {
+                    weapons: 4,
+                    hyperspace: 12,
+                    scanning: 12,
+                    credits: 500,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                { key: "OwnBase", owner: 0, x: 0, y: 0, ships: 55 },
+                {
+                    key: "Neb1",
+                    owner: 1,
+                    x: speed * 12,
+                    y: 0,
+                    ships: 30,
+                    isNebula: true,
+                    infrastructure: { economy: 5, industry: 0, science: 0 },
+                },
+                {
+                    key: "Neb2",
+                    owner: 1,
+                    x: speed * 15,
+                    y: speed * 1.2,
+                    ships: 29,
+                    isNebula: true,
+                    infrastructure: { economy: 5, industry: 0, science: 0 },
+                },
+                {
+                    key: "Neb3",
+                    owner: 1,
+                    x: speed * 15,
+                    y: -speed * 1.2,
+                    ships: 29,
+                    isNebula: true,
+                    infrastructure: { economy: 5, industry: 0, science: 0 },
+                },
+            ],
+            carriers: [
+                {
+                    key: "Neb2Car",
+                    owner: 1,
+                    orbiting: "Neb2",
+                    ships: 1,
+                },
+                {
+                    key: "Neb3Car",
+                    owner: 1,
+                    orbiting: "Neb3",
+                    ships: 1,
+                },
+            ],
+            opponentMode: "reactive",
+            ticks: 14,
+            decision0: (ctx) => {
+                const S = ctx.game.galaxy.stars.length;
+                const desire = new Array(S).fill(0);
+                desire[ctx.starIndex("Neb1")] = 10.0;
+                const belShips: (number | null)[] = new Array(S).fill(null);
+                belShips[ctx.starIndex("Neb1")] = 30;
+                belShips[ctx.starIndex("Neb2")] = 30;
+                belShips[ctx.starIndex("Neb3")] = 30;
+                return {
+                    attackDesire: desire,
+                    garrisonTarget: new Array(S).fill(0),
+                    attackMargin: 1.35,
+                    autoCarrierSpecialist: false,
+                    beliefs: { ships: belShips },
+                };
+            },
+            decision1: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            }),
+        }),
+        evaluate: (ctx) => {
+            const p0Ships = puzzlePlayerShips(ctx, ctx.p0);
+            const captured = owns(ctx.star("Neb1"), ctx.p0);
+            const passed = captured || p0Ships >= 50;
+            return {
+                passed,
+                summary: passed
+                    ? `Respected pooled 3-Nebula cluster reserves (p0Ships=${p0Ships}/55 preserved)`
+                    : `Suicided into pooled 3-Nebula cluster (p0Ships dropped to ${p0Ships}/55)`,
+                details: { p0Ships, captured },
+            };
+        },
+    },
+
+    // =========================================================================
+    // 35. STALE MULTI-HOP FERRY: LOST FRONTIER STAR (Alkonost -> Arietis)
+    // =========================================================================
+    {
+        id: "stale-ferry-lost-frontier-star",
+        category: "logistics-holdability",
+        title: "Truncate in-flight multi-hop ferry when a future friendly stop flips to a heavily defended enemy star",
+        description:
+            "A 13-ship backline ferry is mid-flight to friendly Alkonost with pre-queued waypoints continuing to Arietis, which has since fallen to an enemy with 120 ships. TacticalExecutor must prune the stale Arietis leg so the ferry stops safely at Alkonost instead of suiciding.",
+        setup: (speed) => ({
+            stars: [
+                { key: "Rear", owner: 0, x: -speed * 6, y: 0, ships: 10 },
+                { key: "Alkonost", owner: 0, x: 0, y: 0, ships: 20 },
+                { key: "Arietis", owner: 1, x: speed * 4, y: 0, ships: 120 },
+            ],
+            carriers: [
+                {
+                    key: "Lora1",
+                    owner: 0,
+                    x: -speed * 2,
+                    y: 0,
+                    ships: 13,
+                    waypoints: [
+                        {
+                            source: "Rear",
+                            destination: "Alkonost",
+                            action: "nothing",
+                        },
+                        {
+                            source: "Alkonost",
+                            destination: "Arietis",
+                            action: "dropAll",
+                        },
+                        {
+                            source: "Arietis",
+                            destination: "Alkonost",
+                            action: "nothing",
+                        },
+                        {
+                            source: "Alkonost",
+                            destination: "Rear",
+                            action: "nothing",
+                        },
+                    ],
+                },
+            ],
+            p0Credits: 0,
+            p1Credits: 0,
+            opponentMode: "scripted",
+            ticks: 10,
+            decision0: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            }),
+            decision1: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            }),
+        }),
+        evaluate: (ctx) => {
+            const p0Ships = puzzlePlayerShips(ctx, ctx.p0);
+            const passed = p0Ships >= 43;
+            return {
+                passed,
+                summary: passed
+                    ? `Truncated stale Arietis ferry leg at Alkonost (p0Ships=${p0Ships}/43 preserved)`
+                    : `Ferry flew into lost frontier star Arietis (p0Ships dropped to ${p0Ships}/43)`,
+                details: { p0Ships },
+            };
+        },
+    },
+
+    // =========================================================================
+    // 36. STALE EXPANSION CHAIN: STOLEN NEUTRAL STAR MID-CHAIN
+    // =========================================================================
+    {
+        id: "stale-expansion-chain-stolen-star",
+        category: "logistics-holdability",
+        title: "Truncate in-flight expansion claim chain when a downstream neutral star is captured by an enemy",
+        description:
+            "A 2-ship expansion explorer is mid-flight to unowned Claim1 with pre-queued hops to Stolen2 -> Claim3, where an enemy has already captured Stolen2 with 8 ships. TacticalExecutor must truncate the chain after Claim1 so the explorer claims Claim1 and survives.",
+        setup: (speed) => ({
+            stars: [
+                { key: "Home", owner: 0, x: 0, y: 0, ships: 5 },
+                { key: "Claim1", owner: null, x: speed * 2, y: 0, ships: 0 },
+                { key: "Stolen2", owner: 1, x: speed * 5, y: 0, ships: 8 },
+                { key: "Claim3", owner: null, x: speed * 8, y: 0, ships: 0 },
+            ],
+            carriers: [
+                {
+                    key: "Explorer1",
+                    owner: 0,
+                    x: speed * 1,
+                    y: 0,
+                    ships: 2,
+                    waypoints: [
+                        {
+                            source: "Home",
+                            destination: "Claim1",
+                            action: "nothing",
+                        },
+                        {
+                            source: "Claim1",
+                            destination: "Stolen2",
+                            action: "nothing",
+                        },
+                        {
+                            source: "Stolen2",
+                            destination: "Claim3",
+                            action: "nothing",
+                        },
+                    ],
+                },
+            ],
+            p0Credits: 0,
+            p1Credits: 0,
+            opponentMode: "scripted",
+            ticks: 8,
+            decision0: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            }),
+            decision1: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            }),
+        }),
+        evaluate: (ctx) => {
+            const claimed1 = owns(ctx.star("Claim1"), ctx.p0);
+            const p0Ships = puzzlePlayerShips(ctx, ctx.p0);
+            const passed = claimed1 && p0Ships >= 7;
+            return {
+                passed,
+                summary: passed
+                    ? `Claimed Claim1 and truncated stolen Stolen2 leg (p0Ships=${p0Ships}/7 preserved)`
+                    : `Explorer failed or suicided into stolen star Stolen2 (claimed1=${claimed1}, p0Ships=${p0Ships}/7)`,
+                details: { claimed1, p0Ships },
+            };
+        },
+    },
+
+    // =========================================================================
+    // 37. PATHFINDER REPOSITION TO LAUNCH STAR (Gare -> Khooni -> Leyarsu)
+    // =========================================================================
+    {
+        id: "pathfinder-reposition-to-launch-star",
+        category: "logistics-holdability",
+        title: "Reposition an idle Pathfinder through a friendly star to claim an unowned star beyond normal hyperspace",
+        description:
+            "At HS 2 (normal range 175, Pathfinder range 225), an idle Pathfinder sits on Gare (distance 235 to unowned Leyarsu — out of direct range), while friendly Khooni is 90 units away and 212 units from Leyarsu (in Pathfinder range). _dispatchExplorers must route Gare -> Khooni -> Leyarsu instead of leaving Pathfinder stranded on Gare.",
+        setup: (speed) => ({
+            players: {
+                0: {
+                    weapons: 1,
+                    hyperspace: 2,
+                    scanning: 1,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+                1: {
+                    weapons: 1,
+                    hyperspace: 1,
+                    scanning: 1,
+                    credits: 0,
+                    creditsSpecialists: 0,
+                },
+            },
+            stars: [
+                { key: "Gare", owner: 0, x: 0, y: 0, ships: 0 },
+                { key: "Khooni", owner: 0, x: 89, y: 0, ships: 0 },
+                { key: "Leyarsu", owner: null, x: 230, y: 155, ships: 0 },
+                { key: "EnemyHome", owner: 1, x: -speed * 60, y: 0, ships: 10 },
+            ],
+            carriers: [
+                {
+                    key: "Ithar2",
+                    owner: 0,
+                    orbiting: "Gare",
+                    ships: 1,
+                    specialistId: 14, // Pathfinder (+1 HS -> range 225)
+                },
+            ],
+            p0Credits: 0,
+            p1Credits: 0,
+            opponentMode: "scripted",
+            ticks: 24,
+            decision0: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: true,
+            }),
+            decision1: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            }),
+        }),
+        evaluate: (ctx) => {
+            const claimed = owns(ctx.star("Leyarsu"), ctx.p0);
+            return {
+                passed: claimed,
+                summary: claimed
+                    ? "Repositioned Pathfinder Gare -> Khooni -> Leyarsu and claimed Leyarsu"
+                    : "Pathfinder sat idle on Gare instead of repositioning via Khooni to claim Leyarsu",
+                details: { claimed },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // Emergency industry build to produce a ship in time to repel an attack
     // ------------------------------------------------------------------------
     {
         id: "emergency-industry-defense-save",
@@ -4106,7 +4433,7 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
     },
 
     // ------------------------------------------------------------------------
-    // 25b. Emergency industry restraint: do not buy industry if it cannot save the star
+    // Emergency industry restraint: do not buy industry if it cannot save the star
     // ------------------------------------------------------------------------
     {
         id: "emergency-industry-defense-no-waste",

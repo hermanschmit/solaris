@@ -23,7 +23,7 @@
 
 import mongoose from "mongoose";
 import { CarrierWaypointBase, ValidationError } from "@solaris/common";
-import { VISIBLE } from "../beliefData";
+import { VISIBLE, VISIBLE_NO_SHIPS } from "../beliefData";
 import { Game } from "../../services/types/Game";
 import { Player } from "../../services/types/Player";
 import { Star, InfrastructureType } from "../../services/types/Star";
@@ -353,6 +353,54 @@ export const LEGACY_TACTICAL_SCENARIOS_OFF: Partial<TacticalExecutorConfig> = {
     emergencyIndustryMaxCostRatio: 0.0,
 };
 
+export interface TacticalOffenseTraceEntry {
+    starIndex: number;
+    starId: string;
+    starName: string;
+    ownerId: string | null;
+    isNebula: boolean;
+    visibility: number | null;
+    starShipsInShadow: number | null;
+    believedShips: number | null;
+    believedIndustry: number | null;
+    attackDesire: number;
+    effMargin: number;
+    score: number;
+    minEta: number | null;
+    tSync: number | null;
+    baseRequired: number;
+    reqBase: number | null;
+    extraEnemyReserves: number;
+    reserveBreakdown: {
+        starIndex: number;
+        starName: string;
+        isNebula: boolean;
+        visibility: number | null;
+        ships: number;
+    }[];
+    req: number | null;
+    cumAvailSurplus: number;
+    launchers: {
+        starIndex: number;
+        starName: string;
+        eta: number;
+        surplus: number;
+        guard: number;
+    }[];
+    outcome:
+        | "launched"
+        | "launched_rear"
+        | "launched_feint"
+        | "deferred_schedule"
+        | "deferred_feint"
+        | "skipped_insufficient_surplus"
+        | "skipped_no_surplus"
+        | "skipped_out_of_range"
+        | "skipped_already_committed";
+    sentShips?: number;
+    usedSiegeBreaker?: boolean;
+}
+
 export interface TacticalExecutionOptions {
     diplomacy?: TacticalDiplomacyHooks;
     pinnedCarrierIds?: ReadonlySet<string>;
@@ -364,6 +412,7 @@ export interface TacticalExecutionOptions {
     allowEmergencySpecialistDip?: boolean;
     executorConfig?: Partial<TacticalExecutorConfig>;
     onAlert?: (alert: TacticalAlertEvent) => void;
+    onOffenseTrace?: (entry: TacticalOffenseTraceEntry) => void;
 }
 
 export class TacticalExecutor {
@@ -677,6 +726,188 @@ export class TacticalExecutor {
         return (player.credits ?? 0) - reserveCredits >= cost;
     }
 
+    /**
+     * Re-evaluates queued waypoints on all unpinned own carriers whenever star
+     * ownership or diplomatic status changes:
+     * - Truncates future hops into stars that flipped to an enemy garrison the
+     *   combined friendly force heading to that star cannot defeat (e.g. a lost
+     *   frontier ferry stop like Alkonost -> Arietis, a stolen neutral star in
+     *   an expansion claim chain, or an ally-turned-enemy transit stop).
+     * - Truncates future hops into stars owned by `ALLIED` / `PROTECTED` players
+     *   (outside valid allied transit hops) or contested neutrals when diplomacy
+     *   forbids them.
+     * - Respects Solaris's mid-flight lock on `waypoints[0]`: when a carrier is
+     *   in transit (`!c.orbiting`), `waypoints[0]` is never altered, and only
+     *   `waypoints[1..]` / `waypointsLooped` are pruned.
+     */
+    private _pruneStaleCarrierWaypoints(
+        game: Game,
+        player: Player,
+        pid: string,
+        stars: Star[],
+        starIndexById: Map<string, number>,
+        decision: AdmiralDecision,
+        believedIndustry?: (starIndex: number) => number | undefined,
+        starVisibility?: Uint8Array | null,
+    ): void {
+        const dip = this.activeOptions?.diplomacy;
+
+        // Precompute total own ships committed to each star across all own
+        // carriers so synchronized multi-carrier assaults are not misclassified
+        // as underpowered solo strikes.
+        const committedOwnByStar = new Map<number, number>();
+        for (const c of game.galaxy.carriers) {
+            if (
+                c.ownedByPlayerId?.toString() !== pid ||
+                c.isGift ||
+                c.isScuttled ||
+                !c.waypoints?.length
+            ) {
+                continue;
+            }
+            const seen = new Set<number>();
+            const cShips = c.ships ?? 0;
+            for (const wp of c.waypoints) {
+                const dIdx = starIndexById.get(wp.destination.toString());
+                if (dIdx !== undefined && !seen.has(dIdx)) {
+                    seen.add(dIdx);
+                    committedOwnByStar.set(
+                        dIdx,
+                        (committedOwnByStar.get(dIdx) ?? 0) + cShips,
+                    );
+                }
+            }
+        }
+
+        const isForbiddenDestRaw = (starIdx: number): boolean => {
+            if (!dip) return false;
+            const s = stars[starIdx];
+            const owner = s.ownedByPlayerId?.toString() ?? null;
+            if (!owner) {
+                return Boolean(this.activeContestedStars?.has(starIdx));
+            }
+            if (owner === pid) return false;
+            return dip.isProtected(owner) || dip.isAllied(owner);
+        };
+
+        const isForbiddenDiplomaticHop = (
+            starIdx: number,
+            waypoints: any[],
+            hopIdx: number,
+        ): boolean => {
+            if (!dip) return false;
+            const s = stars[starIdx];
+            const owner = s.ownedByPlayerId?.toString() ?? null;
+            if (!owner) {
+                return Boolean(this.activeContestedStars?.has(starIdx));
+            }
+            if (owner === pid) return false;
+            if (dip.isProtected(owner)) return true;
+            if (dip.isAllied(owner)) {
+                if (
+                    hopIdx < waypoints.length - 1 &&
+                    (waypoints[hopIdx]?.action ?? "nothing") === "nothing"
+                ) {
+                    const lastIdx = starIndexById.get(
+                        waypoints[waypoints.length - 1].destination.toString(),
+                    );
+                    if (lastIdx !== undefined && !isForbiddenDestRaw(lastIdx)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            return false;
+        };
+
+        for (const c of game.galaxy.carriers) {
+            if (
+                c.ownedByPlayerId?.toString() !== pid ||
+                c.isGift ||
+                c.isScuttled ||
+                !c.waypoints?.length ||
+                this._isCarrierPinned(c)
+            ) {
+                continue;
+            }
+
+            let extraAttackerWep = 0;
+            if (c.specialistId != null) {
+                const spec =
+                    this.container.specialistService.getByIdCarrier(
+                        c.specialistId,
+                    );
+                extraAttackerWep = spec?.modifiers?.local?.weapons ?? 0;
+            }
+
+            let badHop = -1;
+            for (let k = 0; k < c.waypoints.length; k++) {
+                const wp = c.waypoints[k];
+                const dIdx = starIndexById.get(wp.destination.toString());
+                if (dIdx === undefined) continue;
+
+                if (isForbiddenDiplomaticHop(dIdx, c.waypoints, k)) {
+                    badHop = k;
+                    break;
+                }
+
+                const dStar = stars[dIdx];
+                const dOwner = dStar.ownedByPlayerId?.toString() ?? null;
+                if (
+                    dOwner &&
+                    dOwner !== pid &&
+                    this._isEnemy(game, player, dStar.ownedByPlayerId)
+                ) {
+                    const isVisible =
+                        starVisibility == null ||
+                        starVisibility[dIdx] === VISIBLE;
+                    const belShips = decision.beliefs?.ships?.[dIdx] ?? null;
+                    const knownShips = dStar.shipsActual ?? dStar.ships;
+                    const hasGarrisonInfo =
+                        (isVisible && knownShips != null) ||
+                        belShips != null ||
+                        (this.cfg.exactCombatAndFogSizing &&
+                            this.cfg.hiddenGarrisonEnemyMeanMult > 0);
+                    if (!hasGarrisonInfo) continue;
+
+                    const req = this._requiredShipsForTarget(
+                        game,
+                        player,
+                        dStar,
+                        dIdx,
+                        0,
+                        1.0,
+                        believedIndustry,
+                        extraAttackerWep,
+                        0,
+                        belShips,
+                    );
+                    const committed =
+                        committedOwnByStar.get(dIdx) ?? c.ships ?? 0;
+                    if (req > 0 && committed < req) {
+                        badHop = k;
+                        break;
+                    }
+                }
+            }
+
+            if (badHop < 0) continue;
+
+            if (c.orbiting != null) {
+                c.waypoints = c.waypoints.slice(0, badHop);
+                c.waypointsLooped = false;
+            } else if (badHop === 0) {
+                if (c.waypoints.length > 1 || c.waypointsLooped) {
+                    c.waypoints = [c.waypoints[0]];
+                    c.waypointsLooped = false;
+                }
+            } else {
+                c.waypoints = c.waypoints.slice(0, badHop);
+                c.waypointsLooped = false;
+            }
+        }
+    }
+
     async executeTick(
         game: Game,
         player: Player,
@@ -853,6 +1084,20 @@ export class TacticalExecutor {
                     player.researchingNow = "specialists" as any;
                 }
             }
+
+            // 0. Prune stale multi-hop carrier waypoints whenever star ownership
+            //    or diplomatic status changed (lost frontier ferry stops, stolen
+            //    expansion-chain neutrals, or diplomatic flips).
+            this._pruneStaleCarrierWaypoints(
+                game,
+                player,
+                pid,
+                stars,
+                starIndexById,
+                decision,
+                believedIndustry,
+                starVisibility,
+            );
 
             // 1. Pool ships on idle orbiting own carriers back onto their stars so
             //    garrison/attack/defense allocation sees one unified ship pool.
@@ -5018,6 +5263,7 @@ export class TacticalExecutor {
                 car.specialistId === SPEC_EXPLORER ? farDist : pathfinderDist;
             let bestTarget = -1;
             let bestD = Infinity;
+            let routeIndices: number[] | null = null;
             for (const t of freeIndices) {
                 if ((committedTargets.get(t) ?? 0) > 0) continue;
                 if (this.activeBlockedEdges?.has(`${fromIdx}->${t}`)) continue;
@@ -5027,7 +5273,94 @@ export class TacticalExecutor {
                     bestTarget = t;
                 }
             }
+
             if (bestTarget >= 0) {
+                routeIndices = [fromIdx, bestTarget];
+            } else {
+                // Multi-hop repositioning fallback: if no unclaimed star is
+                // directly reachable from `fromIdx`, search over friendly
+                // non-doomed stars using this scout's boosted `maxJump` to find
+                // the fastest route `fromIdx -> ... -> launchStar -> target`.
+                const ownNodes: number[] = [fromIdx];
+                const seenOwn = new Set<number>([fromIdx]);
+                for (const u of ownStarIndices) {
+                    if (doomedStars.has(u) || seenOwn.has(u)) continue;
+                    seenOwn.add(u);
+                    ownNodes.push(u);
+                }
+                const M = ownNodes.length;
+                const distToNode = new Float64Array(M).fill(Infinity);
+                const prevNode = new Int32Array(M).fill(-1);
+                const visited = new Uint8Array(M);
+                distToNode[0] = 0;
+
+                for (let step = 0; step < M; step++) {
+                    let cur = -1;
+                    let curBest = Infinity;
+                    for (let i = 0; i < M; i++) {
+                        if (!visited[i] && distToNode[i] < curBest) {
+                            curBest = distToNode[i];
+                            cur = i;
+                        }
+                    }
+                    if (cur < 0 || !Number.isFinite(curBest)) break;
+                    visited[cur] = 1;
+                    const u = ownNodes[cur];
+                    for (let j = 0; j < M; j++) {
+                        if (visited[j]) continue;
+                        const v = ownNodes[j];
+                        if (distMatrix[u * S + v] > maxJump) continue;
+                        if (this.activeBlockedEdges?.has(`${u}->${v}`)) continue;
+                        const nd =
+                            curBest +
+                            this._hopTicks(game, player, distMatrix, S, u, v);
+                        if (nd < distToNode[j]) {
+                            distToNode[j] = nd;
+                            prevNode[j] = cur;
+                        }
+                    }
+                }
+
+                let bestLaunchNode = -1;
+                let bestBeyondHs = false;
+                let bestTotalTicks = Infinity;
+                for (const t of freeIndices) {
+                    if ((committedTargets.get(t) ?? 0) > 0) continue;
+                    const isBeyondHs = withinOwnHs[t] === 0;
+                    if (bestBeyondHs && !isBeyondHs) continue;
+                    for (let i = 1; i < M; i++) {
+                        if (!Number.isFinite(distToNode[i])) continue;
+                        const u = ownNodes[i];
+                        if (distMatrix[u * S + t] > maxJump) continue;
+                        if (this.activeBlockedEdges?.has(`${u}->${t}`)) continue;
+                        const totalTicks =
+                            distToNode[i] +
+                            this._hopTicks(game, player, distMatrix, S, u, t);
+                        if (
+                            (isBeyondHs && !bestBeyondHs) ||
+                            totalTicks < bestTotalTicks
+                        ) {
+                            bestBeyondHs = isBeyondHs;
+                            bestTotalTicks = totalTicks;
+                            bestLaunchNode = i;
+                            bestTarget = t;
+                        }
+                    }
+                }
+
+                if (bestTarget >= 0 && bestLaunchNode >= 0) {
+                    const rev: number[] = [bestTarget];
+                    let cur = bestLaunchNode;
+                    while (cur >= 0) {
+                        rev.push(ownNodes[cur]);
+                        cur = prevNode[cur];
+                    }
+                    rev.reverse();
+                    routeIndices = rev;
+                }
+            }
+
+            if (bestTarget >= 0 && routeIndices && routeIndices.length >= 2) {
                 const subtree = this._countUnclaimedSubtree(
                     game,
                     distMatrix,
@@ -5075,24 +5408,26 @@ export class TacticalExecutor {
                         }
                     }
                 }
+                const waypoints = routeIndices.slice(0, -1).map((fromNode, h) => {
+                    const isLastHop = h === routeIndices!.length - 2;
+                    return {
+                        source: stars[fromNode]._id,
+                        destination: stars[routeIndices![h + 1]]._id,
+                        action: (isLastHop &&
+                        this.cfg.stripNegativeWeaponCarriers &&
+                        car.specialistId === SPEC_EXPLORER
+                            ? "dropAll"
+                            : "nothing") as "dropAll" | "nothing",
+                        actionShips: 0,
+                        delayTicks: 0,
+                    };
+                });
                 try {
                     await c.saveWaypointsService.saveWaypointsForCarrier(
                         game,
                         player,
                         car,
-                        [
-                            {
-                                source: stars[fromIdx]._id,
-                                destination: stars[bestTarget]._id,
-                                action:
-                                    this.cfg.stripNegativeWeaponCarriers &&
-                                    car.specialistId === SPEC_EXPLORER
-                                        ? "dropAll"
-                                        : "nothing",
-                                actionShips: 0,
-                                delayTicks: 0,
-                            },
-                        ],
+                        waypoints,
                         false,
                         false,
                     );
@@ -5978,7 +6313,8 @@ export class TacticalExecutor {
     }
 
     // S8: Estimate evident visible enemy reserves belonging to `targetStar`'s owner
-    // that have a mobile carrier and can reinforce `targetIdx` strictly before `strikeEta`.
+    // that can reinforce `targetIdx` strictly before `strikeEta`, including scanned
+    // Nebula/Scrambler neighbors (`VISIBLE_NO_SHIPS`) and believed Nebula cluster stars.
     private _evidentEnemyReserves(
         game: Game,
         player: Player,
@@ -5987,6 +6323,7 @@ export class TacticalExecutor {
         distMatrix: Float64Array,
         enemyRangeByPid: Map<string, number>,
         starVisibility?: Uint8Array | null,
+        believedShips?: (number | null)[] | null,
     ): {
         totalReserveShips: number;
         reserveShipsByStar: Map<number, number>;
@@ -6019,19 +6356,62 @@ export class TacticalExecutor {
             );
         }
 
+        const hiddenReserveEstimate = (r: number): number => {
+            const b = believedShips?.[r];
+            if (b != null && b > 0) return Math.ceil(b);
+            const raw = stars[r].shipsActual ?? stars[r].ships;
+            if (raw != null && raw > 0) return Math.floor(raw);
+            if (
+                this.cfg.exactCombatAndFogSizing &&
+                this.cfg.hiddenGarrisonEnemyMeanMult > 0
+            ) {
+                const mult = this.cfg.hiddenGarrisonEnemyMeanMult;
+                const scale = this.activeEmpireScale;
+                const cycleEst = Math.ceil(
+                    this._starShipsPerCycle(game, stars[r]) * mult,
+                );
+                const refStarShips =
+                    scale.meanVisibleEnemyStarShips > 0
+                        ? scale.meanVisibleEnemyStarShips
+                        : scale.myMeanStarShips;
+                return Math.max(10, cycleEst, Math.ceil(refStarShips * mult));
+            }
+            return 0;
+        };
+
+        const targetBaseShips =
+            stars[targetIdx].shipsActual ??
+            stars[targetIdx].ships ??
+            believedShips?.[targetIdx] ??
+            0;
         const targetDefShips =
-            Math.floor(
-                stars[targetIdx].shipsActual ?? stars[targetIdx].ships ?? 0,
-            ) + (orbitingByStarId.get(stars[targetIdx]._id.toString()) ?? 0);
+            Math.floor(targetBaseShips) +
+            (orbitingByStarId.get(stars[targetIdx]._id.toString()) ?? 0);
         const minReserveShips = Math.max(5, Math.floor(targetDefShips * 0.15));
 
         for (let r = 0; r < S; r++) {
             if (r === targetIdx) continue;
             if (stars[r].ownedByPlayerId?.toString() !== ePid) continue;
-            if (starVisibility != null && starVisibility[r] !== VISIBLE) {
+            const visR = starVisibility != null ? starVisibility[r] : VISIBLE;
+            const isVisibleFull = visR === VISIBLE;
+            const isVisibleHiddenShips = visR === VISIBLE_NO_SHIPS;
+            const isBelievedNebula =
+                Boolean(stars[r].isNebula) &&
+                ((believedShips?.[r] ?? 0) > 0 ||
+                    (stars[r].ships == null && stars[r].shipsActual == null));
+            if (
+                !isVisibleFull &&
+                !isVisibleHiddenShips &&
+                !isBelievedNebula
+            ) {
                 continue;
             }
-            if (stars[r].ships == null && stars[r].shipsActual == null) {
+            if (
+                isVisibleFull &&
+                stars[r].ships == null &&
+                stars[r].shipsActual == null &&
+                !isBelievedNebula
+            ) {
                 continue;
             }
             const rSid = stars[r]._id.toString();
@@ -6046,9 +6426,13 @@ export class TacticalExecutor {
             );
             // Reactive defender needs at least 1 tick to dispatch after observing launch.
             if (rEta >= strikeEta) continue;
-            const rShips =
-                Math.floor(stars[r].shipsActual ?? stars[r].ships ?? 0) +
-                (orbitingByStarId.get(rSid) ?? 0);
+            const hasKnownShips =
+                isVisibleFull &&
+                (stars[r].shipsActual != null || stars[r].ships != null);
+            const baseR = hasKnownShips
+                ? Math.floor(stars[r].shipsActual ?? stars[r].ships ?? 0)
+                : hiddenReserveEstimate(r);
+            const rShips = baseR + (orbitingByStarId.get(rSid) ?? 0);
             if (rShips >= minReserveShips) {
                 const weighted = Math.round(rShips * weight);
                 if (weighted > 0) {
@@ -6150,9 +6534,34 @@ export class TacticalExecutor {
             }
         }
 
+        const traceHook = this.activeOptions?.onOffenseTrace;
+        const traceByTarget = traceHook
+            ? new Map<number, TacticalOffenseTraceEntry>()
+            : null;
+        const formatReserveBreakdown = (
+            rm: Map<number, number> | null | undefined,
+        ) => {
+            if (!rm) return [];
+            const out: TacticalOffenseTraceEntry["reserveBreakdown"] = [];
+            for (const [rIdx, rShips] of rm) {
+                out.push({
+                    starIndex: rIdx,
+                    starName: stars[rIdx].name,
+                    isNebula: Boolean(stars[rIdx].isNebula),
+                    visibility:
+                        starVisibility != null ? starVisibility[rIdx] : null,
+                    ships: rShips,
+                });
+            }
+            return out;
+        };
+
         const targets: {
             target: number;
             score: number;
+            desire: number;
+            baseRequired: number;
+            minEta: number;
             effMargin: number;
             launchers: { src: number; eta: number }[];
         }[] = [];
@@ -6183,15 +6592,44 @@ export class TacticalExecutor {
                     }
                 }
             }
-            if (!launchers.length) continue;
-            launchers.sort((a, b) => a.eta - b.eta);
-
             const effMargin =
                 starVisibility == null
                     ? baseMargin
                     : starVisibility[t] === VISIBLE
                       ? Math.min(baseMargin, Math.max(1.3, 0.65 * baseMargin))
                       : baseMargin;
+            if (!launchers.length) {
+                if (traceByTarget) {
+                    traceByTarget.set(t, {
+                        starIndex: t,
+                        starId: stars[t]._id.toString(),
+                        starName: stars[t].name,
+                        ownerId: stars[t].ownedByPlayerId?.toString() ?? null,
+                        isNebula: Boolean(stars[t].isNebula),
+                        visibility:
+                            starVisibility != null ? starVisibility[t] : null,
+                        starShipsInShadow:
+                            stars[t].shipsActual ?? stars[t].ships ?? null,
+                        believedShips: decision.beliefs?.ships?.[t] ?? null,
+                        believedIndustry: believedIndustry?.(t) ?? null,
+                        attackDesire: desire,
+                        effMargin,
+                        score: 0,
+                        minEta: null,
+                        tSync: null,
+                        baseRequired: 0,
+                        reqBase: null,
+                        extraEnemyReserves: 0,
+                        reserveBreakdown: [],
+                        req: null,
+                        cumAvailSurplus: 0,
+                        launchers: [],
+                        outcome: "skipped_out_of_range",
+                    });
+                }
+                continue;
+            }
+            launchers.sort((a, b) => a.eta - b.eta);
 
             const baseRequired = this._requiredShipsForTarget(
                 game,
@@ -6205,7 +6643,37 @@ export class TacticalExecutor {
                 0,
                 decision.beliefs?.ships?.[t],
             );
-            if ((committedTargets.get(t) ?? 0) >= baseRequired) continue;
+            if ((committedTargets.get(t) ?? 0) >= baseRequired) {
+                if (traceByTarget) {
+                    traceByTarget.set(t, {
+                        starIndex: t,
+                        starId: stars[t]._id.toString(),
+                        starName: stars[t].name,
+                        ownerId: stars[t].ownedByPlayerId?.toString() ?? null,
+                        isNebula: Boolean(stars[t].isNebula),
+                        visibility:
+                            starVisibility != null ? starVisibility[t] : null,
+                        starShipsInShadow:
+                            stars[t].shipsActual ?? stars[t].ships ?? null,
+                        believedShips: decision.beliefs?.ships?.[t] ?? null,
+                        believedIndustry: believedIndustry?.(t) ?? null,
+                        attackDesire: desire,
+                        effMargin,
+                        score: 0,
+                        minEta,
+                        tSync: null,
+                        baseRequired,
+                        reqBase: null,
+                        extraEnemyReserves: 0,
+                        reserveBreakdown: [],
+                        req: null,
+                        cumAvailSurplus: committedTargets.get(t) ?? 0,
+                        launchers: [],
+                        outcome: "skipped_already_committed",
+                    });
+                }
+                continue;
+            }
 
             let value = this._starStrategicValue(stars[t]) * desire;
             if (this.cfg.rivalKnockoutBonus > 0 && stars[t].ownedByPlayerId) {
@@ -6231,6 +6699,9 @@ export class TacticalExecutor {
             targets.push({
                 target: t,
                 score: value / costFactor,
+                desire,
+                baseRequired,
+                minEta,
                 effMargin,
                 launchers,
             });
@@ -6281,7 +6752,15 @@ export class TacticalExecutor {
             );
         };
 
-        for (const { target, effMargin, launchers } of targets) {
+        for (const {
+            target,
+            score,
+            desire,
+            baseRequired,
+            minEta,
+            effMargin,
+            launchers,
+        } of targets) {
             const targetOwnerId = stars[target].ownedByPlayerId?.toString();
             const scheduledStartTick =
                 targetOwnerId &&
@@ -6299,6 +6778,7 @@ export class TacticalExecutor {
                 src: number;
                 eta: number;
                 surplus: number;
+                guard: number;
                 needsBuy: boolean;
             }[] = [];
 
@@ -6316,10 +6796,46 @@ export class TacticalExecutor {
                     src: l.src,
                     eta: l.eta,
                     surplus,
+                    guard,
                     needsBuy: !hasIdle,
                 });
             }
-            if (!availLaunchers.length && keepGarrisonFrac <= 0.5) continue;
+            if (!availLaunchers.length && keepGarrisonFrac <= 0.5) {
+                if (traceByTarget) {
+                    traceByTarget.set(target, {
+                        starIndex: target,
+                        starId: stars[target]._id.toString(),
+                        starName: stars[target].name,
+                        ownerId: targetOwnerId ?? null,
+                        isNebula: Boolean(stars[target].isNebula),
+                        visibility:
+                            starVisibility != null
+                                ? starVisibility[target]
+                                : null,
+                        starShipsInShadow:
+                            stars[target].shipsActual ??
+                            stars[target].ships ??
+                            null,
+                        believedShips:
+                            decision.beliefs?.ships?.[target] ?? null,
+                        believedIndustry: believedIndustry?.(target) ?? null,
+                        attackDesire: desire,
+                        effMargin,
+                        score,
+                        minEta,
+                        tSync: null,
+                        baseRequired,
+                        reqBase: null,
+                        extraEnemyReserves: 0,
+                        reserveBreakdown: [],
+                        req: null,
+                        cumAvailSurplus: 0,
+                        launchers: [],
+                        outcome: "skipped_no_surplus",
+                    });
+                }
+                continue;
+            }
 
             // Coordinate at most 3 close border stars (`eta_k - eta_0 <= 8` ticks)
             // so ships aren't locked in long `delayTicks` orbits.
@@ -6334,6 +6850,11 @@ export class TacticalExecutor {
             let useSiegeBreaker = false;
             let deferredForSchedule = false;
             let bestFeint: FeintCandidate | null = null;
+            let lastTSync: number | null = null;
+            let lastReqBase: number | null = null;
+            let lastExtraRes = 0;
+            let lastReserveMap: Map<number, number> | null = null;
+            let lastReq: number | null = null;
 
             const canSiege =
                 decision.autoCarrierSpecialist !== false &&
@@ -6388,6 +6909,7 @@ export class TacticalExecutor {
                         distMatrix,
                         enemyRangeByPid,
                         starVisibility,
+                        decision.beliefs?.ships,
                     );
                     extraEnemyReserves = resInfo.totalReserveShips;
                     if (extraEnemyReserves > 0) {
@@ -6435,6 +6957,12 @@ export class TacticalExecutor {
                     }
                 }
 
+                lastTSync = tSync;
+                lastReqBase = reqBase;
+                lastExtraRes = extraEnemyReserves;
+                lastReserveMap = reserveMap;
+                lastReq = req;
+
                 if (cumShips >= req) {
                     if (
                         minTicksUntilLanding > 0 &&
@@ -6480,7 +7008,50 @@ export class TacticalExecutor {
                 }
             }
 
+            const makeTrace = (
+                outcome: TacticalOffenseTraceEntry["outcome"],
+                sentShips?: number,
+                overrideTSync?: number | null,
+                overrideReq?: number | null,
+            ): TacticalOffenseTraceEntry => ({
+                starIndex: target,
+                starId: stars[target]._id.toString(),
+                starName: stars[target].name,
+                ownerId: targetOwnerId ?? null,
+                isNebula: Boolean(stars[target].isNebula),
+                visibility:
+                    starVisibility != null ? starVisibility[target] : null,
+                starShipsInShadow:
+                    stars[target].shipsActual ?? stars[target].ships ?? null,
+                believedShips: decision.beliefs?.ships?.[target] ?? null,
+                believedIndustry: believedIndustry?.(target) ?? null,
+                attackDesire: desire,
+                effMargin,
+                score,
+                minEta,
+                tSync: overrideTSync !== undefined ? overrideTSync : lastTSync,
+                baseRequired,
+                reqBase: lastReqBase,
+                extraEnemyReserves: lastExtraRes,
+                reserveBreakdown: formatReserveBreakdown(lastReserveMap),
+                req: overrideReq !== undefined ? overrideReq : lastReq,
+                cumAvailSurplus: cumShips,
+                launchers: availLaunchers.slice(0, 6).map((a) => ({
+                    starIndex: a.src,
+                    starName: stars[a.src].name,
+                    eta: a.eta,
+                    surplus: a.surplus,
+                    guard: a.guard,
+                })),
+                outcome,
+                sentShips,
+                usedSiegeBreaker: useSiegeBreaker || undefined,
+            });
+
             if (deferredForSchedule) {
+                if (traceByTarget) {
+                    traceByTarget.set(target, makeTrace("deferred_schedule"));
+                }
                 continue;
             }
 
@@ -6557,6 +7128,7 @@ export class TacticalExecutor {
                                   distMatrix,
                                   enemyRangeByPid,
                                   starVisibility,
+                                  decision.beliefs?.ships,
                               ).totalReserveShips
                             : 0;
                         const req =
@@ -6590,6 +7162,7 @@ export class TacticalExecutor {
                     }
                 }
 
+                let rearLaunchedShips = 0;
                 if (bestRear >= 0 && bestBorder >= 0) {
                     const prefix = this._buildPathWaypoints(
                         game,
@@ -6621,6 +7194,7 @@ export class TacticalExecutor {
                         );
                         if (res.launched) {
                             ownCarrierCount = res.ownCarrierCount;
+                            rearLaunchedShips = res.shipsSent;
                             committedTargets.set(
                                 target,
                                 (committedTargets.get(target) ?? 0) +
@@ -6629,10 +7203,35 @@ export class TacticalExecutor {
                         }
                     }
                 }
+                if (traceByTarget) {
+                    if (rearLaunchedShips > 0) {
+                        traceByTarget.set(
+                            target,
+                            makeTrace(
+                                "launched_rear",
+                                rearLaunchedShips,
+                                bestRearEta,
+                                bestRearReq,
+                            ),
+                        );
+                    } else if (bestFeint) {
+                        traceByTarget.set(target, makeTrace("deferred_feint"));
+                    } else {
+                        traceByTarget.set(
+                            target,
+                            makeTrace(
+                                availLaunchers.length === 0
+                                    ? "skipped_no_surplus"
+                                    : "skipped_insufficient_surplus",
+                            ),
+                        );
+                    }
+                }
                 continue;
             }
 
             let shipsRemaining = neededAtSync;
+            let totalSentDirect = 0;
             let largestCarrier: Carrier | null = null;
             let largestSent = 0;
             let largestSrc = -1;
@@ -6665,6 +7264,7 @@ export class TacticalExecutor {
                 if (res.launched && res.carrier) {
                     ownCarrierCount = res.ownCarrierCount;
                     shipsRemaining -= res.shipsSent;
+                    totalSentDirect += res.shipsSent;
                     committedTargets.set(
                         target,
                         (committedTargets.get(target) ?? 0) + res.shipsSent,
@@ -6678,6 +7278,18 @@ export class TacticalExecutor {
                         largestSrc = item.src;
                     }
                 }
+            }
+            if (traceByTarget) {
+                traceByTarget.set(
+                    target,
+                    makeTrace(
+                        totalSentDirect > 0
+                            ? "launched"
+                            : "skipped_insufficient_surplus",
+                        totalSentDirect,
+                        syncTick,
+                    ),
+                );
             }
 
             if (largestCarrier && decision.autoCarrierSpecialist !== false) {
@@ -6940,8 +7552,9 @@ export class TacticalExecutor {
                         cand: FeintCandidate,
                         prong: { src: number; eta: number; surplus: number }[],
                         totalSend: number,
-                    ) => {
+                    ): Promise<number> => {
                         let rem = totalSend;
+                        let sent = 0;
                         for (const item of prong) {
                             if (rem <= 0) break;
                             const s = Math.min(item.surplus, rem);
@@ -6969,6 +7582,7 @@ export class TacticalExecutor {
                             if (res.launched) {
                                 ownCarrierCount = res.ownCarrierCount;
                                 rem -= res.shipsSent;
+                                sent += res.shipsSent;
                                 committedTargets.set(
                                     cand.target,
                                     (committedTargets.get(cand.target) ?? 0) +
@@ -6976,14 +7590,35 @@ export class TacticalExecutor {
                                 );
                             }
                         }
+                        return sent;
                     };
 
-                    await launchProng(a, aLaunch, sendA);
-                    await launchProng(b, bLaunch, sendB);
+                    const sentA = await launchProng(a, aLaunch, sendA);
+                    const sentB = await launchProng(b, bLaunch, sendB);
                     launchedFeintTargets.add(a.target);
                     launchedFeintTargets.add(b.target);
+                    if (traceByTarget) {
+                        const ta = traceByTarget.get(a.target);
+                        if (ta) {
+                            ta.outcome = "launched_feint";
+                            ta.sentShips = sentA;
+                            ta.tSync = maxEta;
+                        }
+                        const tb = traceByTarget.get(b.target);
+                        if (tb) {
+                            tb.outcome = "launched_feint";
+                            tb.sentShips = sentB;
+                            tb.tSync = maxEta;
+                        }
+                    }
                     break;
                 }
+            }
+        }
+
+        if (traceHook && traceByTarget) {
+            for (const entry of traceByTarget.values()) {
+                traceHook(entry);
             }
         }
 

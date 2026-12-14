@@ -75,6 +75,7 @@ async function main() {
                 "  --checkpoint-b <path>       Optional Model B AdmiralNet checkpoint (.pt) for head mixing",
                 "  --head-mix <spec>           5-gene head-mix spec S-B-K-M-F (e.g. 'A-B-B-B-AB', default: A-A-A-A-AB)",
                 "  --executor-config <path|json> TacticalExecutorConfig JSON file (hot-reloaded per tick) or inline JSON",
+                "  --debug-trace <path>        Append per-cycle JSONL belief + offense debug trace (for renderBeliefMap.ts)",
                 "  --state <path>              SQLite (.db) or JSON (.json) persistence file",
                 "  --cash-reserve <n>          Protected credit reserve for manual GUI trades (default: 100)",
                 "  --specialist-reserve <n>    Protected specialist tokens for human/battle-swing use (default: 0)",
@@ -160,6 +161,10 @@ async function main() {
         headMix: args["head-mix"] ? String(args["head-mix"]) : undefined,
         executorConfig: inlineExecutorConfig,
         executorConfigPath,
+        debugTracePath:
+            args["debug-trace"] && typeof args["debug-trace"] === "string"
+                ? path.resolve(String(args["debug-trace"]))
+                : undefined,
         useSearchPlanner: Boolean(args.search),
         searchPlans:
             args["search-plans"] !== undefined
