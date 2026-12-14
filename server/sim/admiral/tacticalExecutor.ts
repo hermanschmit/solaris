@@ -1221,7 +1221,6 @@ export class TacticalExecutor {
                     this.cfg.emergencyIndustryMaxCostRatio > 0 &&
                     totalReachable < neededExtra * triageThreshold
                 ) {
-                    const creditsBeforeInd = player.credits ?? 0;
                     const indNeeded = await this._tryEmergencyIndustryDefense(
                         game,
                         player,
@@ -1245,7 +1244,6 @@ export class TacticalExecutor {
                         if (
                             allowEmergencyDip &&
                             !emergencyDipUsed &&
-                            creditsBeforeInd >= protectedCash &&
                             (player.credits ?? 0) < protectedCash
                         ) {
                             emergencyDipUsed = true;
