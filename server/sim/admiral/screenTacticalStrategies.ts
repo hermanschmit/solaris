@@ -116,6 +116,13 @@ export const STRATEGY_CASES: StrategyCase[] = [
         },
     },
     {
+        name: "S13_emergencyIndustryDefense",
+        override: {
+            emergencyIndustryDefense: true,
+            emergencyIndustryMaxCostRatio: ON.emergencyIndustryMaxCostRatio,
+        },
+    },
+    {
         name: "ALL_ON",
         override: { ...ALL_TACTICAL_SCENARIOS_ON },
     },
