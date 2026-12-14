@@ -4936,6 +4936,7 @@ export class TacticalExecutor {
                 car.specialistId === SPEC_EXPLORER ? farDist : pathfinderDist;
             let bestTarget = -1;
             let bestD = Infinity;
+            let routeIndices: number[] | null = null;
             for (const t of freeIndices) {
                 if ((committedTargets.get(t) ?? 0) > 0) continue;
                 if (this.activeBlockedEdges?.has(`${fromIdx}->${t}`)) continue;
@@ -4945,7 +4946,94 @@ export class TacticalExecutor {
                     bestTarget = t;
                 }
             }
+
             if (bestTarget >= 0) {
+                routeIndices = [fromIdx, bestTarget];
+            } else {
+                // Multi-hop repositioning fallback: if no unclaimed star is
+                // directly reachable from `fromIdx`, search over friendly
+                // non-doomed stars using this scout's boosted `maxJump` to find
+                // the fastest route `fromIdx -> ... -> launchStar -> target`.
+                const ownNodes: number[] = [fromIdx];
+                const seenOwn = new Set<number>([fromIdx]);
+                for (const u of ownStarIndices) {
+                    if (doomedStars.has(u) || seenOwn.has(u)) continue;
+                    seenOwn.add(u);
+                    ownNodes.push(u);
+                }
+                const M = ownNodes.length;
+                const distToNode = new Float64Array(M).fill(Infinity);
+                const prevNode = new Int32Array(M).fill(-1);
+                const visited = new Uint8Array(M);
+                distToNode[0] = 0;
+
+                for (let step = 0; step < M; step++) {
+                    let cur = -1;
+                    let curBest = Infinity;
+                    for (let i = 0; i < M; i++) {
+                        if (!visited[i] && distToNode[i] < curBest) {
+                            curBest = distToNode[i];
+                            cur = i;
+                        }
+                    }
+                    if (cur < 0 || !Number.isFinite(curBest)) break;
+                    visited[cur] = 1;
+                    const u = ownNodes[cur];
+                    for (let j = 0; j < M; j++) {
+                        if (visited[j]) continue;
+                        const v = ownNodes[j];
+                        if (distMatrix[u * S + v] > maxJump) continue;
+                        if (this.activeBlockedEdges?.has(`${u}->${v}`)) continue;
+                        const nd =
+                            curBest +
+                            this._hopTicks(game, player, distMatrix, S, u, v);
+                        if (nd < distToNode[j]) {
+                            distToNode[j] = nd;
+                            prevNode[j] = cur;
+                        }
+                    }
+                }
+
+                let bestLaunchNode = -1;
+                let bestBeyondHs = false;
+                let bestTotalTicks = Infinity;
+                for (const t of freeIndices) {
+                    if ((committedTargets.get(t) ?? 0) > 0) continue;
+                    const isBeyondHs = withinOwnHs[t] === 0;
+                    if (bestBeyondHs && !isBeyondHs) continue;
+                    for (let i = 1; i < M; i++) {
+                        if (!Number.isFinite(distToNode[i])) continue;
+                        const u = ownNodes[i];
+                        if (distMatrix[u * S + t] > maxJump) continue;
+                        if (this.activeBlockedEdges?.has(`${u}->${t}`)) continue;
+                        const totalTicks =
+                            distToNode[i] +
+                            this._hopTicks(game, player, distMatrix, S, u, t);
+                        if (
+                            (isBeyondHs && !bestBeyondHs) ||
+                            totalTicks < bestTotalTicks
+                        ) {
+                            bestBeyondHs = isBeyondHs;
+                            bestTotalTicks = totalTicks;
+                            bestLaunchNode = i;
+                            bestTarget = t;
+                        }
+                    }
+                }
+
+                if (bestTarget >= 0 && bestLaunchNode >= 0) {
+                    const rev: number[] = [bestTarget];
+                    let cur = bestLaunchNode;
+                    while (cur >= 0) {
+                        rev.push(ownNodes[cur]);
+                        cur = prevNode[cur];
+                    }
+                    rev.reverse();
+                    routeIndices = rev;
+                }
+            }
+
+            if (bestTarget >= 0 && routeIndices && routeIndices.length >= 2) {
                 const subtree = this._countUnclaimedSubtree(
                     game,
                     distMatrix,
@@ -4993,24 +5081,26 @@ export class TacticalExecutor {
                         }
                     }
                 }
+                const waypoints = routeIndices.slice(0, -1).map((fromNode, h) => {
+                    const isLastHop = h === routeIndices!.length - 2;
+                    return {
+                        source: stars[fromNode]._id,
+                        destination: stars[routeIndices![h + 1]]._id,
+                        action: (isLastHop &&
+                        this.cfg.stripNegativeWeaponCarriers &&
+                        car.specialistId === SPEC_EXPLORER
+                            ? "dropAll"
+                            : "nothing") as "dropAll" | "nothing",
+                        actionShips: 0,
+                        delayTicks: 0,
+                    };
+                });
                 try {
                     await c.saveWaypointsService.saveWaypointsForCarrier(
                         game,
                         player,
                         car,
-                        [
-                            {
-                                source: stars[fromIdx]._id,
-                                destination: stars[bestTarget]._id,
-                                action:
-                                    this.cfg.stripNegativeWeaponCarriers &&
-                                    car.specialistId === SPEC_EXPLORER
-                                        ? "dropAll"
-                                        : "nothing",
-                                actionShips: 0,
-                                delayTicks: 0,
-                            },
-                        ],
+                        waypoints,
                         false,
                         false,
                     );
