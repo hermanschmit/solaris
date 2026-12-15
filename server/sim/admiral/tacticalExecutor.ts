@@ -411,6 +411,10 @@ export interface TacticalExecutionOptions {
     specialistReserveTokens?: number;
     allowEmergencySpecialistDip?: boolean;
     executorConfig?: Partial<TacticalExecutorConfig>;
+    /** Persisted Economy cash hold from `isFirstTick` of the current cycle (for stateless live ticks). */
+    cycleEcoHoldCredits?: number;
+    /** Fired after cycle credit evaluation with the updated `cycleEcoHold` to persist across ticks. */
+    onCycleEcoHoldChange?: (credits: number) => void;
     onAlert?: (alert: TacticalAlertEvent) => void;
     onOffenseTrace?: (entry: TacticalOffenseTraceEntry) => void;
 }
@@ -1817,6 +1821,19 @@ export class TacticalExecutor {
                 player.credits = (player.credits ?? 0) - heldCash;
             }
 
+            const isPreFirstPayoutTick =
+                turnJumps === 1 && game.state.tick % prodTicks === 0;
+            if (
+                options?.cycleEcoHoldCredits != null &&
+                !isFirstTick &&
+                !isPreFirstPayoutTick
+            ) {
+                this.cycleEcoHold.set(
+                    player,
+                    Math.max(0, Math.floor(options.cycleEcoHoldCredits)),
+                );
+            }
+
             try {
                 // 3. Targeted cycle infrastructure & Warp Gate spending FIRST (skipping
                 //    doomed stars) right when cycle payouts arrive (`isFirstTick` for
@@ -1900,25 +1917,41 @@ export class TacticalExecutor {
                 // Policy-driven Economy hold:
                 // - On tick % prodTicks === 0 (just after payout, 1 tick before isFirstTick),
                 //   hold the non-carrier-cash share `(1 - normSplit[4])` for 1 tick.
-                // - During ticks 1..18, hold the exact `ecoTargetHold` recorded on
+                // - During ticks 1..N-2, hold the exact `cycleEcoHold` recorded on
                 //   `isFirstTick` from `normSplit[2]` so `normSplit[4]` (`carrierCash`)
-                //   is 100% liquid for carrier surges whenever the policy wants them!
-                const upgradeReserve =
-                    turnJumps === 1 && game.state.tick % prodTicks === 0
-                        ? Math.floor(
-                              (player.credits ?? 0) *
-                                  Math.min(
-                                      0.95,
-                                      Math.max(0, 1.0 - normSplit[4]),
-                                  ),
-                          )
-                        : Math.min(
-                              player.credits ?? 0,
-                              this.cycleEcoHold.get(player) ??
-                                  Math.floor(
-                                      (player.credits ?? 0) * normSplit[2],
-                                  ),
-                          );
+                //   is 100% liquid for carrier surges whenever the policy wants them.
+                // - If `cycleEcoHold` was not captured on `isFirstTick` (e.g. live daemon
+                //   joined mid-cycle), Science/Industry/Warp-Gate were already spent on
+                //   Tick 1, so protect `eco / (eco + save)` of remaining spendable cash
+                //   and latch it for the remainder of the cycle instead of re-multiplying
+                //   by `normSplit[2]` every tick.
+                let ecoHold = this.cycleEcoHold.get(player);
+                if (ecoHold === undefined && !isPreFirstPayoutTick) {
+                    const ecoPlusSave = normSplit[2] + normSplit[4];
+                    const midCycleEcoFrac =
+                        ecoPlusSave > 1e-6
+                            ? normSplit[2] / ecoPlusSave
+                            : normSplit[2];
+                    ecoHold = Math.floor(
+                        Math.max(0, player.credits ?? 0) * midCycleEcoFrac,
+                    );
+                    this.cycleEcoHold.set(player, ecoHold);
+                }
+                if (
+                    options?.onCycleEcoHoldChange &&
+                    !isPreFirstPayoutTick &&
+                    this.cycleEcoHold.has(player)
+                ) {
+                    options.onCycleEcoHoldChange(
+                        this.cycleEcoHold.get(player)!,
+                    );
+                }
+                const upgradeReserve = isPreFirstPayoutTick
+                    ? Math.floor(
+                          (player.credits ?? 0) *
+                              Math.min(0.95, Math.max(0, 1.0 - normSplit[4])),
+                      )
+                    : Math.min(player.credits ?? 0, ecoHold ?? 0);
                 const claimCarrierReserve =
                     game.state.tick <= prodTicks ? 0 : upgradeReserve;
 
