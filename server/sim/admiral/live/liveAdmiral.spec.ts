@@ -3669,4 +3669,233 @@ describe("Live Diplomatic Admiral stack", () => {
             expect(dipSave.looped).toBeFalse();
         });
     });
+
+    describe("Live cycleEcoHold persistence & mid-cycle fallback", () => {
+        it("persists cycleEcoHold across fresh shadow ticks and LiveStateStore so Economy cash is not leaked mid-cycle", async () => {
+            const { engine, executor } = createShadowEngine();
+            engine.seed(901);
+            const game = await engine.createGame(
+                engine.loadSettings("standard"),
+            );
+            const prodTicks = game.settings.galaxy.productionTicks || 20;
+            const me = game.galaxy.players[0];
+            me.credits = 200;
+            me.creditsSpecialists = 0;
+            game.galaxy.carriers = [];
+
+            const ownStar = game.galaxy.stars.find(
+                (s) => s.ownedByPlayerId?.toString() === me._id.toString(),
+            )!;
+            ownStar.ships = 20;
+            ownStar.shipsActual = 20;
+            ownStar.naturalResources = {
+                economy: 50,
+                industry: 50,
+                science: 50,
+            };
+            // Place a reachable unclaimed neutral star next to ownStar so expansion
+            // would immediately buy a $25 carrier if Economy cash were leaked.
+            const neutralStar = game.galaxy.stars.find(
+                (s) =>
+                    !s.ownedByPlayerId &&
+                    !engine.container.starDataService.isDeadStar(s),
+            )!;
+            neutralStar.location = {
+                x: ownStar.location.x + 1,
+                y: ownStar.location.y,
+            };
+
+            const diplomacy = buildDiplomaticPolicy({
+                myPlayerId: me._id.toString(),
+                diplomaticStatuses: [],
+                players: game.galaxy.players.map((p) => ({
+                    _id: p._id.toString(),
+                    alias: p.alias,
+                })),
+                neutralBorderPosture: "defend",
+                tick: prodTicks + 1,
+            });
+            const decision = {
+                budgetSplit: [0.25, 0.25, 0.5, 0, 0],
+                attackDesire: new Array(game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(game.galaxy.stars.length).fill(0),
+            };
+
+            // Cycle 1, Tick 1 (`isFirstTick`): holds floor(200 * 0.5) = 100 for Economy.
+            game.state.tick = prodTicks + 1;
+            const mem1 = new SeatMemory(game.galaxy.stars.length);
+            mem1.update(engine, game, me);
+            const tick1Plan = await recordShadowTickActions({
+                engine,
+                executor,
+                shadowGame: game,
+                mySeatIndex: 0,
+                seatMemory: mem1,
+                view: mem1.view!,
+                decision,
+                researchActions: [],
+                diplomacy,
+                pinnedCarrierIds: new Set<string>(),
+                cashReserveCredits: 0,
+                scheduledActionCredits: 0,
+            });
+            expect(tick1Plan.cycleEcoHoldCredits).toBe(100);
+
+            // Round-trip persisted cycleEcoHold through LiveStateStore.
+            const tmpDir = fs.mkdtempSync(
+                path.join(os.tmpdir(), "admiral_ecohold_"),
+            );
+            const storePath = path.join(tmpDir, "state.json");
+            try {
+                const store = new LiveStateStore(storePath);
+                const state = store.load("game-eco", me._id.toString());
+                state.cycleEcoHold = {
+                    cycleIndex: 1,
+                    credits: tick1Plan.cycleEcoHoldCredits!,
+                };
+                store.save(state);
+                const reloaded = store.load("game-eco", me._id.toString());
+                expect(reloaded.cycleEcoHold).toEqual({
+                    cycleIndex: 1,
+                    credits: 100,
+                });
+
+                // Cycle 1, Tick 2 on a brand-new TacticalExecutor & hydrated game with $100 left:
+                // must protect the full $100 Economy hold and NOT leak $25 to a claim carrier.
+                const { engine: eng2, executor: exec2 } = createShadowEngine();
+                const game2 = eng2.fromJSON(engine.toJSON(game));
+                game2.state.tick = prodTicks + 2;
+                const me2 = game2.galaxy.players[0];
+                me2.credits = 100;
+                me2.creditsSpecialists = 0;
+                game2.galaxy.carriers = [];
+                const mem2 = new SeatMemory(game2.galaxy.stars.length);
+                mem2.update(eng2, game2, me2);
+
+                const tick2Plan = await recordShadowTickActions({
+                    engine: eng2,
+                    executor: exec2,
+                    shadowGame: game2,
+                    mySeatIndex: 0,
+                    seatMemory: mem2,
+                    view: mem2.view!,
+                    decision,
+                    researchActions: [],
+                    diplomacy,
+                    pinnedCarrierIds: new Set<string>(),
+                    cashReserveCredits: 0,
+                    scheduledActionCredits: 0,
+                    cycleEcoHoldCredits: reloaded.cycleEcoHold!.credits,
+                });
+                const builtCarriersTick2 = tick2Plan.actions.filter(
+                    (a) => a.type === "BuildCarrier",
+                );
+                expect(builtCarriersTick2.length).toBe(0);
+                expect(tick2Plan.cycleEcoHoldCredits).toBe(100);
+
+                // Cycle 1, Last Tick (`isLastTick`): compounds the protected $100 into Economy
+                // and resets `cycleEcoHoldCredits` to 0.
+                const { engine: eng3, executor: exec3 } = createShadowEngine();
+                const game3 = eng3.fromJSON(engine.toJSON(game));
+                game3.state.tick = 2 * prodTicks - 1;
+                const me3 = game3.galaxy.players[0];
+                me3.credits = 100;
+                me3.creditsSpecialists = 0;
+                game3.galaxy.carriers = [];
+                const mem3 = new SeatMemory(game3.galaxy.stars.length);
+                mem3.update(eng3, game3, me3);
+
+                const lastTickPlan = await recordShadowTickActions({
+                    engine: eng3,
+                    executor: exec3,
+                    shadowGame: game3,
+                    mySeatIndex: 0,
+                    seatMemory: mem3,
+                    view: mem3.view!,
+                    decision,
+                    researchActions: [],
+                    diplomacy,
+                    pinnedCarrierIds: new Set<string>(),
+                    cashReserveCredits: 0,
+                    scheduledActionCredits: 0,
+                    cycleEcoHoldCredits: tick2Plan.cycleEcoHoldCredits,
+                });
+                const ecoUpgrades = lastTickPlan.actions.filter(
+                    (a) =>
+                        a.type === "UpgradeStar" &&
+                        a.infrastructure === "economy",
+                );
+                expect(ecoUpgrades.length).toBeGreaterThan(0);
+                expect(lastTickPlan.cycleEcoHoldCredits).toBe(0);
+            } finally {
+                fs.rmSync(tmpDir, { recursive: true, force: true });
+            }
+        });
+
+        it("uses eco/(eco+save) mid-cycle fallback when cycleEcoHold was not captured on Tick 1", async () => {
+            const { engine, executor } = createShadowEngine();
+            engine.seed(902);
+            const game = await engine.createGame(
+                engine.loadSettings("standard"),
+            );
+            const prodTicks = game.settings.galaxy.productionTicks || 20;
+            game.state.tick = prodTicks + 5; // Mid-cycle join, no prior Tick 1 hold
+            const me = game.galaxy.players[0];
+            me.credits = 100;
+            me.creditsSpecialists = 0;
+            game.galaxy.carriers = [];
+
+            const ownStar = game.galaxy.stars.find(
+                (s) => s.ownedByPlayerId?.toString() === me._id.toString(),
+            )!;
+            ownStar.ships = 20;
+            ownStar.shipsActual = 20;
+            const neutralStar = game.galaxy.stars.find(
+                (s) =>
+                    !s.ownedByPlayerId &&
+                    !engine.container.starDataService.isDeadStar(s),
+            )!;
+            neutralStar.location = {
+                x: ownStar.location.x + 1,
+                y: ownStar.location.y,
+            };
+
+            const diplomacy = buildDiplomaticPolicy({
+                myPlayerId: me._id.toString(),
+                diplomaticStatuses: [],
+                players: game.galaxy.players.map((p) => ({
+                    _id: p._id.toString(),
+                    alias: p.alias,
+                })),
+                neutralBorderPosture: "defend",
+                tick: prodTicks + 5,
+            });
+            const mem = new SeatMemory(game.galaxy.stars.length);
+            mem.update(engine, game, me);
+
+            // Split 50/25/25 E/I/S with save=0 -> eco/(eco+save) = 1.0 -> full $100 protected.
+            const plan = await recordShadowTickActions({
+                engine,
+                executor,
+                shadowGame: game,
+                mySeatIndex: 0,
+                seatMemory: mem,
+                view: mem.view!,
+                decision: {
+                    budgetSplit: [0.25, 0.25, 0.5, 0, 0],
+                    attackDesire: new Array(game.galaxy.stars.length).fill(0),
+                    garrisonTarget: new Array(game.galaxy.stars.length).fill(0),
+                },
+                researchActions: [],
+                diplomacy,
+                pinnedCarrierIds: new Set<string>(),
+                cashReserveCredits: 0,
+                scheduledActionCredits: 0,
+            });
+            expect(plan.cycleEcoHoldCredits).toBe(100);
+            expect(
+                plan.actions.filter((a) => a.type === "BuildCarrier").length,
+            ).toBe(0);
+        });
+    });
 });

@@ -33,6 +33,7 @@ export function createEmptyPersistedState(
         backfilledUpToTick: -1,
         seatMemory: null,
         beliefTracker: null,
+        cycleEcoHold: null,
         human: createEmptyHumanState(),
     };
 }

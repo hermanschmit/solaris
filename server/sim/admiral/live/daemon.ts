@@ -1180,6 +1180,13 @@ export class LiveAdmiralDaemon {
               }))
             : null;
 
+        const currentCycleIndex = Math.floor(tick / Math.max(1, prodTicks));
+        const savedCycleEcoHold =
+            this.persisted.cycleEcoHold &&
+            this.persisted.cycleEcoHold.cycleIndex === currentCycleIndex
+                ? this.persisted.cycleEcoHold.credits
+                : undefined;
+
         const recorded = await recordShadowTickActions({
             engine: this.shadow.engine,
             executor: this.shadow.executor,
@@ -1201,6 +1208,7 @@ export class LiveAdmiralDaemon {
                 this.config.allowEmergencySpecialistDip ?? true,
             bannedStarSpecialists: new Set(allBannedStarSpecs),
             executorConfig,
+            cycleEcoHoldCredits: savedCycleEcoHold,
             collectOffenseTrace: wantDebugTrace,
         });
         for (const a of recorded.alerts) {
@@ -1297,6 +1305,20 @@ export class LiveAdmiralDaemon {
                     tick,
                 });
             }
+        }
+
+        if (
+            recorded.cycleEcoHoldCredits !== undefined &&
+            !abortedOnConflict &&
+            !galaxy.state.locked &&
+            (shouldDispatch ||
+                effectiveMode === "autonomous" ||
+                effectiveMode === "override")
+        ) {
+            this.persisted.cycleEcoHold = {
+                cycleIndex: currentCycleIndex,
+                credits: recorded.cycleEcoHoldCredits,
+            };
         }
 
         // Optional Turn-Based Auto-Ready (`auto_ready: true` / `--auto-ready`):
@@ -1416,6 +1438,14 @@ export class LiveAdmiralDaemon {
         const mySeat = hyd.mySeatIndex;
         const myId = baseGame.galaxy.players[mySeat]._id.toString();
         const horizon = baseGame.settings.galaxy.productionTicks || 20;
+        const baseCycleIndex = Math.floor(
+            baseGame.state.tick / Math.max(1, horizon),
+        );
+        const initialCycleEcoHold =
+            this.persisted.cycleEcoHold &&
+            this.persisted.cycleEcoHold.cycleIndex === baseCycleIndex
+                ? this.persisted.cycleEcoHold.credits
+                : undefined;
 
         // Build determinized fog-legal world templates preserving diplomatic statuses!
         const worldJsonTemplates = worlds.map((w) => {
@@ -1483,6 +1513,10 @@ export class LiveAdmiralDaemon {
                                 respectIgnoreBulkUpgrade: true,
                                 cashReserveCredits: cashReserve,
                                 executorConfig,
+                                cycleEcoHoldCredits:
+                                    step === 0
+                                        ? initialCycleEcoHold
+                                        : undefined,
                             },
                         );
                         await engine.tick(simGame, 1);

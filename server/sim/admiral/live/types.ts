@@ -221,6 +221,8 @@ export interface PersistedGameState {
     backfilledUpToTick: number;
     seatMemory: PersistedSeatMemory | null;
     beliefTracker: PersistedBeliefTrackerState | null;
+    /** Persisted Economy cash hold set on cycle start so live ticks 2..N-1 don't leak Economy cash. */
+    cycleEcoHold?: { cycleIndex: number; credits: number } | null;
     human: HumanState;
 }
 

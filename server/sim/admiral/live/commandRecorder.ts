@@ -26,6 +26,7 @@ export interface ShadowPlanOutput {
     postShadowGame: Game;
     alerts: LiveAlert[];
     offenseTrace: TacticalOffenseTraceEntry[];
+    cycleEcoHoldCredits?: number;
 }
 
 export interface DispatchBatchResult {
@@ -88,6 +89,7 @@ export async function recordShadowTickActions(params: {
     allowEmergencySpecialistDip?: boolean;
     bannedStarSpecialists?: ReadonlySet<number>;
     executorConfig?: Partial<TacticalExecutorConfig>;
+    cycleEcoHoldCredits?: number;
     collectOffenseTrace?: boolean;
 }): Promise<ShadowPlanOutput> {
     const {
@@ -105,6 +107,7 @@ export async function recordShadowTickActions(params: {
     const tick = shadowGame.state.tick;
     const alerts: LiveAlert[] = [];
     const offenseTrace: TacticalOffenseTraceEntry[] = [];
+    let updatedCycleEcoHold: number | undefined = undefined;
 
     const emitAlert = (a: LiveAlert) => alerts.push(a);
 
@@ -352,6 +355,10 @@ export async function recordShadowTickActions(params: {
         specialistReserveTokens: specReserve,
         allowEmergencySpecialistDip: params.allowEmergencySpecialistDip ?? true,
         executorConfig: params.executorConfig,
+        cycleEcoHoldCredits: params.cycleEcoHoldCredits,
+        onCycleEcoHoldChange: (credits) => {
+            updatedCycleEcoHold = credits;
+        },
         onOffenseTrace: params.collectOffenseTrace
             ? (entry) => offenseTrace.push(entry)
             : undefined,
@@ -652,6 +659,7 @@ export async function recordShadowTickActions(params: {
         postShadowGame: shadowGame,
         alerts,
         offenseTrace,
+        cycleEcoHoldCredits: updatedCycleEcoHold,
     };
 }
 
