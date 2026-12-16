@@ -4812,8 +4812,19 @@ export class TacticalExecutor {
             }
         }
 
+        const contestNeedFor = (c: { ships: number; eta: number }) =>
+            Math.max(
+                c.ships + 2,
+                Math.ceil(c.ships * this.cfg.contestedClaimHedgeMult) + 1,
+            );
+
         for (const { target } of candidates) {
             if ((committedTargets.get(target) ?? 0) > 0) continue;
+            const contestedTarget =
+                this.cfg.contestedClaimHedge &&
+                this.cfg.contestedClaimHedgeMult > 0
+                    ? enemyInboundToNeutral.get(target)
+                    : undefined;
             let bestSrc = -1;
             let bestEta = Infinity;
             for (const u of ownStarIndices) {
@@ -4827,6 +4838,10 @@ export class TacticalExecutor {
                     idleCarriersAt.get(u),
                     lockedShips[u],
                 );
+                const minNeeded =
+                    contestedTarget && eta >= contestedTarget.eta - 1
+                        ? contestNeedFor(contestedTarget)
+                        : 1;
                 const canCarry =
                     (idleCarriersAt.get(u)?.length ?? 0) > 0 ||
                     this._canBuildCarrier(
@@ -4836,7 +4851,7 @@ export class TacticalExecutor {
                         ownCarrierCount,
                         carrierReserve,
                     );
-                if (surplus >= 1 && canCarry) {
+                if (surplus >= minNeeded && canCarry) {
                     bestEta = eta;
                     bestSrc = u;
                 }
@@ -4892,7 +4907,7 @@ export class TacticalExecutor {
 
             // Identify intermediate unclaimed waypoints on a multi-hop bridge that
             // have additional unclaimed side-branches outside `withinOwnHs`.
-            const bridgeDropIndices: number[] = [];
+            let bridgeDropIndices: number[] = [];
             if (wps.length >= 2) {
                 const wpStarIdx = wps.map((w) =>
                     stars.findIndex(
@@ -4942,8 +4957,11 @@ export class TacticalExecutor {
 
             // S10c: If a visible enemy carrier is racing to any unowned star on this
             // claim route, hedge with enough ships to win the tie-breaker/combat AND
-            // survive with >= 1 ship to keep claiming downstream stars.
+            // survive with >= 1 ship to keep claiming downstream stars. If the source
+            // cannot meet `needToWin`, truncate the route before that contested hop
+            // (or abort completely if hop 0 is unwinnable).
             let contestMinShips = 1;
+            let abortClaim = false;
             if (
                 this.cfg.contestedClaimHedge &&
                 this.cfg.contestedClaimHedgeMult > 0 &&
@@ -4968,13 +4986,18 @@ export class TacticalExecutor {
                     if (contested && cumEta >= contested.eta - 1) {
                         // Need enough ships to beat `contested.ships` cleanly (even if
                         // enemy gets defender bonus) and still have >= 1 ship left.
-                        const needToWin = Math.max(
-                            contested.ships + 2,
-                            Math.ceil(
-                                contested.ships *
-                                    this.cfg.contestedClaimHedgeMult,
-                            ) + 1,
-                        );
+                        const needToWin = contestNeedFor(contested);
+                        if (surplus < needToWin) {
+                            if (wi === 0) {
+                                abortClaim = true;
+                            } else {
+                                wps.splice(wi);
+                                bridgeDropIndices = bridgeDropIndices.filter(
+                                    (m) => m < wps.length - 1,
+                                );
+                            }
+                            break;
+                        }
                         if (needToWin > contestMinShips) {
                             contestMinShips = needToWin;
                         }
@@ -4985,6 +5008,7 @@ export class TacticalExecutor {
                     desiredShips = contestMinShips;
                 }
             }
+            if (abortClaim || !wps.length) continue;
 
             // Seed ships are a hedge; never let them starve another claim this
             // star is the fastest source for (each needs one ship to leave on
@@ -5006,7 +5030,7 @@ export class TacticalExecutor {
                     ? Math.min(
                           surplus,
                           Math.max(
-                              Math.min(surplus, contestMinShips),
+                              contestMinShips,
                               1 +
                                   Math.min(
                                       Math.max(0, desiredShips - 1),
@@ -6208,6 +6232,12 @@ export class TacticalExecutor {
         believedShips?: number | null,
     ): number {
         const starId = targetStar._id.toString();
+        const targetOwnerStr = targetStar.ownedByPlayerId?.toString() ?? null;
+        const targetOwnerPlayer = targetOwnerStr
+            ? game.galaxy.players.find(
+                  (p) => p._id.toString() === targetOwnerStr,
+              ) ?? null
+            : null;
         const orbitingEnemy = game.galaxy.carriers.filter(
             (c) =>
                 c.orbiting?.toString() === starId &&
@@ -6219,6 +6249,75 @@ export class TacticalExecutor {
             (s, c) => s + (c.ships ?? 0),
             0,
         );
+
+        // Account for visible in-transit enemy/allied-defender carriers heading to
+        // `targetStar` that will arrive on or before `ticksToArrival`.
+        let inboundEnemyShips = 0;
+        const defendingCarriers: Carrier[] = orbitingEnemy.slice();
+        if (
+            ticksToArrival > 0 &&
+            (this.cfg.offenseReinforcementAware ||
+                this.cfg.exactCombatAndFogSizing)
+        ) {
+            for (const c of game.galaxy.carriers) {
+                if (
+                    c.orbiting != null ||
+                    !c.waypoints?.length ||
+                    c.isGift ||
+                    c.isScuttled
+                ) {
+                    continue;
+                }
+                const wp0 = c.waypoints[0];
+                if (wp0.destination.toString() !== starId) continue;
+                const cOwnerStr = c.ownedByPlayerId?.toString() ?? null;
+                if (!cOwnerStr) continue;
+                const defendsTarget = targetOwnerStr
+                    ? cOwnerStr === targetOwnerStr ||
+                      (targetOwnerPlayer != null &&
+                          this._isAllied(
+                              game,
+                              targetOwnerPlayer,
+                              c.ownedByPlayerId,
+                          ))
+                    : this.activeOptions?.diplomacy
+                      ? !this._isAllied(game, player, c.ownedByPlayerId)
+                      : this._isEnemy(game, player, c.ownedByPlayerId);
+                if (!defendsTarget) continue;
+
+                const eta =
+                    this.container.waypointService.calculateWaypointTicksEta(
+                        game,
+                        c,
+                        wp0,
+                    ) || 1;
+                if (eta > ticksToArrival) continue;
+
+                const cShips = Math.max(0, c.ships ?? 0);
+                if (eta === ticksToArrival || c.waypoints.length === 1) {
+                    inboundEnemyShips += cShips;
+                    defendingCarriers.push(c);
+                } else {
+                    // Carrier continues past `targetStar` before our arrival; only count
+                    // ships explicitly dropped at `targetStar` (carriers must keep >= 1 ship).
+                    const maxDrop = Math.max(0, cShips - 1);
+                    if (wp0.action === "dropAll") {
+                        inboundEnemyShips += maxDrop;
+                    } else if (wp0.action === "drop") {
+                        inboundEnemyShips += Math.min(
+                            maxDrop,
+                            Math.max(0, wp0.actionShips ?? 0),
+                        );
+                    } else if (wp0.action === "dropAllBut") {
+                        inboundEnemyShips += Math.max(
+                            0,
+                            cShips - Math.max(1, wp0.actionShips ?? 1),
+                        );
+                    }
+                }
+            }
+        }
+
         const techs =
             this.container.technologyService.getStarEffectiveTechnologyLevels(
                 game,
@@ -6264,7 +6363,11 @@ export class TacticalExecutor {
         }
 
         const defenderShips = Math.ceil(
-            baseStarShips + shipsOnCarriers + produced + extraDefenderShips,
+            baseStarShips +
+                shipsOnCarriers +
+                inboundEnemyShips +
+                produced +
+                extraDefenderShips,
         );
         const defBonus =
             game.settings.specialGalaxy.defenderBonus === "enabled";
@@ -6277,7 +6380,7 @@ export class TacticalExecutor {
 
         // S9: Account for exact Solaris defender bonus (Asteroid Field +1, star specialist
         // defenderBonus like Orbital Cannon +1, homeStar multiplier) and exact non-stacking
-        // star + orbiting enemy carrier weapons buffs/debuffs (max positive + min negative).
+        // star + orbiting/inbound defending carrier weapons buffs/debuffs (max positive + min negative).
         if (this.cfg.exactCombatAndFogSizing) {
             const exactDefBonus =
                 this.container.technologyService.getDefenderBonus(
@@ -6285,13 +6388,7 @@ export class TacticalExecutor {
                     targetStar,
                 );
             const extraDefBonus = exactDefBonus - (defBonus ? 1 : 0);
-            const ownerPlayer = targetStar.ownedByPlayerId
-                ? game.galaxy.players.find(
-                      (p) =>
-                          p._id.toString() ===
-                          targetStar.ownedByPlayerId!.toString(),
-                  )
-                : null;
+            const ownerPlayer = targetOwnerPlayer;
             const baseOwnerWep =
                 ownerPlayer?.research?.weapons?.level ?? techs.weapons;
             let maxPosBuff = 0;
@@ -6305,7 +6402,7 @@ export class TacticalExecutor {
                 if (sWep < minNegDebuff) minNegDebuff = sWep;
             }
             let bestEnemyDeduct = 0;
-            for (const c of orbitingEnemy) {
+            for (const c of defendingCarriers) {
                 if (c.specialistId == null) continue;
                 const cSpec = this.container.specialistService.getByIdCarrier(
                     c.specialistId,

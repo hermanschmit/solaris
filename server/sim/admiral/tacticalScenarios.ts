@@ -4534,6 +4534,348 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
             };
         },
     },
+
+    // ------------------------------------------------------------------------
+    // Offense sizing: account for visible in-transit enemy carriers heading to a 0-ship enemy star
+    // ------------------------------------------------------------------------
+    {
+        id: "offense-abort-inbound-enemy-carriers",
+        category: "offensive-reinforcements",
+        title: "Aborts undersized attack on a 0-ship enemy star when visible enemy carriers are arriving first",
+        description:
+            "EnemyEmpty (owner=1, 0 ships, 0 industry) is 4 ticks away from OwnOrigin (3 ships). " +
+            "Two visible enemy carriers (5 ships arriving Tick 2, 4 ships arriving Tick 3) are heading to EnemyEmpty. " +
+            "Offense sizing must count the 9 incoming enemy ships and abort rather than sending a doomed 2-ship strike.",
+        setup: (speed) => ({
+            seed: 239,
+            tick: 5,
+            players: {
+                0: { weapons: 3, hyperspace: 2, scanning: 10, credits: 200 },
+                1: { weapons: 3, hyperspace: 2, scanning: 10, credits: 0 },
+            },
+            stars: [
+                { key: "OwnOrigin", owner: 0, x: 0, y: 0, ships: 3 },
+                {
+                    key: "EnemyEmpty",
+                    owner: 1,
+                    x: speed * 4,
+                    y: 0,
+                    ships: 0,
+                    infrastructure: { economy: 0, industry: 0, science: 0 },
+                },
+                {
+                    key: "EnemySource",
+                    owner: 1,
+                    x: speed * 4,
+                    y: speed * 4,
+                    ships: 0,
+                },
+            ],
+            carriers: [
+                {
+                    key: "ReinforceA",
+                    owner: 1,
+                    x: speed * 4,
+                    y: speed * 1.8, // Arrives Tick 2
+                    ships: 5,
+                    waypoints: [
+                        {
+                            source: "EnemySource",
+                            destination: "EnemyEmpty",
+                            action: "nothing",
+                        },
+                    ],
+                },
+                {
+                    key: "ReinforceB",
+                    owner: 1,
+                    x: speed * 4,
+                    y: speed * 2.8, // Arrives Tick 3
+                    ships: 4,
+                    waypoints: [
+                        {
+                            source: "EnemySource",
+                            destination: "EnemyEmpty",
+                            action: "nothing",
+                        },
+                    ],
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 5,
+            decision0: (ctx) => {
+                const desire = new Array(ctx.game.galaxy.stars.length).fill(0);
+                desire[ctx.starIndex("EnemyEmpty")] = 1.0;
+                return {
+                    attackDesire: desire,
+                    attackMargin: 1.25,
+                    budgetSplit: [0, 0, 0, 0, 1],
+                    garrisonTarget: new Array(
+                        ctx.game.galaxy.stars.length,
+                    ).fill(0),
+                    autoCarrierSpecialist: false,
+                };
+            },
+        }),
+        verifyBaseline: async (build) => {
+            // Manually launching 2 ships from OwnOrigin on Tick 0 lands on Tick 4 into 9 defenders and gets wiped out.
+            const b = await build();
+            const origin = b.star("OwnOrigin");
+            const target = b.star("EnemyEmpty");
+            origin.ships = 1;
+            origin.shipsActual = 1;
+            b.game.galaxy.carriers.push({
+                _id: new mongoose.Types.ObjectId(),
+                ownedByPlayerId: b.p0._id,
+                name: "DoomedStrike",
+                orbiting: origin._id,
+                isGift: false,
+                isScuttled: false,
+                ships: 2,
+                specialistId: null,
+                specialistExpireTick: null,
+                specialist: null,
+                specialistTargetedPlayers: [],
+                location: { ...origin.location },
+                locationNext: { ...origin.location },
+                waypoints: [
+                    {
+                        _id: new mongoose.Types.ObjectId(),
+                        source: origin._id,
+                        destination: target._id,
+                        action: "nothing",
+                        actionShips: 0,
+                        delayTicks: 0,
+                    },
+                ],
+                waypointsLooped: false,
+            } as any);
+            await b.env.engine.tick(b.game, 5);
+            if (owns(target, b.p0) || puzzlePlayerShips(b, b.p0) > 1) {
+                throw new Error(
+                    `Baseline failed: 2-ship strike should be wiped out by 9 inbound defenders (p0Ships=${puzzlePlayerShips(b, b.p0)})`,
+                );
+            }
+        },
+        evaluate: (ctx) => {
+            const target = ctx.star("EnemyEmpty");
+            const targetId = target._id.toString();
+            const p0Id = ctx.p0._id.toString();
+            const p1Id = ctx.p1._id.toString();
+            const enemyShipsAtTarget =
+                (target.ownedByPlayerId?.toString() === p1Id
+                    ? Math.floor(target.shipsActual ?? target.ships ?? 0)
+                    : 0) +
+                ctx.game.galaxy.carriers
+                    .filter(
+                        (c) =>
+                            c.ownedByPlayerId?.toString() === p1Id &&
+                            c.orbiting?.toString() === targetId,
+                    )
+                    .reduce((s, c) => s + (c.ships ?? 0), 0);
+            const sentToTarget = ctx.game.galaxy.carriers.some(
+                (c) =>
+                    c.ownedByPlayerId?.toString() === p0Id &&
+                    (c.orbiting?.toString() === targetId ||
+                        c.waypoints.some(
+                            (w) => w.destination.toString() === targetId,
+                        )),
+            );
+            const totalP0Ships =
+                ctx.game.galaxy.stars
+                    .filter((s) => s.ownedByPlayerId?.toString() === p0Id)
+                    .reduce(
+                        (s, st) => s + Math.floor(st.shipsActual ?? st.ships ?? 0),
+                        0,
+                    ) +
+                ctx.game.galaxy.carriers
+                    .filter((c) => c.ownedByPlayerId?.toString() === p0Id)
+                    .reduce((s, c) => s + (c.ships ?? 0), 0);
+            const passed =
+                !sentToTarget &&
+                enemyShipsAtTarget === 9 &&
+                totalP0Ships >= 3;
+            return {
+                passed,
+                summary: passed
+                    ? `Aborted doomed strike against 9 inbound enemy ships (p0Ships=${totalP0Ships}, enemyAtTarget=${enemyShipsAtTarget})`
+                    : `Fed undersized strike into inbound enemy carriers (sentToTarget=${sentToTarget}, p0Ships=${totalP0Ships}, enemyAtTarget=${enemyShipsAtTarget})`,
+                details: { sentToTarget, totalP0Ships, enemyShipsAtTarget },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // Contested neutral claim: abort when origin cannot beat visible inbound enemy carriers
+    // ------------------------------------------------------------------------
+    {
+        id: "contested-neutral-abort-when-undersized",
+        category: "logistics-holdability",
+        title: "Aborts contested neutral claim when origin cannot beat visible inbound enemy carriers",
+        description:
+            "ContestedNeutral (unowned, 0 ships) is 4 ticks away from OwnOrigin (3 ships). " +
+            "Two visible enemy carriers (5 ships arriving Tick 2, 4 ships arriving Tick 3) are heading to ContestedNeutral. " +
+            "Because OwnOrigin cannot meet contestMinShips, the executor must abort rather than feeding an undersized carrier.",
+        setup: (speed) => ({
+            seed: 240,
+            tick: 5,
+            players: {
+                0: { weapons: 3, hyperspace: 2, scanning: 10, credits: 200 },
+                1: { weapons: 3, hyperspace: 2, scanning: 10, credits: 0 },
+            },
+            stars: [
+                { key: "OwnOrigin", owner: 0, x: 0, y: 0, ships: 3 },
+                {
+                    key: "ContestedNeutral",
+                    owner: null,
+                    x: speed * 4,
+                    y: 0,
+                    ships: 0,
+                    naturalResources: {
+                        economy: 30,
+                        industry: 30,
+                        science: 30,
+                    },
+                },
+                {
+                    key: "EnemySource",
+                    owner: 1,
+                    x: speed * 4,
+                    y: speed * 4,
+                    ships: 0,
+                },
+            ],
+            carriers: [
+                {
+                    key: "EnemyClaimA",
+                    owner: 1,
+                    x: speed * 4,
+                    y: speed * 1.8, // Arrives Tick 2
+                    ships: 5,
+                    waypoints: [
+                        {
+                            source: "EnemySource",
+                            destination: "ContestedNeutral",
+                            action: "nothing",
+                        },
+                    ],
+                },
+                {
+                    key: "EnemyClaimB",
+                    owner: 1,
+                    x: speed * 4,
+                    y: speed * 2.8, // Arrives Tick 3
+                    ships: 4,
+                    waypoints: [
+                        {
+                            source: "EnemySource",
+                            destination: "ContestedNeutral",
+                            action: "nothing",
+                        },
+                    ],
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 5,
+            decision0: (ctx) => {
+                const desire = new Array(ctx.game.galaxy.stars.length).fill(0);
+                desire[ctx.starIndex("ContestedNeutral")] = 1.0;
+                return {
+                    attackDesire: desire,
+                    budgetSplit: [0, 0, 0, 0, 1],
+                    garrisonTarget: new Array(
+                        ctx.game.galaxy.stars.length,
+                    ).fill(0),
+                    autoCarrierSpecialist: false,
+                };
+            },
+        }),
+        verifyBaseline: async (build) => {
+            const b = await build();
+            const origin = b.star("OwnOrigin");
+            const target = b.star("ContestedNeutral");
+            origin.ships = 1;
+            origin.shipsActual = 1;
+            b.game.galaxy.carriers.push({
+                _id: new mongoose.Types.ObjectId(),
+                ownedByPlayerId: b.p0._id,
+                name: "DoomedClaimer",
+                orbiting: origin._id,
+                isGift: false,
+                isScuttled: false,
+                ships: 2,
+                specialistId: null,
+                specialistExpireTick: null,
+                specialist: null,
+                specialistTargetedPlayers: [],
+                location: { ...origin.location },
+                locationNext: { ...origin.location },
+                waypoints: [
+                    {
+                        _id: new mongoose.Types.ObjectId(),
+                        source: origin._id,
+                        destination: target._id,
+                        action: "nothing",
+                        actionShips: 0,
+                        delayTicks: 0,
+                    },
+                ],
+                waypointsLooped: false,
+            } as any);
+            await b.env.engine.tick(b.game, 5);
+            if (owns(target, b.p0) || puzzlePlayerShips(b, b.p0) > 1) {
+                throw new Error(
+                    `Baseline failed: 2-ship claimer should be wiped out by 9 inbound enemy claimers (p0Ships=${puzzlePlayerShips(b, b.p0)})`,
+                );
+            }
+        },
+        evaluate: (ctx) => {
+            const target = ctx.star("ContestedNeutral");
+            const targetId = target._id.toString();
+            const p0Id = ctx.p0._id.toString();
+            const p1Id = ctx.p1._id.toString();
+            const enemyShipsAtTarget =
+                (target.ownedByPlayerId?.toString() === p1Id
+                    ? Math.floor(target.shipsActual ?? target.ships ?? 0)
+                    : 0) +
+                ctx.game.galaxy.carriers
+                    .filter(
+                        (c) =>
+                            c.ownedByPlayerId?.toString() === p1Id &&
+                            c.orbiting?.toString() === targetId,
+                    )
+                    .reduce((s, c) => s + (c.ships ?? 0), 0);
+            const sentToTarget = ctx.game.galaxy.carriers.some(
+                (c) =>
+                    c.ownedByPlayerId?.toString() === p0Id &&
+                    (c.orbiting?.toString() === targetId ||
+                        c.waypoints.some(
+                            (w) => w.destination.toString() === targetId,
+                        )),
+            );
+            const totalP0Ships =
+                ctx.game.galaxy.stars
+                    .filter((s) => s.ownedByPlayerId?.toString() === p0Id)
+                    .reduce(
+                        (s, st) => s + Math.floor(st.shipsActual ?? st.ships ?? 0),
+                        0,
+                    ) +
+                ctx.game.galaxy.carriers
+                    .filter((c) => c.ownedByPlayerId?.toString() === p0Id)
+                    .reduce((s, c) => s + (c.ships ?? 0), 0);
+            const passed =
+                !sentToTarget &&
+                enemyShipsAtTarget === 9 &&
+                totalP0Ships >= 3;
+            return {
+                passed,
+                summary: passed
+                    ? `Aborted unwinnable contested neutral claim (p0Ships=${totalP0Ships}, enemyAtTarget=${enemyShipsAtTarget})`
+                    : `Fed undersized claimer into 9 inbound enemy ships (sentToTarget=${sentToTarget}, p0Ships=${totalP0Ships}, enemyAtTarget=${enemyShipsAtTarget})`,
+                details: { sentToTarget, totalP0Ships, enemyShipsAtTarget },
+            };
+        },
+    },
 ];
 
 // Standalone CLI scorecard runner
