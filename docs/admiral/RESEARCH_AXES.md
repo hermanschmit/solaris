@@ -19,6 +19,7 @@ This document defines the menu of allowed and encouraged research directions for
 - **Remaining Open Directions:**
   - **Offensive *Smuggler* Cross-Border Blitz Raids (`BACKLOG.md` #2):** Current promoted knobs cover rear-to-front *Smuggler* mega-ferries + arrival stripping; proactive cross-border *Smuggler* strikes when `eta_2x` beats defender reinforcement windows remain unexplored.
   - **Binary-Basin Terraform Boost & Border Porosity (`BACKLOG.md` #4):** Parameterize early *Mineral Extractor* priority and expansion aggressiveness using local basin geometry beyond `voronoiBorderGuardScale`.
+  - **Built-In AI / AFK Seat Blitz Meta (`BACKLOG.md` #8):** Add parameterized `isAIControlled`-aware offense knobs (AI neighbor-reserve discount, tighter AI attack margins, relaxed border-guard locks on pure-AI fronts, and multi-hop backline penetration chains) so Admiral devours kicked/AFK AI neighbors as fast as top humans without weakening play against strong opponents.
   - **Synchronized Time-on-Target / Closing-Game Aggression:** Knobs specifically targeting 1st-place conversion (e.g., Warp-Gate highway concentration and multi-carrier arrival sync against the #1/#2 rival in late cycles).
   - Always verify exact `0.0` drift when new fields are at no-op defaults before registering them in `tune_tactical_executor.py`.
 
@@ -57,6 +58,7 @@ This document defines the menu of allowed and encouraged research directions for
   - **Continue to `PPO_SYNC4+`:** `PPO_SYNC3` improved monotonically from `ema40` (`+0.363`) -> `ema60` (`+0.410`) -> `ema80` (`+0.438`) -> `ema100` (`+0.490 / 62.5%` zero-search) with zero plateau — another 100–200 synchronous iters from `pposync3_best.pt` (with `pposync3_best` added to the league and `lr 5e-6 / 1.5e-6`) is the highest-confidence next gain.
   - **1st-Place / Closing-Game Reward Shaping:** Slightly up-weight 1st-place terminal bonus (while keeping rank reward intact) to push team win rate past `70%` without sacrificing mean placement.
   - **Block-Wise / Coordinate PPO:** Fine-tune `spatial`/`frontier` or `research` heads individually while freezing `budget` + `trunk` to squeeze remaining credit-assignment SNR.
+  - **`isAIControlled`-Aware Policy & Mid-Game AFK Takeover Training (`BACKLOG.md` #8):** Expose per-seat `isAIControlled` flags to `AdmiralNet` and inject mid-game strong-to-AI seat takeovers during league training so the policy learns to immediately pivot aggression and win the land-grab race against rival humans/Admirals whenever a neighbor gets kicked.
 
 ---
 
