@@ -53,6 +53,13 @@ Consolidated from empirical human `.sbd` comparisons (5 finished human games / 2
   2. **Parameterized `TacticalExecutorConfig` AI-blitz knobs (exact no-op defaults):** Expose per-target `isAIControlled` awareness in `TacticalExecutor` (with dedicated switches/multipliers such as AI neighbor-reserve discount, tighter AI attack margin, relaxed border-guard lock on pure-AI fronts, and multi-hop penetration chains through weakly defended AI pockets).
   3. **Policy & PPO league training:** Feed explicit per-player `isAIControlled` status into `AdmiralNet` observations and train/evaluate in mixed lobbies that include both static built-in AI seats and mid-game AFK-to-AI takeovers (switching a seat from strong policy to built-in AI mid-match) so Admiral learns to immediately shift `attackDesire`, `budgetSplit`, and front allocation to win the race against rival humans/Admirals for the collapsed seat.
 
+### 9. Unseen Carrier Link-Flow & Short-Horizon Arrival Belief Heads (`belief_tracker.py`, `admiral_net.py`)
+- **Current limitation:** `belief_head` (`[B, S, 4]`) only predicts a static per-star snapshot for *now* (`ships, eco, ind, sci`), and `constrain_beliefs` is called with `include_transit_share=False` — placing 100% of unseen enemy ships stationary on hidden/Nebula stars rather than modeling ships currently in flight along `(u -> v)` links. `_ghosts` only tracks carriers we previously *visibly* saw.
+- **Why it matters:** Knowing not just how many ships sit on a star *now* but how unseen ships are flowing along links into frontier/Nebula stars over the next few ticks directly improves offense sizing (avoiding blind walk-ins to fog-fed hubs), proactive border defense, and `--search` lookahead (`sample_world`, which currently spawns all hidden enemy ships stationary on stars at step 0).
+- **Design (supervised directly from existing `.sbd` carrier traces):**
+  1. **Per-star short-horizon arrival / flow channels (`O(S)`):** Extend `belief_head` with 1–2 channels predicting expected unseen arrivals or `ships(t + k)` (e.g., `t + 6`, `t + 12`) at each star, directly consumable by `TacticalExecutor` offense sizing and border defense.
+  2. **Sparse directed edge-flow head `(u -> v)` + active `transit_ships` conservation:** Predict unseen in-transit ship flow over reachable hyperspace/warp-gate star-pair edges (activating `include_transit_share=True` in `constrain_beliefs`) so `sample_world` for `--search` lookahead can spawn realistic mid-flight enemy carriers instead of stationary garrisons.
+
 ---
 
 ## Priority 2 — Live Hybrid Diplomatic Mode (Deferred Until Live Play / Separate Track)
