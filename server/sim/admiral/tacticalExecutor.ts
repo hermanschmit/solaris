@@ -213,6 +213,12 @@ export interface TacticalExecutorConfig {
     ecoDeficitCatchup: boolean;
     // S15 max fraction of next cycle's Tick-1 (Sci+Ind+WG) budget shifted into Economy catch-up (0.0 disables)
     ecoDeficitMaxShiftFrac: number;
+    // S16: Abort/bounce inbound reinforcements & ferries heading into doomed stars and avoid launching Wave-1 helpers when a later visible wave dooms the star
+    abortDoomedReinforcements: boolean;
+    // S17: Reuse nearby idle carriers in logistics and proactively stage stranded zero-industry idle carriers onto shipyards/fronts instead of buying new $25 carriers
+    reuseIdleCarriers: boolean;
+    // S17 max travel ticks to pull/reposition an idle carrier instead of buying a new carrier (0 disables)
+    idleCarrierPullMaxTicks: number;
 }
 
 interface EmpireScaleMetrics {
@@ -300,6 +306,9 @@ export const DEFAULT_TACTICAL_EXECUTOR_CONFIG: TacticalExecutorConfig = {
     deferForkClaimCarriers: true,
     ecoDeficitCatchup: true,
     ecoDeficitMaxShiftFrac: 0.75,
+    abortDoomedReinforcements: true,
+    reuseIdleCarriers: true,
+    idleCarrierPullMaxTicks: 12,
 };
 
 /** Full-activation tactical scenario override used by synthetic unit scenario specs. */
@@ -333,6 +342,9 @@ export const ALL_TACTICAL_SCENARIOS_ON: Partial<TacticalExecutorConfig> = {
     deferForkClaimCarriers: true,
     ecoDeficitCatchup: true,
     ecoDeficitMaxShiftFrac: 0.75,
+    abortDoomedReinforcements: true,
+    reuseIdleCarriers: true,
+    idleCarrierPullMaxTicks: 12,
 };
 
 /** Exact legacy no-op values for all tactical scenario switches (bit-identical to pre-PR defaults). */
@@ -366,6 +378,9 @@ export const LEGACY_TACTICAL_SCENARIOS_OFF: Partial<TacticalExecutorConfig> = {
     deferForkClaimCarriers: false,
     ecoDeficitCatchup: false,
     ecoDeficitMaxShiftFrac: 0.0,
+    abortDoomedReinforcements: false,
+    reuseIdleCarriers: false,
+    idleCarrierPullMaxTicks: 0,
 };
 
 export interface TacticalOffenseTraceEntry {
@@ -616,6 +631,7 @@ export class TacticalExecutor {
         distMatrix: Float64Array,
         hyperspaceDist: number,
         allowUnownedIntermediate: boolean,
+        avoidStars?: ReadonlySet<number>,
     ): { ticks: Float32Array; nextHop: Int16Array; prev: Int16Array } {
         const stars = game.galaxy.stars;
         const S = stars.length;
@@ -626,6 +642,7 @@ export class TacticalExecutor {
         );
         const canTraverse = new Uint8Array(S);
         for (let i = 0; i < S; i++) {
+            if (avoidStars?.has(i)) continue;
             const owner = stars[i].ownedByPlayerId?.toString();
             if (
                 owner === pid ||
@@ -930,6 +947,259 @@ export class TacticalExecutor {
             } else {
                 c.waypoints = c.waypoints.slice(0, badHop);
                 c.waypointsLooped = false;
+            }
+        }
+    }
+
+    /**
+     * S16: Post-triage abort & bounce-out for own carriers heading into `doomedStars`.
+     * - Orbiting carriers whose first hop targets a doomed star cancel completely
+     *   (and re-enter `idleCarriersAt` with ships pooled back onto the star).
+     * - Multi-hop carriers (orbiting or in transit) with a subsequent hop (`badHop >= 1`)
+     *   targeting a doomed star truncate before that hop (`action: "dropAll"` at the
+     *   last safe intermediate stop-off, `waypointsLooped = false`).
+     * - In-transit carriers already on their final leg (`badHop === 0`) directly into a
+     *   doomed star `D` whose `leg0Eta < fatalTick` (landing BEFORE the fatal wave)
+     *   switch `waypoints[0].action` to `"collectAll"` (or `"nothing"` under stand-and-bleed)
+     *   and append a bounce-out leg `D -> safeNeighbor` (`"dropAll"`), respecting Solaris's
+     *   mid-flight lock on `waypoints[0].source/destination/delayTicks`.
+     * - In-transit carriers already locked on `badHop === 0` with `leg0Eta >= fatalTick`
+     *   cannot legally divert in Solaris; strip any subsequent hops and loop flag.
+     */
+    private _abortDoomedStarCarriers(
+        game: Game,
+        player: Player,
+        pid: string,
+        stars: Star[],
+        starIndexById: Map<string, number>,
+        ownStarIndices: number[],
+        doomedStars: ReadonlySet<number>,
+        doomedFatalTick: ReadonlyMap<number, number>,
+        doomedStandAndBleed: ReadonlySet<number>,
+        distMatrix: Float64Array,
+        idleCarriersAt: Map<number, Carrier[]>,
+        committedTargets: Map<number, number>,
+        committedArrivals: Map<number, { eta: number; ships: number }[]>,
+    ): void {
+        if (doomedStars.size === 0) return;
+        const S = stars.length;
+        const sds = this.container.starDataService;
+
+        for (const c of game.galaxy.carriers) {
+            if (
+                c.ownedByPlayerId?.toString() !== pid ||
+                c.isGift ||
+                c.isScuttled ||
+                !c.waypoints?.length ||
+                this._isCarrierPinned(c)
+            ) {
+                continue;
+            }
+
+            let badHop = -1;
+            let doomedDestIdx = -1;
+            for (let k = 0; k < c.waypoints.length; k++) {
+                const dIdx = starIndexById.get(
+                    c.waypoints[k].destination.toString(),
+                );
+                if (dIdx !== undefined && doomedStars.has(dIdx)) {
+                    badHop = k;
+                    doomedDestIdx = dIdx;
+                    break;
+                }
+            }
+            if (badHop < 0 || doomedDestIdx < 0) continue;
+
+            const cShips = c.ships ?? 0;
+
+            if (c.orbiting != null) {
+                if (badHop === 0) {
+                    const prevDest = starIndexById.get(
+                        c.waypoints[0].destination.toString(),
+                    );
+                    c.waypoints = [];
+                    c.waypointsLooped = false;
+                    if (prevDest !== undefined) {
+                        committedTargets.set(
+                            prevDest,
+                            Math.max(
+                                0,
+                                (committedTargets.get(prevDest) ?? 0) - cShips,
+                            ),
+                        );
+                        committedArrivals.delete(prevDest);
+                    }
+                    const orbIdx = starIndexById.get(c.orbiting.toString());
+                    if (
+                        orbIdx !== undefined &&
+                        stars[orbIdx].ownedByPlayerId?.toString() === pid
+                    ) {
+                        if ((c.ships ?? 0) > 1) {
+                            const add = c.ships! - 1;
+                            c.ships = 1;
+                            stars[orbIdx].shipsActual =
+                                (stars[orbIdx].shipsActual ??
+                                    stars[orbIdx].ships ??
+                                    0) + add;
+                            stars[orbIdx].ships = Math.floor(
+                                stars[orbIdx].shipsActual!,
+                            );
+                        }
+                        let list = idleCarriersAt.get(orbIdx);
+                        if (!list) {
+                            list = [];
+                            idleCarriersAt.set(orbIdx, list);
+                        }
+                        if (!list.includes(c)) list.push(c);
+                    }
+                } else {
+                    c.waypoints = c.waypoints.slice(0, badHop);
+                    c.waypointsLooped = false;
+                    c.waypoints[badHop - 1].action = "dropAll";
+                    c.waypoints[badHop - 1].actionShips = 0;
+                    committedTargets.set(
+                        doomedDestIdx,
+                        Math.max(
+                            0,
+                            (committedTargets.get(doomedDestIdx) ?? 0) - cShips,
+                        ),
+                    );
+                }
+                continue;
+            }
+
+            // Carrier is in transit (`c.orbiting == null`): `waypoints[0]` course is locked.
+            if (badHop >= 1) {
+                c.waypoints = c.waypoints.slice(0, badHop);
+                c.waypointsLooped = false;
+                c.waypoints[badHop - 1].action = "dropAll";
+                c.waypoints[badHop - 1].actionShips = 0;
+                committedTargets.set(
+                    doomedDestIdx,
+                    Math.max(
+                        0,
+                        (committedTargets.get(doomedDestIdx) ?? 0) - cShips,
+                    ),
+                );
+                continue;
+            }
+
+            // `badHop === 0` in transit directly into doomed star `doomedDestIdx`.
+            const w0 = c.waypoints[0];
+            const leg0Eta =
+                this.container.waypointService.calculateWaypointTicksEta(
+                    game,
+                    c,
+                    w0,
+                ) || 1;
+            const fatalTick = doomedFatalTick.get(doomedDestIdx) ?? 1;
+
+            if (leg0Eta < fatalTick) {
+                // Carrier arrives BEFORE the fatal wave: check if it already has a valid
+                // non-dropping bounce-out waypoint to a safe own star.
+                if (
+                    c.waypoints.length === 2 &&
+                    !c.waypointsLooped &&
+                    w0.action !== "dropAll" &&
+                    w0.action !== "drop"
+                ) {
+                    const hop1Idx = starIndexById.get(
+                        c.waypoints[1].destination.toString(),
+                    );
+                    if (
+                        hop1Idx !== undefined &&
+                        !doomedStars.has(hop1Idx) &&
+                        stars[hop1Idx].ownedByPlayerId?.toString() === pid
+                    ) {
+                        continue;
+                    }
+                }
+
+                // Pick best safe reachable own neighbor from `doomedDestIdx`.
+                let carrierHsLevel = player.research.hyperspace.level ?? 1;
+                if (c.specialistId != null) {
+                    const spec =
+                        this.container.specialistService.getByIdCarrier(
+                            c.specialistId,
+                        );
+                    const hsMod = Number(
+                        (spec?.modifiers?.local as any)?.hyperspace ?? 0,
+                    );
+                    carrierHsLevel = Math.max(1, carrierHsLevel + hsMod);
+                }
+                const carrierHsDist =
+                    this.container.distanceService.getHyperspaceDistance(
+                        game,
+                        carrierHsLevel,
+                    );
+
+                let bestSafe = -1;
+                let bestScore = Infinity;
+                for (const u of ownStarIndices) {
+                    if (u === doomedDestIdx || doomedStars.has(u)) continue;
+                    const inRange =
+                        distMatrix[doomedDestIdx * S + u] <= carrierHsDist ||
+                        sds.isStarPairWormHole(stars[doomedDestIdx], stars[u]);
+                    if (!inRange) continue;
+                    if (
+                        this.cfg.evacuateAvoidC2c &&
+                        this.activeBlockedEdges?.has(`${doomedDestIdx}->${u}`)
+                    ) {
+                        continue;
+                    }
+                    const etaOut = this._hopTicks(
+                        game,
+                        player,
+                        distMatrix,
+                        S,
+                        doomedDestIdx,
+                        u,
+                    );
+                    const score =
+                        etaOut - (stars[u].warpGate ? 1.5 : 0);
+                    if (score < bestScore) {
+                        bestScore = score;
+                        bestSafe = u;
+                    }
+                }
+
+                if (bestSafe >= 0) {
+                    const standBleed = doomedStandAndBleed.has(doomedDestIdx);
+                    w0.action = standBleed ? "nothing" : "collectAll";
+                    w0.actionShips = 0;
+                    const bounceWp = {
+                        _id: new mongoose.Types.ObjectId(),
+                        source: stars[doomedDestIdx]._id,
+                        destination: stars[bestSafe]._id,
+                        action: "dropAll" as const,
+                        actionShips: 0,
+                        delayTicks: 0,
+                    };
+                    c.waypoints = [w0, bounceWp as any];
+                    c.waypointsLooped = false;
+                    committedTargets.set(
+                        doomedDestIdx,
+                        Math.max(
+                            0,
+                            (committedTargets.get(doomedDestIdx) ?? 0) - cShips,
+                        ),
+                    );
+                    committedTargets.set(
+                        bestSafe,
+                        (committedTargets.get(bestSafe) ?? 0) + cShips,
+                    );
+                } else if (c.waypoints.length > 1 || c.waypointsLooped) {
+                    c.waypoints = [w0];
+                    c.waypointsLooped = false;
+                }
+            } else {
+                // `leg0Eta >= fatalTick`: course locked on final leg into combat/capture.
+                if (c.waypoints.length > 1 || c.waypointsLooped) {
+                    c.waypoints = [w0];
+                    c.waypointsLooped = false;
+                }
+                w0.action = "nothing";
+                w0.actionShips = 0;
             }
         }
     }
@@ -1377,6 +1647,8 @@ export class TacticalExecutor {
             // 2. Detect incoming enemy waves, triage doomed stars vs holdable stars,
             //    reinforce holdable stars, and evacuate doomed stars just before impact.
             const doomedStars = new Set<number>();
+            const doomedFatalTick = new Map<number, number>();
+            const doomedStandAndBleed = new Set<number>();
             const lockedShips = new Float32Array(S);
 
             const incomingWaves = this._findIncomingAttacks(
@@ -1384,6 +1656,17 @@ export class TacticalExecutor {
                 player,
                 starIndexById,
             );
+            const wavesByStar = new Map<number, IncomingWave[]>();
+            if (this.cfg.abortDoomedReinforcements) {
+                for (const w of incomingWaves) {
+                    let list = wavesByStar.get(w.starIndex);
+                    if (!list) {
+                        list = [];
+                        wavesByStar.set(w.starIndex, list);
+                    }
+                    list.push(w);
+                }
+            }
             const triageThreshold = decision.triageThreshold ?? 0.85;
             const priorWavesByStar = new Map<number, IncomingWave[]>();
 
@@ -1660,8 +1943,140 @@ export class TacticalExecutor {
                     }
                 }
 
-                if (totalReachable < neededExtra * triageThreshold) {
+                // S16: Look ahead at any later visible waves targeting this same star
+                // before committing helpers to an earlier wave. If a later wave is already
+                // unwinnable even with all reachable helpers, do not sacrifice Wave-1 helpers.
+                let doomedByLaterWave = false;
+                if (
+                    this.cfg.abortDoomedReinforcements &&
+                    this.cfg.multiWaveDefense &&
+                    totalReachable >= neededExtra * triageThreshold
+                ) {
+                    const allStarWaves = wavesByStar.get(defIdx);
+                    const laterWaves = allStarWaves
+                        ? allStarWaves.filter(
+                              (w) => w.ticksUntil > wave.ticksUntil,
+                          )
+                        : [];
+                    if (laterWaves.length > 0) {
+                        const simUsed = new Map<number, number>();
+                        const simArrivals = (
+                            committedArrivals.get(defIdx) ?? []
+                        ).slice();
+                        const sortedWaveHelpers = helpers
+                            .slice()
+                            .sort((a, b) => a.eta - b.eta);
+                        const acctRet =
+                            builtEmergencyWg || this.cfg.multiWaveDefense;
+                        let remWaveNeed = neededExtra;
+                        for (const h of sortedWaveHelpers) {
+                            if (remWaveNeed <= 0) break;
+                            const send = acctRet
+                                ? Math.min(remWaveNeed + 1, h.avail)
+                                : Math.min(remWaveNeed, h.avail);
+                            if (send <= 0) continue;
+                            const deliv = acctRet
+                                ? Math.max(0, send - 1)
+                                : send;
+                            simUsed.set(h.src, (simUsed.get(h.src) ?? 0) + send);
+                            simArrivals.push({ eta: h.eta, ships: deliv });
+                            remWaveNeed -= deliv;
+                        }
+                        const simPrior = [...priorWaves, wave];
+                        for (const lw of laterWaves) {
+                            const laterNeed =
+                                this._shipsNeededToHoldSequential(
+                                    game,
+                                    player,
+                                    defStar,
+                                    defIdx,
+                                    simPrior,
+                                    lw,
+                                    simArrivals,
+                                );
+                            if (laterNeed <= 0) {
+                                simPrior.push(lw);
+                                continue;
+                            }
+                            let laterReach = 0;
+                            const laterHelpers: {
+                                src: number;
+                                eta: number;
+                                avail: number;
+                            }[] = [];
+                            for (const u of ownStarIndices) {
+                                if (u === defIdx || doomedStars.has(u))
+                                    continue;
+                                const eta = ownGraph.ticks[u * S + defIdx];
+                                if (eta <= lw.ticksUntil) {
+                                    const free =
+                                        this._availableShipsAt(
+                                            stars[u],
+                                            idleCarriersAt.get(u),
+                                            lockedShips[u],
+                                        ) - (simUsed.get(u) ?? 0);
+                                    const canCarry =
+                                        (idleCarriersAt.get(u)?.length ?? 0) >
+                                            0 ||
+                                        this._canBuildCarrier(
+                                            game,
+                                            player,
+                                            stars[u],
+                                            ownCarrierCount,
+                                            defReserveFloor,
+                                        );
+                                    if (free > 1 && canCarry) {
+                                        laterHelpers.push({
+                                            src: u,
+                                            eta,
+                                            avail: free,
+                                        });
+                                        laterReach += free;
+                                    }
+                                }
+                            }
+                            if (laterReach < laterNeed * triageThreshold) {
+                                doomedByLaterWave = true;
+                                break;
+                            }
+                            laterHelpers.sort((a, b) => a.eta - b.eta);
+                            let remLater = laterNeed;
+                            for (const lh of laterHelpers) {
+                                if (remLater <= 0) break;
+                                const send = acctRet
+                                    ? Math.min(remLater + 1, lh.avail)
+                                    : Math.min(remLater, lh.avail);
+                                if (send <= 0) continue;
+                                const deliv = acctRet
+                                    ? Math.max(0, send - 1)
+                                    : send;
+                                simUsed.set(
+                                    lh.src,
+                                    (simUsed.get(lh.src) ?? 0) + send,
+                                );
+                                simArrivals.push({
+                                    eta: lh.eta,
+                                    ships: deliv,
+                                });
+                                remLater -= deliv;
+                            }
+                            simPrior.push(lw);
+                        }
+                    }
+                }
+
+                if (
+                    doomedByLaterWave ||
+                    totalReachable < neededExtra * triageThreshold
+                ) {
                     doomedStars.add(defIdx);
+                    doomedFatalTick.set(
+                        defIdx,
+                        Math.min(
+                            doomedFatalTick.get(defIdx) ?? Infinity,
+                            wave.ticksUntil,
+                        ),
+                    );
                     garrisonTarget[defIdx] = 0;
                     const standAndBleed = this._shouldStandAndBleed(
                         game,
@@ -1675,6 +2090,7 @@ export class TacticalExecutor {
                         lockedShips,
                     );
                     if (standAndBleed) {
+                        doomedStandAndBleed.add(defIdx);
                         lockedShips[defIdx] = Math.max(
                             lockedShips[defIdx],
                             defStar.ships ?? 0,
@@ -1817,6 +2233,26 @@ export class TacticalExecutor {
                     priorWaves.push(wave);
                     priorWavesByStar.set(defIdx, priorWaves);
                 }
+            }
+
+            // S16: Abort/truncate multi-hop & orbiting launches into doomed stars,
+            // and bounce in-transit carriers arriving before the fatal wave.
+            if (this.cfg.abortDoomedReinforcements && doomedStars.size > 0) {
+                this._abortDoomedStarCarriers(
+                    game,
+                    player,
+                    pid,
+                    stars,
+                    starIndexById,
+                    ownStarIndices,
+                    doomedStars,
+                    doomedFatalTick,
+                    doomedStandAndBleed,
+                    distMatrix,
+                    idleCarriersAt,
+                    committedTargets,
+                    committedArrivals,
+                );
             }
 
             if (
@@ -2044,6 +2480,17 @@ export class TacticalExecutor {
 
                 // 6. Proactive front-line staging & Warp-Gate logistics (with Economy
                 //    credit reserve, returning-ferry tracking, and collectAll sweeps).
+                const logisticsGraph =
+                    this.cfg.abortDoomedReinforcements && doomedStars.size > 0
+                        ? this._shortestPathsFromOwn(
+                              game,
+                              player,
+                              distMatrix,
+                              hsDist,
+                              false,
+                              doomedStars,
+                          )
+                        : ownGraph;
                 ownCarrierCount = await this._executeLogistics(
                     game,
                     player,
@@ -2056,7 +2503,7 @@ export class TacticalExecutor {
                     committedTargets,
                     activeLogisticsRoutes,
                     busyLogisticsStars,
-                    ownGraph,
+                    logisticsGraph,
                     distMatrix,
                     hsDist,
                     enemyRangeByPid,
@@ -3498,7 +3945,7 @@ export class TacticalExecutor {
         srcIdx: number,
         dstIdx: number,
         nextHop: Int16Array,
-        arrivalAction: "nothing" | "dropAll" | "collectAll" = "nothing",
+        arrivalAction: "nothing" | "dropAll" | "collectAll" | "collectAllBut" = "nothing",
         returnAfterDrop = false,
         delayFirstHop = 0,
         prev?: Int16Array,
@@ -8617,247 +9064,512 @@ export class TacticalExecutor {
             demand[u] = Math.max(0, want - current);
         }
 
+        const s17Active =
+            this.cfg.reuseIdleCarriers && this.cfg.idleCarrierPullMaxTicks > 0;
+
+        const hasFullRangeIdleCarrier = (starIdx: number): boolean => {
+            const list = idleCarriersAt.get(starIdx);
+            if (!list?.length) return false;
+            return list.some((c) => {
+                if (c.specialistId == null) return true;
+                const spec = this.container.specialistService.getByIdCarrier(
+                    c.specialistId,
+                );
+                return (
+                    Number((spec?.modifiers?.local as any)?.hyperspace ?? 0) >= 0
+                );
+            });
+        };
+
         const sinks = ownStarIndices.filter(
             (u) => !doomedStars.has(u) && demand[u] >= 5,
         );
-        if (!sinks.length) return ownCarrierCount;
 
-        // Sources: safe interior own stars (not front sinks) with surplus.
-        const sources: { src: number; surplus: number; hasIdle: boolean }[] =
-            [];
-        for (const u of ownStarIndices) {
-            if (doomedStars.has(u) || demand[u] > 0 || isFrontSink[u]) continue;
-            const reserve = Math.max(lockedShips[u], garrisonTarget[u]);
-            const surplus = this._availableShipsAt(
-                stars[u],
-                idleCarriersAt.get(u),
-                reserve,
-            );
-            const hasIdle = (idleCarriersAt.get(u)?.length ?? 0) > 0;
-            if (!hasIdle) {
-                if (busyLogisticsStars.has(u)) continue;
-                const prodCycle = this._starShipsPerCycle(game, stars[u]);
-                const minBuyStockpile = Math.max(8, Math.ceil(prodCycle * 0.7));
-                if (surplus < minBuyStockpile) continue;
-            } else if (surplus < 4) {
-                continue;
-            }
-            sources.push({ src: u, surplus, hasIdle });
-        }
-        sources.sort((a, b) => b.surplus - a.surplus);
-
-        const canSweepStar = (m: number) =>
-            stars[m].ownedByPlayerId?.toString() === pid &&
-            !isFrontSink[m] &&
-            !doomedStars.has(m) &&
-            lockedShips[m] <= 0 &&
-            garrisonTarget[m] <= 0 &&
-            demand[m] <= 0;
-
-        for (const { src, surplus, hasIdle } of sources) {
-            if (!hasIdle && busyLogisticsStars.has(src)) continue;
-
-            let bestSink = -1;
-            let bestScore = 0;
-            for (const dst of sinks) {
-                if (dst === src || demand[dst] < 2) continue;
-                const eta = ownGraph.ticks[src * S + dst];
-                if (!Number.isFinite(eta) || eta <= 0) continue;
-                const score = demand[dst] / (eta * eta);
-                if (score > bestScore) {
-                    bestScore = score;
-                    bestSink = dst;
+        if (sinks.length > 0) {
+            // Sources: safe interior own stars (not front sinks) with surplus.
+            const sources: { src: number; surplus: number; hasIdle: boolean }[] =
+                [];
+            for (const u of ownStarIndices) {
+                if (doomedStars.has(u) || demand[u] > 0 || isFrontSink[u])
+                    continue;
+                const reserve = Math.max(lockedShips[u], garrisonTarget[u]);
+                const surplus = this._availableShipsAt(
+                    stars[u],
+                    idleCarriersAt.get(u),
+                    reserve,
+                );
+                const hasIdle = (idleCarriersAt.get(u)?.length ?? 0) > 0;
+                if (!hasIdle) {
+                    if (busyLogisticsStars.has(u)) continue;
+                    const prodCycle = this._starShipsPerCycle(game, stars[u]);
+                    const minBuyStockpile = Math.max(
+                        8,
+                        Math.ceil(prodCycle * 0.7),
+                    );
+                    if (surplus < minBuyStockpile) continue;
+                } else if (surplus < 4) {
+                    continue;
                 }
+                sources.push({ src: u, surplus, hasIdle });
             }
-            if (bestSink < 0) continue;
-
-            const hop = ownGraph.nextHop[src * S + bestSink];
-            if (hop < 0 || activeLogisticsRoutes.has(`${src}->${hop}`))
-                continue;
-
-            const { waypoints, sweptIndices } = this._buildLogisticsWaypoints(
-                game,
-                src,
-                bestSink,
-                ownGraph.nextHop,
-                canSweepStar,
-                ownGraph.prev,
+            sources.sort((a, b) => b.surplus - a.surplus);
+            const activeIdleSources = new Set<number>(
+                sources.filter((s) => s.hasIdle).map((s) => s.src),
             );
-            if (!waypoints.length) continue;
 
-            if (
-                this.cfg.deadStarShipRetrieval &&
-                !hasIdle &&
-                this.container.starDataService.isDeadStar(stars[src])
-            ) {
-                // Dead stars cannot build carriers — dispatch a nearby carrier to collectAll
-                // the stranded fleet and deliver it to `bestSink`.
-                let bestHub = -1;
-                let bestHubScore = Infinity;
-                for (const h of ownStarIndices) {
-                    if (h === src || doomedStars.has(h)) continue;
-                    const etaToDead = ownGraph.ticks[h * S + src];
-                    if (!Number.isFinite(etaToDead) || etaToDead <= 0) continue;
-                    const hubHasIdle = (idleCarriersAt.get(h)?.length ?? 0) > 0;
-                    const hubAvail = this._availableShipsAt(
-                        stars[h],
-                        idleCarriersAt.get(h),
-                        lockedShips[h],
-                    );
-                    if (hubAvail < 1) continue;
-                    const minBuySurplus = Math.max(
-                        10,
-                        Math.floor(
-                            this.activeEmpireScale.myTotalShips *
-                                this.cfg.deadStarBuyCarrierMinShare,
-                        ),
-                    );
-                    if (
-                        !hubHasIdle &&
-                        (this.cfg.deadStarBuyCarrierMinShare >= 1.0 ||
-                            surplus < minBuySurplus ||
-                            !this._canBuildCarrier(
-                                game,
-                                player,
-                                stars[h],
-                                ownCarrierCount,
-                                logisticsCreditReserve,
-                            ))
-                    ) {
-                        continue;
-                    }
-                    // Prefer an existing idle carrier over buying a new carrier.
-                    const score = etaToDead + (hubHasIdle ? 0 : 100);
-                    if (score < bestHubScore) {
-                        bestHubScore = score;
-                        bestHub = h;
+            const canSweepStar = (m: number) =>
+                stars[m].ownedByPlayerId?.toString() === pid &&
+                !isFrontSink[m] &&
+                !doomedStars.has(m) &&
+                lockedShips[m] <= 0 &&
+                garrisonTarget[m] <= 0 &&
+                demand[m] <= 0;
+
+            for (const { src, surplus, hasIdle } of sources) {
+                const srcHasIdleNow =
+                    hasIdle && (idleCarriersAt.get(src)?.length ?? 0) > 0;
+                if (!srcHasIdleNow && busyLogisticsStars.has(src)) continue;
+
+                let bestSink = -1;
+                let bestScore = 0;
+                for (const dst of sinks) {
+                    if (dst === src || demand[dst] < 2) continue;
+                    const eta = ownGraph.ticks[src * S + dst];
+                    if (!Number.isFinite(eta) || eta <= 0) continue;
+                    const score = demand[dst] / (eta * eta);
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestSink = dst;
                     }
                 }
-                if (bestHub >= 0) {
-                    const leg1 = this._buildPathWaypoints(
-                        game,
-                        bestHub,
-                        src,
-                        ownGraph.nextHop,
-                        "collectAll",
-                        false,
-                        0,
-                        ownGraph.prev,
-                    );
-                    const leg2 = this._buildPathWaypoints(
+                if (bestSink < 0) continue;
+
+                const hop = ownGraph.nextHop[src * S + bestSink];
+                if (hop < 0 || activeLogisticsRoutes.has(`${src}->${hop}`))
+                    continue;
+
+                const { waypoints, sweptIndices } =
+                    this._buildLogisticsWaypoints(
                         game,
                         src,
                         bestSink,
                         ownGraph.nextHop,
-                        "dropAll",
+                        canSweepStar,
+                        ownGraph.prev,
+                    );
+                if (!waypoints.length) continue;
+
+                if (
+                    this.cfg.deadStarShipRetrieval &&
+                    !srcHasIdleNow &&
+                    this.container.starDataService.isDeadStar(stars[src])
+                ) {
+                    // Dead stars cannot build carriers — dispatch a nearby carrier to collectAll
+                    // the stranded fleet and deliver it to `bestSink`.
+                    let bestHub = -1;
+                    let bestHubScore = Infinity;
+                    for (const h of ownStarIndices) {
+                        if (h === src || doomedStars.has(h)) continue;
+                        const etaToDead = ownGraph.ticks[h * S + src];
+                        if (!Number.isFinite(etaToDead) || etaToDead <= 0)
+                            continue;
+                        const hubHasIdle =
+                            (idleCarriersAt.get(h)?.length ?? 0) > 0;
+                        const hubAvail = this._availableShipsAt(
+                            stars[h],
+                            idleCarriersAt.get(h),
+                            lockedShips[h],
+                        );
+                        if (hubAvail < 1) continue;
+                        const minBuySurplus = Math.max(
+                            10,
+                            Math.floor(
+                                this.activeEmpireScale.myTotalShips *
+                                    this.cfg.deadStarBuyCarrierMinShare,
+                            ),
+                        );
+                        if (
+                            !hubHasIdle &&
+                            (this.cfg.deadStarBuyCarrierMinShare >= 1.0 ||
+                                surplus < minBuySurplus ||
+                                !this._canBuildCarrier(
+                                    game,
+                                    player,
+                                    stars[h],
+                                    ownCarrierCount,
+                                    logisticsCreditReserve,
+                                ))
+                        ) {
+                            continue;
+                        }
+                        // Prefer an existing idle carrier over buying a new carrier.
+                        const score = etaToDead + (hubHasIdle ? 0 : 100);
+                        if (score < bestHubScore) {
+                            bestHubScore = score;
+                            bestHub = h;
+                        }
+                    }
+                    if (bestHub >= 0) {
+                        const leg1 = this._buildPathWaypoints(
+                            game,
+                            bestHub,
+                            src,
+                            ownGraph.nextHop,
+                            "collectAll",
+                            false,
+                            0,
+                            ownGraph.prev,
+                        );
+                        const leg2 = this._buildPathWaypoints(
+                            game,
+                            src,
+                            bestSink,
+                            ownGraph.nextHop,
+                            "dropAll",
+                            false,
+                            0,
+                            ownGraph.prev,
+                        );
+                        const shuttleWps = [...leg1, ...leg2];
+                        if (
+                            leg1.length > 0 &&
+                            leg2.length > 0 &&
+                            shuttleWps.length <= 30
+                        ) {
+                            const res = await this._launchShips(
+                                game,
+                                player,
+                                bestHub,
+                                1,
+                                shuttleWps,
+                                idleCarriersAt,
+                                ownCarrierCount,
+                                logisticsCreditReserve,
+                            );
+                            if (res.launched) {
+                                ownCarrierCount = res.ownCarrierCount;
+                                demand[bestSink] = Math.max(
+                                    0,
+                                    demand[bestSink] - surplus,
+                                );
+                                busyLogisticsStars.add(src);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // S17: Before buying a brand-new $25 carrier on a carrier-less
+                // interior shipyard `src`, try pulling a nearby idle carrier
+                // (`eta <= idleCarrierPullMaxTicks`) to run the `src -> bestSink`
+                // shuttle instead.
+                if (
+                    s17Active &&
+                    !srcHasIdleNow &&
+                    !this.container.starDataService.isDeadStar(stars[src])
+                ) {
+                    let bestHub = -1;
+                    let bestHubScore = Infinity;
+                    for (const h of ownStarIndices) {
+                        if (h === src || doomedStars.has(h)) continue;
+                        if (!hasFullRangeIdleCarrier(h)) continue;
+                        const idleCount = idleCarriersAt.get(h)?.length ?? 0;
+                        if (activeIdleSources.has(h) && idleCount <= 1)
+                            continue;
+                        const etaToSrc = ownGraph.ticks[h * S + src];
+                        if (
+                            !Number.isFinite(etaToSrc) ||
+                            etaToSrc <= 0 ||
+                            etaToSrc > this.cfg.idleCarrierPullMaxTicks
+                        ) {
+                            continue;
+                        }
+                        const hubAvail = this._availableShipsAt(
+                            stars[h],
+                            idleCarriersAt.get(h),
+                            lockedShips[h],
+                        );
+                        if (hubAvail < 1) continue;
+                        const score =
+                            etaToSrc +
+                            (h === bestSink
+                                ? -2
+                                : !isFrontSink[h] &&
+                                    (stars[h].infrastructure?.industry ?? 0) ===
+                                        0
+                                  ? -1
+                                  : hostileBorder[h] && idleCount <= 1
+                                    ? 4
+                                    : 0);
+                        if (score < bestHubScore) {
+                            bestHubScore = score;
+                            bestHub = h;
+                        }
+                    }
+                    if (bestHub >= 0) {
+                        const srcReserve = Math.max(
+                            lockedShips[src],
+                            garrisonTarget[src],
+                        );
+                        const leg1 = this._buildPathWaypoints(
+                            game,
+                            bestHub,
+                            src,
+                            ownGraph.nextHop,
+                            srcReserve > 0 ? "collectAllBut" : "collectAll",
+                            false,
+                            0,
+                            ownGraph.prev,
+                        );
+                        if (leg1.length > 0 && srcReserve > 0) {
+                            leg1[leg1.length - 1].actionShips =
+                                Math.ceil(srcReserve);
+                        }
+                        let tailWps = waypoints;
+                        if (leg1.length + tailWps.length > 30) {
+                            // Drop return leg if needed to stay within Solaris's 30-waypoint cap.
+                            const outOnly = this._buildPathWaypoints(
+                                game,
+                                src,
+                                bestSink,
+                                ownGraph.nextHop,
+                                "dropAll",
+                                false,
+                                0,
+                                ownGraph.prev,
+                            );
+                            tailWps = outOnly;
+                        }
+                        const shuttleWps = [...leg1, ...tailWps];
+                        if (
+                            leg1.length > 0 &&
+                            tailWps.length > 0 &&
+                            shuttleWps.length <= 30
+                        ) {
+                            const res = await this._launchShips(
+                                game,
+                                player,
+                                bestHub,
+                                1,
+                                shuttleWps,
+                                idleCarriersAt,
+                                ownCarrierCount,
+                                Number.POSITIVE_INFINITY,
+                            );
+                            if (res.launched) {
+                                ownCarrierCount = res.ownCarrierCount;
+                                demand[bestSink] = Math.max(
+                                    0,
+                                    demand[bestSink] - surplus,
+                                );
+                                activeLogisticsRoutes.add(`${src}->${hop}`);
+                                activeLogisticsRoutes.add(`${hop}->${src}`);
+                                busyLogisticsStars.add(src);
+                                for (const m of sweptIndices) {
+                                    busyLogisticsStars.add(m);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                const res = await this._launchShips(
+                    game,
+                    player,
+                    src,
+                    surplus,
+                    waypoints,
+                    idleCarriersAt,
+                    ownCarrierCount,
+                    logisticsCreditReserve,
+                );
+                if (res.launched) {
+                    ownCarrierCount = res.ownCarrierCount;
+                    demand[bestSink] = Math.max(
+                        0,
+                        demand[bestSink] - res.shipsSent,
+                    );
+                    activeLogisticsRoutes.add(`${src}->${hop}`);
+                    activeLogisticsRoutes.add(`${hop}->${src}`);
+                    busyLogisticsStars.add(src);
+                    for (const m of sweptIndices) {
+                        busyLogisticsStars.add(m);
+                    }
+                    if (
+                        this.cfg.smugglerFerryMinShips > 0 &&
+                        res.carrier &&
+                        res.carrier.specialistId == null &&
+                        decision.autoCarrierSpecialist !== false &&
+                        res.shipsSent >= this.cfg.smugglerFerryMinShips &&
+                        ownGraph.ticks[src * S + bestSink] >=
+                            this.cfg.smugglerFerryMinEta &&
+                        this._canAffordCarrierSpecialist(
+                            game,
+                            player,
+                            SPEC_SMUGGLER,
+                        )
+                    ) {
+                        const reducedHsDist =
+                            this.container.distanceService.getHyperspaceDistance(
+                                game,
+                                Math.max(
+                                    1,
+                                    (player.research.hyperspace.level ?? 1) - 1,
+                                ),
+                            );
+                        let allHopsWithinReduced = true;
+                        for (const wp of waypoints) {
+                            const a = stars.findIndex(
+                                (s) => s._id.toString() === wp.source.toString(),
+                            );
+                            const b = stars.findIndex(
+                                (s) =>
+                                    s._id.toString() ===
+                                    wp.destination.toString(),
+                            );
+                            if (
+                                a < 0 ||
+                                b < 0 ||
+                                distMatrix[a * S + b] > reducedHsDist
+                            ) {
+                                allHopsWithinReduced = false;
+                                break;
+                            }
+                        }
+                        if (allHopsWithinReduced) {
+                            try {
+                                await this.container.specialistHireService.hireCarrierSpecialist(
+                                    game,
+                                    player,
+                                    res.carrier._id,
+                                    SPEC_SMUGGLER,
+                                    this.container.statisticsService,
+                                );
+                            } catch (e: any) {
+                                if (!(e instanceof ValidationError)) throw e;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // S17b: Proactively stage stranded idle carriers parked on quiet 0-industry
+        // interior stars, OR excess idle carriers (>= 2 stacked on any safe own star),
+        // onto nearby carrier-less shipyards or populated front stars so future defense,
+        // offense, claims, and logistics reuse them instead of buying new $25 carriers.
+        if (s17Active) {
+            const sds = this.container.starDataService;
+            for (const u of ownStarIndices) {
+                if (doomedStars.has(u)) continue;
+                const idleList = idleCarriersAt.get(u);
+                if (!idleList?.length || !hasFullRangeIdleCarrier(u)) continue;
+
+                const indU = stars[u].infrastructure?.industry ?? 0;
+                const surplusU = this._availableShipsAt(
+                    stars[u],
+                    idleList,
+                    Math.max(lockedShips[u], garrisonTarget[u]),
+                );
+                const isQuietInterior = !isFrontSink[u] && !hostileBorder[u];
+                const isStrandedZeroInd =
+                    isQuietInterior && indU === 0 && surplusU < 4;
+                const isExcessStack = idleList.length >= 2;
+                if (!isStrandedZeroInd && !isExcessStack) continue;
+
+                // Do not pull the sole carrier off a frontier expansion leaf while
+                // reachable unclaimed non-dead stars are still adjacent to `u`.
+                if (isStrandedZeroInd && idleList.length === 1) {
+                    let hasAdjUnclaimed = false;
+                    for (let t = 0; t < S; t++) {
+                        if (
+                            !stars[t].ownedByPlayerId &&
+                            !sds.isDeadStar(stars[t]) &&
+                            (distMatrix[u * S + t] <= hsDist ||
+                                sds.isStarPairWormHole(stars[u], stars[t]))
+                        ) {
+                            hasAdjUnclaimed = true;
+                            break;
+                        }
+                    }
+                    if (hasAdjUnclaimed) continue;
+                }
+
+                // Release excess carriers (down to 1 left on `u`), or the 1 stranded carrier.
+                const maxToSend = isExcessStack
+                    ? idleList.length - 1
+                    : 1;
+                for (let sentIdx = 0; sentIdx < maxToSend; sentIdx++) {
+                    if (!hasFullRangeIdleCarrier(u)) break;
+                    const availU = this._availableShipsAt(
+                        stars[u],
+                        idleCarriersAt.get(u),
+                        lockedShips[u],
+                    );
+                    if (availU < 1) break;
+
+                    let bestDst = -1;
+                    let bestScore = 0;
+                    for (const dst of ownStarIndices) {
+                        if (dst === u || doomedStars.has(dst)) continue;
+                        if (busyLogisticsStars.has(dst)) continue;
+                        if ((idleCarriersAt.get(dst)?.length ?? 0) > 0)
+                            continue;
+                        const indD = stars[dst].infrastructure?.industry ?? 0;
+                        const shipsD = Math.floor(
+                            stars[dst].shipsActual ?? stars[dst].ships ?? 0,
+                        );
+                        const needsCarrier =
+                            indD >= 2 ||
+                            (indD >= 1 && shipsD >= 4) ||
+                            (isFrontSink[dst] === 1 && shipsD >= 6);
+                        if (!needsCarrier) continue;
+                        const eta = ownGraph.ticks[u * S + dst];
+                        if (
+                            !Number.isFinite(eta) ||
+                            eta <= 0 ||
+                            eta > this.cfg.idleCarrierPullMaxTicks
+                        ) {
+                            continue;
+                        }
+                        const score =
+                            (indD * 10 +
+                                (isFrontSink[dst] ? 14 : 0) +
+                                Math.min(25, shipsD * 0.5)) /
+                            (eta * eta);
+                        if (score > bestScore) {
+                            bestScore = score;
+                            bestDst = dst;
+                        }
+                    }
+                    if (bestDst < 0) break;
+
+                    const stageWps = this._buildPathWaypoints(
+                        game,
+                        u,
+                        bestDst,
+                        ownGraph.nextHop,
+                        "nothing",
                         false,
                         0,
                         ownGraph.prev,
                     );
-                    const shuttleWps = [...leg1, ...leg2];
-                    if (
-                        leg1.length > 0 &&
-                        leg2.length > 0 &&
-                        shuttleWps.length <= 30
-                    ) {
-                        const res = await this._launchShips(
-                            game,
-                            player,
-                            bestHub,
-                            1,
-                            shuttleWps,
-                            idleCarriersAt,
-                            ownCarrierCount,
-                            logisticsCreditReserve,
-                        );
-                        if (res.launched) {
-                            ownCarrierCount = res.ownCarrierCount;
-                            demand[bestSink] = Math.max(
-                                0,
-                                demand[bestSink] - surplus,
-                            );
-                            busyLogisticsStars.add(src);
-                        }
-                    }
-                }
-                continue;
-            }
+                    if (!stageWps.length || stageWps.length > 30) break;
 
-            const res = await this._launchShips(
-                game,
-                player,
-                src,
-                surplus,
-                waypoints,
-                idleCarriersAt,
-                ownCarrierCount,
-                logisticsCreditReserve,
-            );
-            if (res.launched) {
-                ownCarrierCount = res.ownCarrierCount;
-                demand[bestSink] = Math.max(
-                    0,
-                    demand[bestSink] - res.shipsSent,
-                );
-                activeLogisticsRoutes.add(`${src}->${hop}`);
-                activeLogisticsRoutes.add(`${hop}->${src}`);
-                busyLogisticsStars.add(src);
-                for (const m of sweptIndices) {
-                    busyLogisticsStars.add(m);
-                }
-                if (
-                    this.cfg.smugglerFerryMinShips > 0 &&
-                    res.carrier &&
-                    res.carrier.specialistId == null &&
-                    decision.autoCarrierSpecialist !== false &&
-                    res.shipsSent >= this.cfg.smugglerFerryMinShips &&
-                    ownGraph.ticks[src * S + bestSink] >=
-                        this.cfg.smugglerFerryMinEta &&
-                    this._canAffordCarrierSpecialist(
+                    const res = await this._launchShips(
                         game,
                         player,
-                        SPEC_SMUGGLER,
-                    )
-                ) {
-                    const reducedHsDist =
-                        this.container.distanceService.getHyperspaceDistance(
-                            game,
-                            Math.max(
-                                1,
-                                (player.research.hyperspace.level ?? 1) - 1,
-                            ),
-                        );
-                    let allHopsWithinReduced = true;
-                    for (const wp of waypoints) {
-                        const a = stars.findIndex(
-                            (s) => s._id.toString() === wp.source.toString(),
-                        );
-                        const b = stars.findIndex(
-                            (s) =>
-                                s._id.toString() === wp.destination.toString(),
-                        );
-                        if (
-                            a < 0 ||
-                            b < 0 ||
-                            distMatrix[a * S + b] > reducedHsDist
-                        ) {
-                            allHopsWithinReduced = false;
-                            break;
-                        }
-                    }
-                    if (allHopsWithinReduced) {
-                        try {
-                            await this.container.specialistHireService.hireCarrierSpecialist(
-                                game,
-                                player,
-                                res.carrier._id,
-                                SPEC_SMUGGLER,
-                                this.container.statisticsService,
-                            );
-                        } catch (e: any) {
-                            if (!(e instanceof ValidationError)) throw e;
-                        }
-                    }
+                        u,
+                        1,
+                        stageWps,
+                        idleCarriersAt,
+                        ownCarrierCount,
+                        Number.POSITIVE_INFINITY,
+                    );
+                    if (!res.launched) break;
+                    ownCarrierCount = res.ownCarrierCount;
+                    busyLogisticsStars.add(bestDst);
                 }
             }
         }

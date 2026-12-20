@@ -104,6 +104,9 @@ SEARCH_SPACE: dict[str, tuple[str, float, float, float]] = {
     "deferForkClaimCarriers": ("bool", 0, 1, 1),
     "ecoDeficitCatchup": ("bool", 0, 1, 1),
     "ecoDeficitMaxShiftFrac": ("float", 0.0, 1.0, 0.75),
+    "abortDoomedReinforcements": ("bool", 0, 1, 1),
+    "reuseIdleCarriers": ("bool", 0, 1, 1),
+    "idleCarrierPullMaxTicks": ("int", 0, 24, 12),
 }
 
 # Non-redundant tactical strategy parameters searched by `--tactical-only` (and
@@ -117,6 +120,7 @@ TACTICAL_WRAPPER_BOOLS: tuple[str, ...] = (
     "offenseReinforcementAware",
     "contestedClaimHedge",
     "ecoDeficitCatchup",
+    "reuseIdleCarriers",
 )
 
 TACTICAL_SEARCH_KEYS: tuple[str, ...] = (
@@ -142,6 +146,8 @@ TACTICAL_SEARCH_KEYS: tuple[str, ...] = (
     "deadStarBuyCarrierMinShare",
     "deferForkClaimCarriers",
     "ecoDeficitMaxShiftFrac",
+    "abortDoomedReinforcements",
+    "idleCarrierPullMaxTicks",
 )
 
 
