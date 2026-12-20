@@ -5240,6 +5240,696 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
             };
         },
     },
+    {
+        id: "s16-abort-multihop-reinforcement-to-doomed-star",
+        title: "S16: Abort multi-hop reinforcement before doomed leg",
+        category: "abandonment-bleed",
+        description:
+            "S16: In-transit multi-hop reinforcement (Rear -> Relay -> DoomedFront) truncates its Relay -> DoomedFront leg before Relay arrival when DoomedFront is visibly doomed by an overwhelming enemy wave.",
+        setup: (speed) => ({
+            seed: 1601,
+            tick: 25,
+            players: {
+                0: { credits: 100, weapons: 2, hyperspace: 1, scanning: 3 },
+                1: { credits: 0, weapons: 2, hyperspace: 1, scanning: 3 },
+            },
+            stars: [
+                {
+                    key: "Rear",
+                    owner: 0,
+                    x: 0,
+                    y: 0,
+                    ships: 10,
+                    homeStar: true,
+                    infrastructure: { economy: 2, industry: 0, science: 0 },
+                },
+                {
+                    key: "Relay",
+                    owner: 0,
+                    x: speed * 6,
+                    y: 0,
+                    ships: 5,
+                    infrastructure: { economy: 1, industry: 0, science: 0 },
+                },
+                {
+                    key: "DoomedFront",
+                    owner: 0,
+                    x: speed * 12,
+                    y: 0,
+                    ships: 2,
+                    infrastructure: { economy: 1, industry: 0, science: 0 },
+                },
+                {
+                    key: "EnemyBase",
+                    owner: 1,
+                    x: speed * 16,
+                    y: 0,
+                    ships: 20,
+                    homeStar: true,
+                    infrastructure: { economy: 2, industry: 0, science: 0 },
+                },
+            ],
+            carriers: [
+                {
+                    key: "Reinforce",
+                    owner: 0,
+                    ships: 40,
+                    // 1 tick away from Relay; leg 2 Relay -> DoomedFront takes 6 ticks.
+                    x: speed * 5,
+                    y: 0,
+                    waypoints: [
+                        {
+                            source: "Rear",
+                            destination: "Relay",
+                            action: "nothing",
+                        },
+                        {
+                            source: "Relay",
+                            destination: "DoomedFront",
+                            action: "dropAll",
+                        },
+                    ],
+                },
+                {
+                    key: "EnemyDoom",
+                    owner: 1,
+                    ships: 120,
+                    // 2 ticks away from DoomedFront: falls right after Reinforce lands on Relay.
+                    x: speed * 14,
+                    y: 0,
+                    waypoints: [
+                        {
+                            source: "EnemyBase",
+                            destination: "DoomedFront",
+                            action: "dropAll",
+                        },
+                    ],
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 10,
+            p0Decision: (game) => ({
+                attackDesire: new Array(game.galaxy.stars.length).fill(0),
+                budgetSplit: [0, 0, 0, 0, 1],
+                garrisonTarget: new Array(game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            }),
+        }),
+        verifyBaseline: async (build) => {
+            // Legacy (abortDoomedReinforcements: false): DoomedFront is still P0-owned on
+            // ticks 0 & 1, so Reinforce departs Relay -> DoomedFront on tick 2 and splats
+            // all 40 ships into P1's 118-ship garrison on tick 8.
+            const b = await build();
+            const execLegacy = new TacticalExecutor(b.env.engine.container);
+            execLegacy.setConfig({ abortDoomedReinforcements: false });
+            for (let t = 0; t < 10; t++) {
+                await execLegacy.executeTick(b.game, b.p0, {
+                    attackDesire: new Array(b.game.galaxy.stars.length).fill(0),
+                    budgetSplit: [0, 0, 0, 0, 1],
+                    garrisonTarget: new Array(b.game.galaxy.stars.length).fill(
+                        0,
+                    ),
+                    autoCarrierSpecialist: false,
+                });
+                await b.env.engine.tick(b.game, 1);
+            }
+            const reinAlive = b.game.galaxy.carriers.some(
+                (c) =>
+                    c.ownedByPlayerId?.toString() === b.p0._id.toString() &&
+                    c.name === "Reinforce",
+            );
+            const relayShips =
+                (b.star("Relay").ships ?? 0) +
+                b.game.galaxy.carriers
+                    .filter(
+                        (c) =>
+                            c.ownedByPlayerId?.toString() ===
+                                b.p0._id.toString() &&
+                            c.orbiting?.toString() ===
+                                b.star("Relay")._id.toString(),
+                    )
+                    .reduce((a, c) => a + (c.ships ?? 0), 0);
+            if (reinAlive || relayShips >= 35) {
+                throw new Error(
+                    `Baseline failed: expected legacy Reinforce to splat on DoomedFront (reinAlive=${reinAlive}, relayShips=${relayShips})`,
+                );
+            }
+        },
+        evaluate: (ctx) => {
+            const p0Id = ctx.p0._id.toString();
+            const rearId = ctx.star("Rear")._id.toString();
+            const relayId = ctx.star("Relay")._id.toString();
+            const safeShips =
+                (ctx.star("Rear").ships ?? 0) +
+                (ctx.star("Relay").ships ?? 0) +
+                ctx.game.galaxy.carriers
+                    .filter(
+                        (c) =>
+                            c.ownedByPlayerId?.toString() === p0Id &&
+                            (c.orbiting?.toString() === rearId ||
+                                c.orbiting?.toString() === relayId ||
+                                c.waypoints?.[0]?.destination?.toString() ===
+                                    rearId ||
+                                c.waypoints?.[0]?.destination?.toString() ===
+                                    relayId),
+                    )
+                    .reduce((a, c) => a + (c.ships ?? 0), 0);
+            const reinAlive = ctx.game.galaxy.carriers.some(
+                (c) =>
+                    c.ownedByPlayerId?.toString() === p0Id &&
+                    c.name === "Reinforce",
+            );
+            const passed =
+                reinAlive &&
+                owns(ctx.star("Relay"), ctx.p0) &&
+                safeShips >= 50;
+            return {
+                passed,
+                summary: passed
+                    ? `Aborted Relay -> DoomedFront leg: reinAlive=${reinAlive}, safeShips=${safeShips}`
+                    : `Failed: reinAlive=${reinAlive}, relayOwned=${owns(ctx.star("Relay"), ctx.p0)}, safeShips=${safeShips}`,
+                details: { reinAlive, safeShips },
+            };
+        },
+    },
+    {
+        id: "s16-bounce-early-reinforcement-before-fatal-wave",
+        title: "S16: Bounce early inbound reinforcement out before fatal wave",
+        category: "abandonment-bleed",
+        description:
+            "S16: In-transit reinforcement already locked on its final leg into a doomed star (ETA 1 < fatal wave ETA 2) switches from dropAll to collectAll and bounces out to SafeHub before enemy impact.",
+        setup: (speed) => ({
+            seed: 1602,
+            tick: 25,
+            players: {
+                0: { credits: 0, weapons: 2, hyperspace: 1, scanning: 3 },
+                1: { credits: 0, weapons: 2, hyperspace: 1, scanning: 3 },
+            },
+            stars: [
+                {
+                    key: "SafeHub",
+                    owner: 0,
+                    x: 0,
+                    y: 0,
+                    ships: 10,
+                    homeStar: true,
+                    infrastructure: { economy: 2, industry: 0, science: 0 },
+                },
+                {
+                    key: "DoomedFront",
+                    owner: 0,
+                    x: speed * 6,
+                    y: 0,
+                    ships: 6,
+                    infrastructure: { economy: 1, industry: 0, science: 0 },
+                },
+                {
+                    key: "EnemyBase",
+                    owner: 1,
+                    x: speed * 12,
+                    y: 0,
+                    ships: 20,
+                    homeStar: true,
+                    infrastructure: { economy: 2, industry: 0, science: 0 },
+                },
+            ],
+            carriers: [
+                {
+                    key: "EarlyReinf",
+                    owner: 0,
+                    ships: 35,
+                    // Already locked on final leg SafeHub -> DoomedFront (ETA 1) with dropAll + return.
+                    x: speed * 5,
+                    y: 0,
+                    waypoints: [
+                        {
+                            source: "SafeHub",
+                            destination: "DoomedFront",
+                            action: "dropAll",
+                        },
+                        {
+                            source: "DoomedFront",
+                            destination: "SafeHub",
+                            action: "nothing",
+                        },
+                    ],
+                },
+                {
+                    key: "EnemyDoom",
+                    owner: 1,
+                    ships: 120,
+                    // Lands on DoomedFront on tick 2 (1 tick after EarlyReinf touches DoomedFront).
+                    x: speed * 8,
+                    y: 0,
+                    waypoints: [
+                        {
+                            source: "EnemyBase",
+                            destination: "DoomedFront",
+                            action: "dropAll",
+                        },
+                    ],
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 8,
+            p0Decision: (game) => ({
+                attackDesire: new Array(game.galaxy.stars.length).fill(0),
+                budgetSplit: [0, 0, 0, 0, 1],
+                garrisonTarget: new Array(game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            }),
+        }),
+        verifyBaseline: async (build) => {
+            // Legacy: EarlyReinf executes dropAll on tick 1, dumping 34 ships onto DoomedFront
+            // and returning with 1 ship; EnemyDoom wipes all 40 ships on tick 2.
+            const b = await build();
+            const execLegacy = new TacticalExecutor(b.env.engine.container);
+            execLegacy.setConfig({ abortDoomedReinforcements: false });
+            for (let t = 0; t < 8; t++) {
+                await execLegacy.executeTick(b.game, b.p0, {
+                    attackDesire: new Array(b.game.galaxy.stars.length).fill(0),
+                    budgetSplit: [0, 0, 0, 0, 1],
+                    garrisonTarget: new Array(b.game.galaxy.stars.length).fill(
+                        0,
+                    ),
+                    autoCarrierSpecialist: false,
+                });
+                await b.env.engine.tick(b.game, 1);
+            }
+            const p0Id = b.p0._id.toString();
+            const safeShips =
+                (b.star("SafeHub").ships ?? 0) +
+                b.game.galaxy.carriers
+                    .filter((c) => c.ownedByPlayerId?.toString() === p0Id)
+                    .reduce((a, c) => a + (c.ships ?? 0), 0);
+            if (safeShips >= 20) {
+                throw new Error(
+                    `Baseline failed: expected legacy dropAll to lose EarlyReinf's 34 ships (safeShips=${safeShips})`,
+                );
+            }
+        },
+        evaluate: (ctx) => {
+            const p0Id = ctx.p0._id.toString();
+            const safeId = ctx.star("SafeHub")._id.toString();
+            const safeShips =
+                (ctx.star("SafeHub").ships ?? 0) +
+                ctx.game.galaxy.carriers
+                    .filter(
+                        (c) =>
+                            c.ownedByPlayerId?.toString() === p0Id &&
+                            (c.orbiting?.toString() === safeId ||
+                                c.waypoints?.[0]?.destination?.toString() ===
+                                    safeId),
+                    )
+                    .reduce((a, c) => a + (c.ships ?? 0), 0);
+            // SafeHub(10) + EarlyReinf(35) + DoomedFront collected(6) = 51 (or 45 under standAndBleed)
+            const passed = owns(ctx.star("SafeHub"), ctx.p0) && safeShips >= 45;
+            return {
+                passed,
+                summary: passed
+                    ? `Bounced EarlyReinf out before fatal wave: safeShips=${safeShips}`
+                    : `Failed: safeShips=${safeShips}`,
+                details: { safeShips },
+            };
+        },
+    },
+    {
+        id: "s16-withhold-wave1-helper-when-wave2-dooms-star",
+        title: "S16: Withhold Wave-1 helper when Wave 2 dooms star",
+        category: "abandonment-bleed",
+        description:
+            "S16: When FrontStar faces a small Wave 1 (ETA 5) followed by an overwhelming Wave 2 (ETA 7), Admiral withholds HelperStar's Wave-1 reinforcement instead of sacrificing it before Wave 2.",
+        setup: (speed) => ({
+            seed: 1603,
+            tick: 25,
+            players: {
+                0: { credits: 0, weapons: 2, hyperspace: 1, scanning: 4 },
+                1: { credits: 0, weapons: 2, hyperspace: 1, scanning: 4 },
+            },
+            stars: [
+                {
+                    key: "HelperStar",
+                    owner: 0,
+                    x: 0,
+                    y: 0,
+                    ships: 20,
+                    homeStar: true,
+                    infrastructure: { economy: 2, industry: 0, science: 0 },
+                },
+                {
+                    key: "FrontStar",
+                    owner: 0,
+                    x: speed * 5,
+                    y: 0,
+                    ships: 2,
+                    infrastructure: { economy: 1, industry: 0, science: 0 },
+                },
+                {
+                    key: "EnemyBase",
+                    owner: 1,
+                    x: speed * 12,
+                    y: 0,
+                    ships: 10,
+                    homeStar: true,
+                    infrastructure: { economy: 2, industry: 0, science: 0 },
+                },
+            ],
+            carriers: [
+                {
+                    key: "HelperCar",
+                    owner: 0,
+                    ships: 1,
+                    orbiting: "HelperStar",
+                },
+                {
+                    key: "Wave1",
+                    owner: 1,
+                    ships: 10,
+                    // ETA 5 to FrontStar — exact trigger window for HelperStar (eta 5).
+                    x: speed * 10,
+                    y: 0,
+                    waypoints: [
+                        {
+                            source: "EnemyBase",
+                            destination: "FrontStar",
+                            action: "dropAll",
+                        },
+                    ],
+                },
+                {
+                    key: "Wave2",
+                    owner: 1,
+                    ships: 100,
+                    // ETA 7 to FrontStar — unwinnable!
+                    x: speed * 12,
+                    y: 0,
+                    waypoints: [
+                        {
+                            source: "EnemyBase",
+                            destination: "FrontStar",
+                            action: "dropAll",
+                        },
+                    ],
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 9,
+            p0Decision: (game) => ({
+                attackDesire: new Array(game.galaxy.stars.length).fill(0),
+                budgetSplit: [0, 0, 0, 0, 1],
+                garrisonTarget: new Array(game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            }),
+        }),
+        verifyBaseline: async (build) => {
+            // Legacy (abortDoomedReinforcements: false): Wave 1 is processed first and
+            // immediately launches HelperCar with ~12 ships before Wave 2 marks FrontStar doomed.
+            const b = await build();
+            const execLegacy = new TacticalExecutor(b.env.engine.container);
+            execLegacy.setConfig({
+                multiWaveDefense: true,
+                abortDoomedReinforcements: false,
+            });
+            await execLegacy.executeTick(b.game, b.p0, {
+                attackDesire: new Array(b.game.galaxy.stars.length).fill(0),
+                budgetSplit: [0, 0, 0, 0, 1],
+                garrisonTarget: new Array(b.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            });
+            const helperCar = b.game.galaxy.carriers.find(
+                (c) => c.name === "HelperCar",
+            );
+            if (!helperCar || !helperCar.waypoints?.length) {
+                throw new Error(
+                    `Baseline failed: expected legacy multiWaveDefense to launch HelperCar on Wave 1`,
+                );
+            }
+        },
+        evaluate: (ctx) => {
+            const p0Id = ctx.p0._id.toString();
+            const helperId = ctx.star("HelperStar")._id.toString();
+            const helperShips =
+                (ctx.star("HelperStar").ships ?? 0) +
+                ctx.game.galaxy.carriers
+                    .filter(
+                        (c) =>
+                            c.ownedByPlayerId?.toString() === p0Id &&
+                            c.orbiting?.toString() === helperId,
+                    )
+                    .reduce((a, c) => a + (c.ships ?? 0), 0);
+            const passed =
+                owns(ctx.star("HelperStar"), ctx.p0) && helperShips >= 20;
+            return {
+                passed,
+                summary: passed
+                    ? `Withheld Wave-1 helper from Wave-2 doomed star: helperShips=${helperShips}`
+                    : `Failed: helperShips=${helperShips}`,
+                details: { helperShips },
+            };
+        },
+    },
+    {
+        id: "s17-reuse-idle-carrier-in-logistics",
+        title: "S17: Pull nearby idle carrier for logistics instead of buying",
+        category: "logistics-holdability",
+        description:
+            "S17: Carrier-less interior Shipyard with 25 surplus ships pulls a nearby idle carrier from IdleLeaf to shuttle ships to FrontHub instead of buying a new $25 carrier.",
+        setup: (speed) => ({
+            seed: 1701,
+            tick: 25,
+            players: {
+                0: { credits: 200, weapons: 2, hyperspace: 1, scanning: 3 },
+                1: { credits: 0, weapons: 2, hyperspace: 1, scanning: 3 },
+            },
+            stars: [
+                {
+                    key: "IdleLeaf",
+                    owner: 0,
+                    x: 0,
+                    y: 0,
+                    ships: 0,
+                    infrastructure: { economy: 1, industry: 0, science: 0 },
+                },
+                {
+                    key: "Shipyard",
+                    owner: 0,
+                    x: speed * 4,
+                    y: 0,
+                    ships: 25,
+                    homeStar: true,
+                    infrastructure: { economy: 2, industry: 2, science: 0 },
+                },
+                {
+                    key: "FrontHub",
+                    owner: 0,
+                    x: speed * 8,
+                    y: 0,
+                    ships: 5,
+                    infrastructure: { economy: 1, industry: 0, science: 0 },
+                },
+                {
+                    key: "EnemyFront",
+                    owner: 1,
+                    x: speed * 14,
+                    y: 0,
+                    ships: 30,
+                    homeStar: true,
+                    infrastructure: { economy: 2, industry: 2, science: 0 },
+                },
+            ],
+            carriers: [
+                {
+                    key: "IdleCar",
+                    owner: 0,
+                    ships: 1,
+                    orbiting: "IdleLeaf",
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 10,
+            p0Decision: (game) => ({
+                attackDesire: new Array(game.galaxy.stars.length).fill(0),
+                budgetSplit: [0, 0, 0, 0, 1],
+                garrisonTarget: new Array(game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            }),
+        }),
+        verifyBaseline: async (build) => {
+            // Legacy (reuseIdleCarriers: false): Shipyard buys a brand-new $25 carrier
+            // on tick 0 while IdleCar sits parked on IdleLeaf.
+            const b = await build();
+            const execLegacy = new TacticalExecutor(b.env.engine.container);
+            execLegacy.setConfig({
+                reuseIdleCarriers: false,
+                idleCarrierPullMaxTicks: 0,
+            });
+            await execLegacy.executeTick(b.game, b.p0, {
+                attackDesire: new Array(b.game.galaxy.stars.length).fill(0),
+                budgetSplit: [0, 0, 0, 0, 1],
+                garrisonTarget: new Array(b.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            });
+            const p0Cars = b.game.galaxy.carriers.filter(
+                (c) => c.ownedByPlayerId?.toString() === b.p0._id.toString(),
+            ).length;
+            if (p0Cars < 2 || (b.p0.credits ?? 0) > 175) {
+                throw new Error(
+                    `Baseline failed: expected legacy logistics to buy a 2nd carrier (p0Cars=${p0Cars}, credits=${b.p0.credits})`,
+                );
+            }
+        },
+        evaluate: (ctx) => {
+            const p0Id = ctx.p0._id.toString();
+            const frontId = ctx.star("FrontHub")._id.toString();
+            const frontShips =
+                (ctx.star("FrontHub").ships ?? 0) +
+                ctx.game.galaxy.carriers
+                    .filter(
+                        (c) =>
+                            c.ownedByPlayerId?.toString() === p0Id &&
+                            c.orbiting?.toString() === frontId,
+                    )
+                    .reduce((a, c) => a + (c.ships ?? 0), 0);
+            const puzzleCarriers = ctx.p0PuzzleCarrierIds.size;
+            const passed =
+                puzzleCarriers === 1 &&
+                (ctx.clutterCount > 0 || (ctx.p0.credits ?? 0) === 200) &&
+                frontShips >= 25;
+            return {
+                passed,
+                summary: passed
+                    ? `Reused IdleCar without buying: puzzleCarriers=${puzzleCarriers}, credits=${ctx.p0.credits}, frontShips=${frontShips}`
+                    : `Failed: puzzleCarriers=${puzzleCarriers}, credits=${ctx.p0.credits}, frontShips=${frontShips}`,
+                details: {
+                    puzzleCarriers,
+                    credits: ctx.p0.credits,
+                    frontShips,
+                },
+            };
+        },
+    },
+    {
+        id: "s17-stage-stranded-idle-carrier-to-shipyard",
+        title: "S17: Stage stranded idle carrier onto carrier-less shipyard",
+        category: "logistics-holdability",
+        description:
+            "S17: Idle carrier stranded on a quiet 0-industry interior leaf proactively stages onto a nearby carrier-less shipyard (ignoring empty 0-industry stars) without buying any carrier.",
+        setup: (speed) => ({
+            seed: 1702,
+            tick: 25,
+            players: {
+                0: { credits: 200, weapons: 2, hyperspace: 1, scanning: 3 },
+                1: { credits: 0, weapons: 2, hyperspace: 1, scanning: 3 },
+            },
+            stars: [
+                {
+                    key: "IdleLeaf",
+                    owner: 0,
+                    x: 0,
+                    y: 0,
+                    ships: 0,
+                    infrastructure: { economy: 1, industry: 0, science: 0 },
+                },
+                {
+                    key: "EmptyZero",
+                    owner: 0,
+                    x: speed * 2,
+                    y: speed * 2,
+                    ships: 0,
+                    infrastructure: { economy: 0, industry: 0, science: 0 },
+                },
+                {
+                    key: "CoreShipyard",
+                    owner: 0,
+                    x: speed * 4,
+                    y: 0,
+                    ships: 6,
+                    homeStar: true,
+                    infrastructure: { economy: 2, industry: 4, science: 0 },
+                },
+                {
+                    key: "FarEnemy",
+                    owner: 1,
+                    x: speed * 40,
+                    y: 0,
+                    ships: 20,
+                    homeStar: true,
+                    infrastructure: { economy: 2, industry: 1, science: 0 },
+                },
+            ],
+            carriers: [
+                {
+                    key: "IdleCar",
+                    owner: 0,
+                    ships: 1,
+                    orbiting: "IdleLeaf",
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 6,
+            p0Decision: (game) => ({
+                attackDesire: new Array(game.galaxy.stars.length).fill(0),
+                budgetSplit: [0, 0, 0, 0, 1],
+                garrisonTarget: new Array(game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            }),
+        }),
+        verifyBaseline: async (build) => {
+            // Legacy (reuseIdleCarriers: false): IdleCar stays stranded on IdleLeaf forever.
+            const b = await build();
+            const execLegacy = new TacticalExecutor(b.env.engine.container);
+            execLegacy.setConfig({
+                reuseIdleCarriers: false,
+                idleCarrierPullMaxTicks: 0,
+            });
+            for (let t = 0; t < 6; t++) {
+                await execLegacy.executeTick(b.game, b.p0, {
+                    attackDesire: new Array(b.game.galaxy.stars.length).fill(0),
+                    budgetSplit: [0, 0, 0, 0, 1],
+                    garrisonTarget: new Array(b.game.galaxy.stars.length).fill(
+                        0,
+                    ),
+                    autoCarrierSpecialist: false,
+                });
+                await b.env.engine.tick(b.game, 1);
+            }
+            const car = b.game.galaxy.carriers.find(
+                (c) => c.name === "IdleCar",
+            );
+            if (
+                !car ||
+                car.orbiting?.toString() !== b.star("IdleLeaf")._id.toString()
+            ) {
+                throw new Error(
+                    `Baseline failed: expected IdleCar to remain stranded on IdleLeaf under legacy config`,
+                );
+            }
+        },
+        evaluate: (ctx) => {
+            const car = ctx.game.galaxy.carriers.find(
+                (c) => c.name === "IdleCar",
+            );
+            const atShipyard =
+                car != null &&
+                car.orbiting?.toString() ===
+                    ctx.star("CoreShipyard")._id.toString();
+            const passed =
+                atShipyard &&
+                ctx.p0PuzzleCarrierIds.size === 1 &&
+                (ctx.clutterCount > 0 || (ctx.p0.credits ?? 0) === 200);
+            return {
+                passed,
+                summary: passed
+                    ? `Staged IdleCar to CoreShipyard (0 carriers bought, credits=${ctx.p0.credits})`
+                    : `Failed: atShipyard=${atShipyard}, orbiting=${car?.orbiting}, puzzleCarriers=${ctx.p0PuzzleCarrierIds.size}`,
+                details: {
+                    atShipyard,
+                    puzzleCarriers: ctx.p0PuzzleCarrierIds.size,
+                    credits: ctx.p0.credits,
+                },
+            };
+        },
+    },
 ];
 
 // Standalone CLI scorecard runner
