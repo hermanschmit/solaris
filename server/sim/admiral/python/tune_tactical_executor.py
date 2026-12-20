@@ -102,6 +102,8 @@ SEARCH_SPACE: dict[str, tuple[str, float, float, float]] = {
     "emergencyIndustryDefense": ("bool", 0, 1, 1),
     "emergencyIndustryMaxCostRatio": ("float", 0.0, 2.0, 1.0),
     "deferForkClaimCarriers": ("bool", 0, 1, 1),
+    "ecoDeficitCatchup": ("bool", 0, 1, 1),
+    "ecoDeficitMaxShiftFrac": ("float", 0.0, 1.0, 0.75),
     "abortDoomedReinforcements": ("bool", 0, 1, 1),
     "reuseIdleCarriers": ("bool", 0, 1, 1),
     "idleCarrierPullMaxTicks": ("int", 0, 24, 12),
@@ -117,6 +119,7 @@ TACTICAL_WRAPPER_BOOLS: tuple[str, ...] = (
     "emergencyIndustryDefense",
     "offenseReinforcementAware",
     "contestedClaimHedge",
+    "ecoDeficitCatchup",
     "reuseIdleCarriers",
 )
 
@@ -142,6 +145,7 @@ TACTICAL_SEARCH_KEYS: tuple[str, ...] = (
     "deadStarShipRetrieval",
     "deadStarBuyCarrierMinShare",
     "deferForkClaimCarriers",
+    "ecoDeficitMaxShiftFrac",
     "abortDoomedReinforcements",
     "idleCarrierPullMaxTicks",
 )

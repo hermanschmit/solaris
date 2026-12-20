@@ -77,7 +77,8 @@ async function main() {
                 "  --executor-config <path|json> TacticalExecutorConfig JSON file (hot-reloaded per tick) or inline JSON",
                 "  --debug-trace <path>        Append per-cycle JSONL belief + offense debug trace (for renderBeliefMap.ts)",
                 "  --state <path>              SQLite (.db) or JSON (.json) persistence file",
-                "  --cash-reserve <n>          Protected credit reserve for manual GUI trades (default: 100)",
+                "  --cash-reserve <n>          Cycle-anchored credit reserve for manual GUI trades (refilled on Tick 1; default: 100)",
+                "  --cash-floor <n>            Optional hard credit floor kept even across Tick 19 Economy (default: 0)",
                 "  --specialist-reserve <n>    Protected specialist tokens for human/battle-swing use (default: 0)",
                 "  --neutral-border <m>        defend | open (default: defend)",
                 "  --attack <list>             Comma-separated covert targets (e.g. 'Alias' or '(Alias, 120)')",
@@ -126,6 +127,7 @@ async function main() {
         mode,
         autoReady: Boolean(args["auto-ready"]),
         cashReserveCredits: Number(args["cash-reserve"] ?? 100),
+        cashFloorCredits: Number(args["cash-floor"] ?? 0),
         specialistReserveTokens: Number(args["specialist-reserve"] ?? 0),
         allowEmergencySpecialistDip:
             args["no-emergency-specialist-dip"] !== true,

@@ -209,6 +209,10 @@ export interface TacticalExecutorConfig {
     emergencyIndustryMaxCostRatio: number;
     // S14: Defer fork claim-carrier purchases to the fork star's capture tick (piggyback seed ships on trunk carrier)
     deferForkClaimCarriers: boolean;
+    // S15: Carry unpaid Tick-19 Economy shortfall into next cycle's Tick-1 E/I/S split
+    ecoDeficitCatchup: boolean;
+    // S15 max fraction of next cycle's Tick-1 (Sci+Ind+WG) budget shifted into Economy catch-up (0.0 disables)
+    ecoDeficitMaxShiftFrac: number;
     // S16: Abort/bounce inbound reinforcements & ferries heading into doomed stars and avoid launching Wave-1 helpers when a later visible wave dooms the star
     abortDoomedReinforcements: boolean;
     // S17: Reuse nearby idle carriers in logistics and proactively stage stranded zero-industry idle carriers onto shipyards/fronts instead of buying new $25 carriers
@@ -300,6 +304,8 @@ export const DEFAULT_TACTICAL_EXECUTOR_CONFIG: TacticalExecutorConfig = {
     emergencyIndustryDefense: true,
     emergencyIndustryMaxCostRatio: 1.0,
     deferForkClaimCarriers: true,
+    ecoDeficitCatchup: true,
+    ecoDeficitMaxShiftFrac: 0.75,
     abortDoomedReinforcements: true,
     reuseIdleCarriers: true,
     idleCarrierPullMaxTicks: 12,
@@ -334,6 +340,8 @@ export const ALL_TACTICAL_SCENARIOS_ON: Partial<TacticalExecutorConfig> = {
     emergencyIndustryDefense: true,
     emergencyIndustryMaxCostRatio: 1.0,
     deferForkClaimCarriers: true,
+    ecoDeficitCatchup: true,
+    ecoDeficitMaxShiftFrac: 0.75,
     abortDoomedReinforcements: true,
     reuseIdleCarriers: true,
     idleCarrierPullMaxTicks: 12,
@@ -368,6 +376,8 @@ export const LEGACY_TACTICAL_SCENARIOS_OFF: Partial<TacticalExecutorConfig> = {
     emergencyIndustryDefense: false,
     emergencyIndustryMaxCostRatio: 0.0,
     deferForkClaimCarriers: false,
+    ecoDeficitCatchup: false,
+    ecoDeficitMaxShiftFrac: 0.0,
     abortDoomedReinforcements: false,
     reuseIdleCarriers: false,
     idleCarrierPullMaxTicks: 0,
@@ -435,6 +445,10 @@ export interface TacticalExecutionOptions {
     cycleEcoHoldCredits?: number;
     /** Fired after cycle credit evaluation with the updated `cycleEcoHold` to persist across ticks. */
     onCycleEcoHoldChange?: (credits: number) => void;
+    /** Persisted unpaid Economy shortfall carried from the previous cycle's Tick-19 spend. */
+    cycleEcoDeficitCredits?: number;
+    /** Fired when the cross-cycle Economy deficit is updated on Tick 1 or Tick 19. */
+    onCycleEcoDeficitChange?: (credits: number) => void;
     onAlert?: (alert: TacticalAlertEvent) => void;
     onOffenseTrace?: (entry: TacticalOffenseTraceEntry) => void;
 }
@@ -447,6 +461,9 @@ export class TacticalExecutor {
     // Policy-controlled credits held across the cycle for `isLastTick` Economy
     // compounding (replacing AIService's rigid `totalEconomy * 5` rule).
     private cycleEcoHold = new WeakMap<Player, number>();
+    // Unpaid Economy shortfall carried from a prior cycle's Tick-19 spend so the
+    // next cycle shifts part of its Tick-1 (Sci/Ind/WG) budget back into Economy.
+    private cycleEcoDeficit = new WeakMap<Player, number>();
     private activeOptions?: TacticalExecutionOptions;
     private defaultCfg: TacticalExecutorConfig =
         DEFAULT_TACTICAL_EXECUTOR_CONFIG;
@@ -2272,6 +2289,12 @@ export class TacticalExecutor {
                 this.cycleEcoHold.set(
                     player,
                     Math.max(0, Math.floor(options.cycleEcoHoldCredits)),
+                );
+            }
+            if (options?.cycleEcoDeficitCredits != null) {
+                this.cycleEcoDeficit.set(
+                    player,
+                    Math.max(0, Math.floor(options.cycleEcoDeficitCredits)),
                 );
             }
 
@@ -4735,18 +4758,66 @@ export class TacticalExecutor {
 
         if (isFirstTick) {
             const totalCredits = player.credits ?? 0;
-            this.cycleEcoHold.set(
-                player,
-                Math.floor(totalCredits * normSplit[2]),
-            );
+            const baseEcoHold = Math.floor(totalCredits * normSplit[2]);
+            let sciBudget = Math.floor(totalCredits * normSplit[0]);
+            let indBudget = Math.floor(totalCredits * normSplit[1]);
+            let wgBudget = Math.floor(totalCredits * normSplit[3]);
+            let plannedFirst = sciBudget + indBudget + wgBudget;
+
+            // S15: Economy deficit catch-up — if Tick-19 Economy fell short of its
+            // planned hold in the previous cycle (e.g., mid-cycle emergency spending
+            // or reserve overspend), shift up to `ecoDeficitMaxShiftFrac` of this
+            // cycle's Tick-1 (Sci+Ind+WG) budget back into `cycleEcoHold`.
+            let ecoHoldTarget = baseEcoHold;
+            if (
+                this.cfg.ecoDeficitCatchup &&
+                this.cfg.ecoDeficitMaxShiftFrac > 0
+            ) {
+                const priorDeficit = Math.max(
+                    0,
+                    Math.floor(this.cycleEcoDeficit.get(player) ?? 0),
+                );
+                if (priorDeficit > 0) {
+                    const shiftFrac = Math.min(
+                        1.0,
+                        Math.max(0, this.cfg.ecoDeficitMaxShiftFrac),
+                    );
+                    const maxShiftFromFirst = Math.floor(
+                        plannedFirst * shiftFrac,
+                    );
+                    const headroom = Math.max(0, totalCredits - baseEcoHold);
+                    const catchup = Math.min(
+                        priorDeficit,
+                        maxShiftFromFirst,
+                        headroom,
+                    );
+                    if (catchup > 0 && plannedFirst > 0) {
+                        const keepScale = Math.max(
+                            0,
+                            (plannedFirst - catchup) / plannedFirst,
+                        );
+                        sciBudget = Math.floor(sciBudget * keepScale);
+                        indBudget = Math.floor(indBudget * keepScale);
+                        wgBudget = Math.floor(wgBudget * keepScale);
+                        plannedFirst = sciBudget + indBudget + wgBudget;
+                        ecoHoldTarget = baseEcoHold + catchup;
+                    }
+                    const remainingDeficit = Math.max(
+                        0,
+                        priorDeficit - catchup,
+                    );
+                    this.cycleEcoDeficit.set(player, remainingDeficit);
+                    this.activeOptions?.onCycleEcoDeficitChange?.(
+                        remainingDeficit,
+                    );
+                }
+            }
+            this.cycleEcoHold.set(player, ecoHoldTarget);
+
             const maxFirstSpend = Math.max(0, totalCredits - claimReserve);
             const firstShare = normSplit[0] + normSplit[1] + normSplit[3];
             if (maxFirstSpend <= 0 || firstShare <= 0) return 0;
 
-            let sciBudget = Math.floor(totalCredits * normSplit[0]);
-            let indBudget = Math.floor(totalCredits * normSplit[1]);
-            let wgBudget = Math.floor(totalCredits * normSplit[3]);
-            const plannedFirst = sciBudget + indBudget + wgBudget;
             if (plannedFirst > maxFirstSpend && plannedFirst > 0) {
                 const scale = maxFirstSpend / plannedFirst;
                 sciBudget = Math.floor(sciBudget * scale);
@@ -4981,6 +5052,10 @@ export class TacticalExecutor {
             // Right before Tick 20's production payout (1 tick away!), compound
             // remaining credits into Economy on safe interior stars unless the
             // policy explicitly holds a large cross-cycle war chest (`normSplit[4] > 0.05`).
+            const plannedEcoHold = Math.max(
+                0,
+                Math.floor(this.cycleEcoHold.get(player) ?? 0),
+            );
             const saveFrac =
                 normSplit[4] <= 0.05
                     ? 0
@@ -5005,6 +5080,28 @@ export class TacticalExecutor {
                     return base * borderPenalty;
                 },
             );
+
+            // S15: Measure unpaid Economy shortfall relative to Tick-1's planned
+            // `cycleEcoHold` (ignoring unspent upgrade-cost rounding dust inside
+            // `ecoBudget`, which carries into next cycle's cash balance anyway).
+            if (
+                this.cfg.ecoDeficitCatchup &&
+                this.cfg.ecoDeficitMaxShiftFrac > 0 &&
+                plannedEcoHold > 0
+            ) {
+                const shortfall = Math.max(0, plannedEcoHold - ecoBudget);
+                const carried = Math.max(
+                    0,
+                    Math.floor(this.cycleEcoDeficit.get(player) ?? 0),
+                );
+                const maxCarry = Math.max(
+                    plannedEcoHold,
+                    Math.floor(plannedEcoHold * 1.5),
+                );
+                const nextDeficit = Math.min(maxCarry, carried + shortfall);
+                this.cycleEcoDeficit.set(player, nextDeficit);
+                this.activeOptions?.onCycleEcoDeficitChange?.(nextDeficit);
+            }
             this.cycleEcoHold.set(player, 0);
         }
 
