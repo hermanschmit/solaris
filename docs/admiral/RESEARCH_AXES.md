@@ -19,6 +19,7 @@ This document defines the menu of allowed and encouraged research directions for
 - **Remaining Open Directions:**
   - **Offensive *Smuggler* Cross-Border Blitz Raids (`BACKLOG.md` #2):** Current promoted knobs cover rear-to-front *Smuggler* mega-ferries + arrival stripping; proactive cross-border *Smuggler* strikes when `eta_2x` beats defender reinforcement windows remain unexplored.
   - **Binary-Basin Terraform Boost & Border Porosity (`BACKLOG.md` #4):** Parameterize early *Mineral Extractor* priority and expansion aggressiveness using local basin geometry beyond `voronoiBorderGuardScale`.
+  - **Built-In AI / AFK Seat Blitz Meta (`BACKLOG.md` #8):** Add parameterized `isAIControlled`-aware offense knobs (AI neighbor-reserve discount, tighter AI attack margins, relaxed border-guard locks on pure-AI fronts, and multi-hop backline penetration chains) so Admiral devours kicked/AFK AI neighbors as fast as top humans without weakening play against strong opponents.
   - **Synchronized Time-on-Target / Closing-Game Aggression:** Knobs specifically targeting 1st-place conversion (e.g., Warp-Gate highway concentration and multi-carrier arrival sync against the #1/#2 rival in late cycles).
   - Always verify exact `0.0` drift when new fields are at no-op defaults before registering them in `tune_tactical_executor.py`.
 
@@ -57,6 +58,7 @@ This document defines the menu of allowed and encouraged research directions for
   - **Continue to `PPO_SYNC4+`:** `PPO_SYNC3` improved monotonically from `ema40` (`+0.363`) -> `ema60` (`+0.410`) -> `ema80` (`+0.438`) -> `ema100` (`+0.490 / 62.5%` zero-search) with zero plateau — another 100–200 synchronous iters from `pposync3_best.pt` (with `pposync3_best` added to the league and `lr 5e-6 / 1.5e-6`) is the highest-confidence next gain.
   - **1st-Place / Closing-Game Reward Shaping:** Slightly up-weight 1st-place terminal bonus (while keeping rank reward intact) to push team win rate past `70%` without sacrificing mean placement.
   - **Block-Wise / Coordinate PPO:** Fine-tune `spatial`/`frontier` or `research` heads individually while freezing `budget` + `trunk` to squeeze remaining credit-assignment SNR.
+  - **`isAIControlled`-Aware Policy & Mid-Game AFK Takeover Training (`BACKLOG.md` #8):** Expose per-seat `isAIControlled` flags to `AdmiralNet` and inject mid-game strong-to-AI seat takeovers during league training so the policy learns to immediately pivot aggression and win the land-grab race against rival humans/Admirals whenever a neighbor gets kicked.
 
 ---
 
@@ -69,6 +71,7 @@ This document defines the menu of allowed and encouraged research directions for
   - **Multi-World Belief Averaging (`W > 1`):** Current champion used `4x1` (`W=1` single sampled belief world). For live games with 30–120s compute budgets at cycle start, sweep `6x2`, `8x3`, and `12x4` to suppress fog-of-war hallucinations and prevent value-head over-optimization.
   - **Dual-Critic Leaf Scoring (`model_b`):** `AdmiralSearchAgent` already supports averaging `0.5 * fog_vals_a + 0.5 * fog_vals_b`. Evaluate pairing `pposync3_best.pt` + `pposync2_ema180.pt` as a 2-model leaf critic to stabilize larger `K` (`8–16`).
   - **Longer Lookahead Horizon (`lookahead_ticks = 36` or `48`):** Test 1.5–2 cycle rollouts so Economy/Science investments and long carrier chains resolve before leaf scoring.
+  - **In-Flight Enemy Carrier Determinization (`BACKLOG.md` #9):** Activate `include_transit_share=True` with a learned sparse `(u -> v)` edge-flow belief head so `sample_world` spawns realistic mid-flight unseen enemy carriers at step 0 instead of parking 100% of hidden enemy ships stationary on stars.
   - **Expert Iteration (ExIt):** Generate `--search 4x1` / `8x3` cycle-start action targets across CPU workers and distill them back into single-pass `AdmiralNet` weights (turning 3–30s search strength into `< 0.1s` policy strength, then stacking search on top again).
 
 ---
@@ -81,6 +84,7 @@ This document defines the menu of allowed and encouraged research directions for
   - **Belief Head Proven Vital:** `--no-beliefs` crashed `-0.419 ± 0.110 (-3.81σ)` on PPO models — keep `belief_logits` enabled and trained.
 - **Remaining Open Directions:**
   - **Re-Run `head_attribution_audit.py` on `pposync3_best.pt`:** Check how head attribution shifted after 440 total synchronous PPO iterations (especially `frontier`, `knobs`, and `research`).
+  - **Short-Horizon Arrival & Sparse Link-Flow Belief Heads (`BACKLOG.md` #9):** Since `belief_logits` is already proven vital, extend it with supervised `.sbd` targets for `t + 6` / `t + 12` unseen arrivals per star (and/or sparse `(u -> v)` carrier link flow) so both `AdmiralNet` and `TacticalExecutor` anticipate how star garrisons will shift over the next few ticks.
   - **Input-Group Occlusion & No-Graph Surrogate Probes:** Still unrun — measure whether `knobs` or `research` can be simplified or detached from the moving 512-dim trunk.
   - **Contextual MDP / Tech-Tree Policy for `research`:** Still open for late-game `Specialists` tech (`BACKLOG.md` #3) without hard-coded executor forcing.
   - **Permanent Pruning / Hysteresis for `posture`:** Since `posture` was frozen for all 3 PPO generations with no loss, test removing or simplifying it cleanly.

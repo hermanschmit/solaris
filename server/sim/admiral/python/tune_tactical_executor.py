@@ -101,6 +101,7 @@ SEARCH_SPACE: dict[str, tuple[str, float, float, float]] = {
     "deadStarBuyCarrierMinShare": ("float", 0.01, 1.0, 0.0971),
     "emergencyIndustryDefense": ("bool", 0, 1, 1),
     "emergencyIndustryMaxCostRatio": ("float", 0.0, 2.0, 1.0),
+    "deferForkClaimCarriers": ("bool", 0, 1, 1),
     "ecoDeficitCatchup": ("bool", 0, 1, 1),
     "ecoDeficitMaxShiftFrac": ("float", 0.0, 1.0, 0.75),
 }
@@ -139,6 +140,7 @@ TACTICAL_SEARCH_KEYS: tuple[str, ...] = (
     "warMachineFreezeCycles",
     "deadStarShipRetrieval",
     "deadStarBuyCarrierMinShare",
+    "deferForkClaimCarriers",
     "ecoDeficitMaxShiftFrac",
 )
 

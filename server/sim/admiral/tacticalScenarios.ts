@@ -148,6 +148,12 @@ export interface BuiltScenario {
     minStarShips: Map<string, number>;
     /** True if any p0 carrier on the puzzle cluster ever held an Explorer (specialistId=6). */
     p0SawPuzzleExplorer: boolean;
+    /** Number of live p0 carriers on the puzzle cluster after exec0 on each step t=0..ticks-1. */
+    p0PuzzleCarriersByStep: number[];
+    /** Set of all distinct p0 carrier IDs ever observed on the puzzle cluster during the run. */
+    p0PuzzleCarrierIds: Set<string>;
+    /** Earliest elapsed tick (1..ticks) at which each puzzle star key was owned by p0. */
+    p0StarFirstOwnedStep: Map<string, number>;
     star(key: string): Star;
     starIndex(key: string): number;
 }
@@ -475,6 +481,9 @@ export async function buildScenario(
         p0RoutedStars: new Set<string>(),
         minStarShips: new Map<string, number>(),
         p0SawPuzzleExplorer: false,
+        p0PuzzleCarriersByStep: [],
+        p0PuzzleCarrierIds: new Set<string>(),
+        p0StarFirstOwnedStep: new Map<string, number>(),
         star: (key: string) => starsByKey.get(key)!,
         starIndex: (key: string) => starIndexByKey.get(key)!,
     };
@@ -538,7 +547,8 @@ export async function runScenario(
         );
     };
 
-    const recordObservations = () => {
+    const recordObservations = (elapsedStep?: number) => {
+        let puzzleCarCount = 0;
         for (const c of ctx.game.galaxy.carriers) {
             if (c.ownedByPlayerId?.toString() !== p0Id) continue;
             if (c.orbiting) {
@@ -549,15 +559,29 @@ export async function runScenario(
                 const k = starKeyById.get(w.destination.toString());
                 if (k) ctx.p0RoutedStars.add(k);
             }
-            if (c.specialistId === 6 && isCarrierOnPuzzle(c)) {
-                ctx.p0SawPuzzleExplorer = true;
+            if (isCarrierOnPuzzle(c)) {
+                puzzleCarCount++;
+                ctx.p0PuzzleCarrierIds.add(c._id.toString());
+                if (c.specialistId === 6) {
+                    ctx.p0SawPuzzleExplorer = true;
+                }
             }
+        }
+        if (elapsedStep === undefined) {
+            ctx.p0PuzzleCarriersByStep.push(puzzleCarCount);
         }
         for (const [k, s] of ctx.starsByKey.entries()) {
             const cur = Math.floor(s.shipsActual ?? s.ships ?? 0);
             const prev = ctx.minStarShips.get(k);
             if (prev === undefined || cur < prev) {
                 ctx.minStarShips.set(k, cur);
+            }
+            if (
+                elapsedStep !== undefined &&
+                s.ownedByPlayerId?.toString() === p0Id &&
+                !ctx.p0StarFirstOwnedStep.has(k)
+            ) {
+                ctx.p0StarFirstOwnedStep.set(k, elapsedStep);
             }
         }
     };
@@ -606,7 +630,7 @@ export async function runScenario(
         }
         recordObservations();
         await ctx.env.engine.tick(ctx.game, 1);
-        recordObservations();
+        recordObservations(t + 1);
     }
     const elapsedMs = performance.now() - t0;
     const avgTickMs = elapsedMs / Math.max(1, setup.ticks);
@@ -4873,6 +4897,346 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
                     ? `Aborted unwinnable contested neutral claim (p0Ships=${totalP0Ships}, enemyAtTarget=${enemyShipsAtTarget})`
                     : `Fed undersized claimer into 9 inbound enemy ships (sentToTarget=${sentToTarget}, p0Ships=${totalP0Ships}, enemyAtTarget=${enemyShipsAtTarget})`,
                 details: { sentToTarget, totalP0Ships, enemyShipsAtTarget },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 28. S14: Deferred fork claim-carrier purchase — uncontested zero-delay
+    //     Must buy only 1 trunk carrier at OwnHome (carrying seed ships to drop
+    //     at ForkBridge), buy 0 extra carriers during transit, then buy branch
+    //     carriers AT ForkBridge on its capture tick (Tick 6) so all 3 leaves
+    //     are captured at exact theoretical minimum ETA (Tick 11).
+    // ------------------------------------------------------------------------
+    {
+        id: "s14-defer-fork-claim-carriers-uncontested",
+        category: "logistics-holdability",
+        title: "S14: Defers fork claim-carrier purchases to capture tick with zero ETA penalty",
+        description:
+            "OwnHome (10 ships, HS1=8.33*speed, $500, 0 carriers) connects via 1-hop neutral ForkBridge (6 ticks) " +
+            "to 3 neutral leaves Leaf1, Leaf2, Leaf3 (each 5 ticks beyond ForkBridge, >9.6*speed from OwnHome). " +
+            "Admiral must buy only 1 carrier on Tick 1 (carrying >=3 ships with drop >=2 at ForkBridge), " +
+            "buy 0 additional carriers during transit (Ticks 1-6), then buy the 2 branch carriers AT ForkBridge " +
+            "upon capture so all 3 leaves are claimed at exact theoretical minimum ETA (Tick 11).",
+        setup: (speed) => ({
+            seed: 237,
+            tick: 2,
+            players: {
+                0: { weapons: 2, hyperspace: 1, scanning: 10, credits: 500 },
+                1: { weapons: 2, hyperspace: 1, scanning: 10, credits: 0 },
+            },
+            stars: [
+                {
+                    key: "OwnHome",
+                    owner: 0,
+                    x: 0,
+                    y: 0,
+                    ships: 10,
+                    infrastructure: { economy: 1, industry: 0, science: 0 },
+                },
+                {
+                    key: "ForkBridge",
+                    owner: null,
+                    x: speed * 5.8, // 6 ticks from OwnHome (<= 8.33 HS1)
+                    y: 0,
+                    ships: 0,
+                    naturalResources: { economy: 30, industry: 30, science: 30 },
+                },
+                {
+                    key: "Leaf1",
+                    owner: null,
+                    x: speed * 10.8, // 5 ticks east of ForkBridge; 10.8 > 8.33 HS1 from OwnHome
+                    y: 0,
+                    ships: 0,
+                    naturalResources: { economy: 30, industry: 30, science: 30 },
+                },
+                {
+                    key: "Leaf2",
+                    owner: null,
+                    x: speed * 8.7, // hypot(2.9, 4.0) = 4.94 -> 5 ticks from ForkBridge; 9.57 > 8.33 from OwnHome
+                    y: speed * 4.0,
+                    ships: 0,
+                    naturalResources: { economy: 30, industry: 30, science: 30 },
+                },
+                {
+                    key: "Leaf3",
+                    owner: null,
+                    x: speed * 8.7,
+                    y: -speed * 4.0,
+                    ships: 0,
+                    naturalResources: { economy: 30, industry: 30, science: 30 },
+                },
+                {
+                    key: "EnemyFar",
+                    owner: 1,
+                    x: speed * 30,
+                    y: 0,
+                    ships: 1,
+                },
+            ],
+            carriers: [],
+            opponentMode: "scripted",
+            ticks: 12,
+            decision0: (ctx) => {
+                const desire = new Array(ctx.game.galaxy.stars.length).fill(0);
+                desire[ctx.starIndex("ForkBridge")] = 10.0;
+                desire[ctx.starIndex("Leaf1")] = 10.0;
+                desire[ctx.starIndex("Leaf2")] = 10.0;
+                desire[ctx.starIndex("Leaf3")] = 10.0;
+                return {
+                    attackDesire: desire,
+                    budgetSplit: [0, 0, 0, 0, 1],
+                    garrisonTarget: new Array(
+                        ctx.game.galaxy.stars.length,
+                    ).fill(0),
+                    autoCarrierSpecialist: false,
+                };
+            },
+        }),
+        verifyBaseline: async (build) => {
+            // Legacy eager buying (deferForkClaimCarriers: false) buys 3 carriers on step 0!
+            const b = await build();
+            const execLegacy = new TacticalExecutor(b.env.engine.container);
+            execLegacy.setConfig({ deferForkClaimCarriers: false });
+            const desire = new Array(b.game.galaxy.stars.length).fill(0);
+            desire[b.starIndex("ForkBridge")] = 10.0;
+            desire[b.starIndex("Leaf1")] = 10.0;
+            desire[b.starIndex("Leaf2")] = 10.0;
+            desire[b.starIndex("Leaf3")] = 10.0;
+            await execLegacy.executeTick(b.game, b.p0, {
+                attackDesire: desire,
+                budgetSplit: [0, 0, 0, 0, 1],
+                garrisonTarget: new Array(b.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            });
+            const p0CarsStep0 = b.game.galaxy.carriers.filter(
+                (c) => c.ownedByPlayerId?.toString() === b.p0._id.toString(),
+            ).length;
+            if (p0CarsStep0 < 3) {
+                throw new Error(
+                    `Baseline failed: expected legacy eager claiming to buy 3 carriers on step 0, got ${p0CarsStep0}`,
+                );
+            }
+        },
+        evaluate: (ctx) => {
+            const bridgeTick = ctx.p0StarFirstOwnedStep.get("ForkBridge");
+            const l1Tick = ctx.p0StarFirstOwnedStep.get("Leaf1");
+            const l2Tick = ctx.p0StarFirstOwnedStep.get("Leaf2");
+            const l3Tick = ctx.p0StarFirstOwnedStep.get("Leaf3");
+            const transitSteps = ctx.p0PuzzleCarriersByStep.slice(0, 6);
+            const singleTrunkDuringTransit =
+                transitSteps.length === 6 &&
+                transitSteps.every((n) => n === 1);
+            const allOwnedOnTime =
+                owns(ctx.star("ForkBridge"), ctx.p0) &&
+                owns(ctx.star("Leaf1"), ctx.p0) &&
+                owns(ctx.star("Leaf2"), ctx.p0) &&
+                owns(ctx.star("Leaf3"), ctx.p0) &&
+                bridgeTick === 6 &&
+                l1Tick === 11 &&
+                l2Tick === 11 &&
+                l3Tick === 11;
+            const passed = singleTrunkDuringTransit && allOwnedOnTime;
+            return {
+                passed,
+                summary: passed
+                    ? `Deferred fork buys cleanly: carriers@t0..5=[${transitSteps.join(",")}], ForkBridge@t${bridgeTick}, leaves@t[${l1Tick},${l2Tick},${l3Tick}] (0 ticks lost)`
+                    : `Failed: carriers@t0..11=[${ctx.p0PuzzleCarriersByStep.join(",")}], bridge@t${bridgeTick}, leaves@t[${l1Tick},${l2Tick},${l3Tick}]`,
+                details: {
+                    carriersByStep: ctx.p0PuzzleCarriersByStep,
+                    bridgeTick,
+                    l1Tick,
+                    l2Tick,
+                    l3Tick,
+                },
+            };
+        },
+    },
+
+    // ------------------------------------------------------------------------
+    // 29. S14: Deferred fork claim-carrier purchase — preempted branches save cash
+    //     Same tree, except enemy (W10, 1sh) captures Leaf2 and Leaf3 on Tick 3
+    //     before our trunk carrier reaches ForkBridge on Tick 6. Eager claiming
+    //     buys all 3 carriers on step 0 ($75 spent); deferred claiming buys only
+    //     1 carrier total ($25 spent), saving $50 while capturing ForkBridge (t6)
+    //     and Leaf1 (t11) at minimum ETA.
+    // ------------------------------------------------------------------------
+    {
+        id: "s14-defer-fork-claim-carriers-preempted",
+        category: "logistics-holdability",
+        title: "S14: Saves cash by never buying fork carriers when enemy preempts side branches",
+        description:
+            "Same OwnHome (10 ships, W1) -> ForkBridge (6t) -> {Leaf1, Leaf2, Leaf3} (+5t) tree, " +
+            "except W10 enemy 1-ship carriers capture Leaf2 and Leaf3 on Tick 3 before our trunk carrier " +
+            "arrives at ForkBridge on Tick 6. By deferring fork carrier purchases to Tick 6, Admiral buys " +
+            "only 1 carrier total ($25 spent instead of $75) while still capturing ForkBridge (Tick 6) " +
+            "and Leaf1 (Tick 11) at minimum ETA.",
+        setup: (speed) => ({
+            seed: 238,
+            tick: 2,
+            players: {
+                0: { weapons: 1, hyperspace: 1, scanning: 10, credits: 500 },
+                1: { weapons: 10, hyperspace: 1, scanning: 10, credits: 0 },
+            },
+            stars: [
+                {
+                    key: "OwnHome",
+                    owner: 0,
+                    x: 0,
+                    y: 0,
+                    ships: 10,
+                    infrastructure: { economy: 1, industry: 0, science: 0 },
+                },
+                {
+                    key: "ForkBridge",
+                    owner: null,
+                    x: speed * 5.8,
+                    y: 0,
+                    ships: 0,
+                    naturalResources: { economy: 30, industry: 30, science: 30 },
+                },
+                {
+                    key: "Leaf1",
+                    owner: null,
+                    x: speed * 10.8,
+                    y: 0,
+                    ships: 0,
+                    naturalResources: { economy: 30, industry: 30, science: 30 },
+                },
+                {
+                    key: "Leaf2",
+                    owner: null,
+                    x: speed * 8.7,
+                    y: speed * 4.0,
+                    ships: 0,
+                    naturalResources: { economy: 30, industry: 30, science: 30 },
+                },
+                {
+                    key: "Leaf3",
+                    owner: null,
+                    x: speed * 8.7,
+                    y: -speed * 4.0,
+                    ships: 0,
+                    naturalResources: { economy: 30, industry: 30, science: 30 },
+                },
+                {
+                    key: "EnemyNorth",
+                    owner: 1,
+                    x: speed * 8.7,
+                    y: speed * 12.2, // 8.2*speed from Leaf2 -> ratio 0.86 > holdExposureCutoff (0.75)
+                    ships: 0,
+                },
+                {
+                    key: "EnemySouth",
+                    owner: 1,
+                    x: speed * 8.7,
+                    y: -speed * 12.2,
+                    ships: 0,
+                },
+            ],
+            carriers: [
+                {
+                    key: "EnemyClaimLeaf2",
+                    owner: 1,
+                    x: speed * 8.7,
+                    y: speed * 6.5, // 2.5*speed -> arrives Leaf2 on Tick 3
+                    ships: 1,
+                    waypoints: [
+                        {
+                            source: "EnemyNorth",
+                            destination: "Leaf2",
+                            action: "nothing",
+                        },
+                    ],
+                },
+                {
+                    key: "EnemyClaimLeaf3",
+                    owner: 1,
+                    x: speed * 8.7,
+                    y: -speed * 6.5, // 2.5*speed -> arrives Leaf3 on Tick 3
+                    ships: 1,
+                    waypoints: [
+                        {
+                            source: "EnemySouth",
+                            destination: "Leaf3",
+                            action: "nothing",
+                        },
+                    ],
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 12,
+            decision0: (ctx) => {
+                const desire = new Array(ctx.game.galaxy.stars.length).fill(0);
+                desire[ctx.starIndex("ForkBridge")] = 10.0;
+                desire[ctx.starIndex("Leaf1")] = 10.0;
+                desire[ctx.starIndex("Leaf2")] = 10.0;
+                desire[ctx.starIndex("Leaf3")] = 10.0;
+                return {
+                    attackDesire: desire,
+                    budgetSplit: [0, 0, 0, 0, 1],
+                    garrisonTarget: new Array(
+                        ctx.game.galaxy.stars.length,
+                    ).fill(0),
+                    autoCarrierSpecialist: false,
+                };
+            },
+        }),
+        verifyBaseline: async (build) => {
+            // Confirm enemy carriers capture Leaf2 & Leaf3 by Tick 3, and legacy eager
+            // claiming (deferForkClaimCarriers: false, even with contestedClaimHedge: true)
+            // buys 3 carriers on step 0 ($75 spent).
+            const b = await build();
+            const execLegacy = new TacticalExecutor(b.env.engine.container);
+            execLegacy.setConfig({ deferForkClaimCarriers: false });
+            const desire = new Array(b.game.galaxy.stars.length).fill(0);
+            desire[b.starIndex("ForkBridge")] = 10.0;
+            desire[b.starIndex("Leaf1")] = 10.0;
+            desire[b.starIndex("Leaf2")] = 10.0;
+            desire[b.starIndex("Leaf3")] = 10.0;
+            await execLegacy.executeTick(b.game, b.p0, {
+                attackDesire: desire,
+                budgetSplit: [0, 0, 0, 0, 1],
+                garrisonTarget: new Array(b.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            });
+            const p0CarsStep0 = b.game.galaxy.carriers.filter(
+                (c) => c.ownedByPlayerId?.toString() === b.p0._id.toString(),
+            ).length;
+            await b.env.engine.tick(b.game, 3);
+            if (
+                p0CarsStep0 < 3 ||
+                !owns(b.star("Leaf2"), b.p1) ||
+                !owns(b.star("Leaf3"), b.p1)
+            ) {
+                throw new Error(
+                    `Baseline failed: p0CarsStep0=${p0CarsStep0}, p1OwnsLeaf2=${owns(b.star("Leaf2"), b.p1)}, p1OwnsLeaf3=${owns(b.star("Leaf3"), b.p1)}`,
+                );
+            }
+        },
+        evaluate: (ctx) => {
+            const bridgeTick = ctx.p0StarFirstOwnedStep.get("ForkBridge");
+            const l1Tick = ctx.p0StarFirstOwnedStep.get("Leaf1");
+            const totalBuilt = ctx.p0PuzzleCarrierIds.size;
+            const passed =
+                totalBuilt === 1 &&
+                (ctx.clutterCount > 0 || (ctx.p0.credits ?? 0) >= 475) &&
+                owns(ctx.star("ForkBridge"), ctx.p0) &&
+                owns(ctx.star("Leaf1"), ctx.p0) &&
+                bridgeTick === 6 &&
+                l1Tick === 11;
+            return {
+                passed,
+                summary: passed
+                    ? `Preempted forks never bought: totalCarriers=${totalBuilt}, credits=${ctx.p0.credits}, ForkBridge@t${bridgeTick}, Leaf1@t${l1Tick}`
+                    : `Failed: totalCarriers=${totalBuilt}, carriersByStep=[${ctx.p0PuzzleCarriersByStep.join(",")}], credits=${ctx.p0.credits}, bridge@t${bridgeTick}, Leaf1@t${l1Tick}`,
+                details: {
+                    totalBuilt,
+                    carriersByStep: ctx.p0PuzzleCarriersByStep,
+                    credits: ctx.p0.credits,
+                    bridgeTick,
+                    l1Tick,
+                },
             };
         },
     },
