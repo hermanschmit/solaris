@@ -27,6 +27,8 @@ import {
 } from "./sharedSeat";
 import { computeLiveOwnFacts, hydrateShadowFromGalaxy } from "./shadowHydrator";
 import {
+    advanceCycleReserveState,
+    computeEffectiveCycleReserve,
     createShadowEngine,
     dispatchLiveActions,
     recordShadowTickActions,
@@ -932,6 +934,8 @@ export class LiveAdmiralDaemon {
             directives.mode ?? this.config.mode;
         const cashReserve =
             directives.cashReserve ?? this.config.cashReserveCredits;
+        const cashFloor =
+            directives.cashFloor ?? this.config.cashFloorCredits ?? 0;
         const specialistReserve =
             directives.specialistReserve ??
             this.config.specialistReserveTokens ??
@@ -1083,6 +1087,23 @@ export class LiveAdmiralDaemon {
         ];
 
         const executorConfig = this.resolveExecutorConfig(tick);
+        const currentCycleIndex = Math.floor(tick / Math.max(1, prodTicks));
+        const liveCreditsBeforeExec = Math.max(
+            0,
+            Math.floor(hyd.myPlayer.credits ?? 0),
+        );
+        const reserveCalc = computeEffectiveCycleReserve({
+            prev: this.persisted.cycleReserveState,
+            cycleIndex: currentCycleIndex,
+            configuredReserve: cashReserve,
+            configuredFloor: cashFloor,
+            liveCreditsBeforeExec,
+        });
+        const effectiveCashReserve = reserveCalc.effectiveReserve;
+        const savedCycleEcoDeficit =
+            this.persisted.cycleEcoDeficit?.credits !== undefined
+                ? Math.max(0, Math.floor(this.persisted.cycleEcoDeficit.credits))
+                : undefined;
 
         // 6. Query Python `AdmiralNet` + `BeliefTracker` (with optional 1-cycle lookahead).
         let chosenDecision: AdmiralDecision;
@@ -1111,7 +1132,7 @@ export class LiveAdmiralDaemon {
                 worlds: prop.worlds,
                 diplomacy,
                 pinnedCarrierIds,
-                cashReserve,
+                cashReserve: effectiveCashReserve,
                 executorConfig,
             });
         } else {
@@ -1180,7 +1201,6 @@ export class LiveAdmiralDaemon {
               }))
             : null;
 
-        const currentCycleIndex = Math.floor(tick / Math.max(1, prodTicks));
         const savedCycleEcoHold =
             this.persisted.cycleEcoHold &&
             this.persisted.cycleEcoHold.cycleIndex === currentCycleIndex
@@ -1199,7 +1219,7 @@ export class LiveAdmiralDaemon {
             diplomacy,
             pinnedCarrierIds,
             overrideCarrierIds: overrideManual ? overrideCarrierIds : undefined,
-            cashReserveCredits: cashReserve,
+            cashReserveCredits: effectiveCashReserve,
             scheduledActionCredits: scheduledReserve,
             allowEmergencyDefenseReserveDip:
                 this.config.allowEmergencyDefenseReserveDip,
@@ -1209,6 +1229,7 @@ export class LiveAdmiralDaemon {
             bannedStarSpecialists: new Set(allBannedStarSpecs),
             executorConfig,
             cycleEcoHoldCredits: savedCycleEcoHold,
+            cycleEcoDeficitCredits: savedCycleEcoDeficit,
             collectOffenseTrace: wantDebugTrace,
         });
         for (const a of recorded.alerts) {
@@ -1307,18 +1328,38 @@ export class LiveAdmiralDaemon {
             }
         }
 
-        if (
-            recorded.cycleEcoHoldCredits !== undefined &&
+        const committedThisTick =
             !abortedOnConflict &&
             !galaxy.state.locked &&
             (shouldDispatch ||
                 effectiveMode === "autonomous" ||
-                effectiveMode === "override")
-        ) {
+                effectiveMode === "override");
+
+        if (recorded.cycleEcoHoldCredits !== undefined && committedThisTick) {
             this.persisted.cycleEcoHold = {
                 cycleIndex: currentCycleIndex,
                 credits: recorded.cycleEcoHoldCredits,
             };
+        }
+        if (
+            recorded.cycleEcoDeficitCredits !== undefined &&
+            committedThisTick
+        ) {
+            this.persisted.cycleEcoDeficit = {
+                credits: recorded.cycleEcoDeficitCredits,
+                updatedTick: tick,
+            };
+        }
+        if (committedThisTick) {
+            this.persisted.cycleReserveState = advanceCycleReserveState({
+                cycleIndex: currentCycleIndex,
+                tick,
+                configuredReserve: cashReserve,
+                configuredFloor: cashFloor,
+                effectiveReserveBeforeExec: effectiveCashReserve,
+                preExecCredits: liveCreditsBeforeExec,
+                postExecCredits: recorded.postExecCredits,
+            });
         }
 
         // Optional Turn-Based Auto-Ready (`auto_ready: true` / `--auto-ready`):
@@ -1516,6 +1557,11 @@ export class LiveAdmiralDaemon {
                                 cycleEcoHoldCredits:
                                     step === 0
                                         ? initialCycleEcoHold
+                                        : undefined,
+                                cycleEcoDeficitCredits:
+                                    step === 0
+                                        ? this.persisted.cycleEcoDeficit
+                                              ?.credits
                                         : undefined,
                             },
                         );

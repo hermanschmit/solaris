@@ -11,6 +11,7 @@ export type NeutralBorderPosture = "defend" | "open";
 export interface NotesDirectives {
     mode?: OperatingMode;
     cashReserve?: number;
+    cashFloor?: number;
     specialistReserve?: number;
     attack: string[];
     truce?: string[];
@@ -213,6 +214,18 @@ export interface HumanState {
     alerts: LiveAlert[];
 }
 
+export interface CycleReserveState {
+    cycleIndex: number;
+    /** Configured `cash_reserve` target as of the last tick in this cycle. */
+    configuredReserve: number;
+    /** Remaining `cash_reserve` floor still protected for the rest of THIS cycle (refills on next cycle's Tick 1). */
+    effectiveFloor: number;
+    /** Expected post-execution credits at the end of Admiral's previous tick in this cycle. */
+    lastPostExecCredits: number | null;
+    /** Tick at which `lastPostExecCredits` was recorded. */
+    lastTick: number;
+}
+
 export interface PersistedGameState {
     version: 1;
     gameId: string;
@@ -223,6 +236,10 @@ export interface PersistedGameState {
     beliefTracker: PersistedBeliefTrackerState | null;
     /** Persisted Economy cash hold set on cycle start so live ticks 2..N-1 don't leak Economy cash. */
     cycleEcoHold?: { cycleIndex: number; credits: number } | null;
+    /** Cycle-anchored reserve tracker so spending `cash_reserve` mid-cycle doesn't starve Tick-19 Economy. */
+    cycleReserveState?: CycleReserveState | null;
+    /** Unpaid Economy shortfall carried from the prior cycle's Tick-19 spend to rebalance next cycle's E/I/S. */
+    cycleEcoDeficit?: { credits: number; updatedTick: number } | null;
     human: HumanState;
 }
 
@@ -245,6 +262,7 @@ export interface LiveDaemonConfig {
     mode: OperatingMode;
     autoReady?: boolean;
     cashReserveCredits: number;
+    cashFloorCredits?: number;
     specialistReserveTokens?: number;
     allowEmergencySpecialistDip?: boolean;
     neutralBorderPosture: NeutralBorderPosture;
