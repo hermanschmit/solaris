@@ -207,6 +207,8 @@ export interface TacticalExecutorConfig {
     emergencyIndustryDefense: boolean;
     // S13 budget ratio: max totalIndustryCost / estimated star save value (<=0 disables)
     emergencyIndustryMaxCostRatio: number;
+    // S14: Defer fork claim-carrier purchases to the fork star's capture tick (piggyback seed ships on trunk carrier)
+    deferForkClaimCarriers: boolean;
 }
 
 interface EmpireScaleMetrics {
@@ -291,6 +293,7 @@ export const DEFAULT_TACTICAL_EXECUTOR_CONFIG: TacticalExecutorConfig = {
     deadStarBuyCarrierMinShare: 0.0971,
     emergencyIndustryDefense: true,
     emergencyIndustryMaxCostRatio: 1.0,
+    deferForkClaimCarriers: true,
 };
 
 /** Full-activation tactical scenario override used by synthetic unit scenario specs. */
@@ -321,6 +324,7 @@ export const ALL_TACTICAL_SCENARIOS_ON: Partial<TacticalExecutorConfig> = {
     deadStarBuyCarrierMinShare: 0.03,
     emergencyIndustryDefense: true,
     emergencyIndustryMaxCostRatio: 1.0,
+    deferForkClaimCarriers: true,
 };
 
 /** Exact legacy no-op values for all tactical scenario switches (bit-identical to pre-PR defaults). */
@@ -351,6 +355,7 @@ export const LEGACY_TACTICAL_SCENARIOS_OFF: Partial<TacticalExecutorConfig> = {
     deadStarBuyCarrierMinShare: 1.0,
     emergencyIndustryDefense: false,
     emergencyIndustryMaxCostRatio: 0.0,
+    deferForkClaimCarriers: false,
 };
 
 export interface TacticalOffenseTraceEntry {
@@ -4818,6 +4823,100 @@ export class TacticalExecutor {
                 Math.ceil(c.ships * this.cfg.contestedClaimHedgeMult) + 1,
             );
 
+        // S14: Track earliest arrival ETA and scheduled dropped/parked seed ships
+        // at each unowned star from already-committed claim carriers so redundant
+        // fork carriers are deferred until the fork star is actually captured.
+        const committedArrivalEta = new Map<number, number>();
+        const committedDropShipsAt = new Map<number, number>();
+        const deferredBranchesAt = new Map<number, Set<number>>();
+        const deferredShipsAt = new Map<number, number>();
+        if (this.cfg.deferForkClaimCarriers) {
+            const ws = this.container.waypointService;
+            for (const car of game.galaxy.carriers) {
+                if (
+                    car.ownedByPlayerId?.toString() !== pid ||
+                    car.isGift ||
+                    !car.waypoints?.length
+                ) {
+                    continue;
+                }
+                let cumEta = 0;
+                let remShips = Math.max(1, Math.floor(car.ships ?? 1));
+                let prevIdx = -1;
+                for (let wi = 0; wi < car.waypoints.length; wi++) {
+                    const wp = car.waypoints[wi];
+                    const dstIdx = starIndexOf.get(wp.destination.toString());
+                    if (dstIdx === undefined) break;
+                    if (wi === 0) {
+                        cumEta +=
+                            ws.calculateWaypointTicksEta(game, car, wp) || 1;
+                    } else if (prevIdx >= 0) {
+                        cumEta += this._hopTicks(
+                            game,
+                            player,
+                            distMatrix,
+                            S,
+                            prevIdx,
+                            dstIdx,
+                        );
+                    }
+                    const isLastWp = wi === car.waypoints.length - 1;
+                    let droppedHere = 0;
+                    if (isLastWp) {
+                        // Carrier stops at its final waypoint, leaving all remaining
+                        // ships (and the carrier itself) available there.
+                        if (
+                            wp.action !== "collectAll" &&
+                            wp.action !== "collect" &&
+                            wp.action !== "collectAllBut"
+                        ) {
+                            droppedHere = remShips;
+                        }
+                    } else if (wp.action === "drop") {
+                        droppedHere = Math.min(
+                            Math.max(0, remShips - 1),
+                            Math.max(0, Math.floor(wp.actionShips ?? 0)),
+                        );
+                        remShips -= droppedHere;
+                    } else if (wp.action === "dropAll") {
+                        droppedHere = Math.max(0, remShips - 1);
+                        remShips -= droppedHere;
+                    }
+                    if (!stars[dstIdx].ownedByPlayerId) {
+                        const prevEta = committedArrivalEta.get(dstIdx);
+                        if (prevEta === undefined || cumEta < prevEta) {
+                            committedArrivalEta.set(dstIdx, cumEta);
+                        }
+                        if (droppedHere > 0) {
+                            committedDropShipsAt.set(
+                                dstIdx,
+                                (committedDropShipsAt.get(dstIdx) ?? 0) +
+                                    droppedHere,
+                            );
+                        }
+                    }
+                    prevIdx = dstIdx;
+                }
+            }
+        }
+
+        // Helper: reconstruct [src, ..., dst] star index path from `claimGraph.prev`.
+        const traceClaimPath = (src: number, dst: number): number[] | null => {
+            if (src < 0 || dst < 0 || !claimGraph.prev) return null;
+            const row = src * S;
+            const rev: number[] = [dst];
+            let cur = dst;
+            for (let step = 0; step < S && cur !== src; step++) {
+                const p = claimGraph.prev[row + cur];
+                if (p < 0) return null;
+                rev.push(p);
+                cur = p;
+            }
+            if (cur !== src) return null;
+            rev.reverse();
+            return rev;
+        };
+
         for (const { target } of candidates) {
             if ((committedTargets.get(target) ?? 0) > 0) continue;
             const contestedTarget =
@@ -4870,6 +4969,95 @@ export class TacticalExecutor {
             );
             if (!wps.length) continue;
 
+            // S14: Defer buying a fork carrier if `wps` traverses an already-committed
+            // unowned intermediate star `r_m` that our existing/trunk carrier reaches
+            // no later than we would AND is already scheduled to drop seed ships there.
+            // Only bypass deferral when `bestSrc` has a truly spare free idle carrier
+            // beyond all remaining distinct direct first-hop trunks from `bestSrc`.
+            if (this.cfg.deferForkClaimCarriers && wps.length >= 2) {
+                let cumEta = 0;
+                let prevNode = bestSrc;
+                let deferred = false;
+                for (let wi = 0; wi < wps.length - 1; wi++) {
+                    const midIdx = starIndexOf.get(
+                        wps[wi].destination.toString(),
+                    );
+                    if (midIdx === undefined) break;
+                    cumEta += this._hopTicks(
+                        game,
+                        player,
+                        distMatrix,
+                        S,
+                        prevNode,
+                        midIdx,
+                    );
+                    prevNode = midIdx;
+                    if (stars[midIdx].ownedByPlayerId) continue;
+                    const commEta = committedArrivalEta.get(midIdx);
+                    if (commEta === undefined || commEta > cumEta) continue;
+
+                    const exitChild = starIndexOf.get(
+                        wps[wi + 1].destination.toString(),
+                    );
+                    const needForBranch =
+                        contestedTarget && bestEta >= contestedTarget.eta - 1
+                            ? contestNeedFor(contestedTarget)
+                            : 1;
+                    const branches = deferredBranchesAt.get(midIdx);
+                    const alreadyCoveringChild =
+                        exitChild !== undefined &&
+                        (branches?.has(exitChild) ?? false);
+                    const extraNeed =
+                        alreadyCoveringChild && needForBranch <= 1
+                            ? 0
+                            : needForBranch;
+                    const availDrop =
+                        (committedDropShipsAt.get(midIdx) ?? 0) -
+                        (deferredShipsAt.get(midIdx) ?? 0);
+                    if (availDrop < extraNeed) continue;
+
+                    const idleHere = idleCarriersAt.get(bestSrc)?.length ?? 0;
+                    let hasSpareFreeCarrier = false;
+                    if (idleHere > 0) {
+                        const directFirstHops = new Set<number>();
+                        for (const c of candidates) {
+                            if ((committedTargets.get(c.target) ?? 0) > 0) {
+                                continue;
+                            }
+                            if (fastestSrc[c.target] !== bestSrc) continue;
+                            const firstHop =
+                                claimGraph.nextHop[bestSrc * S + c.target];
+                            if (
+                                firstHop >= 0 &&
+                                (committedTargets.get(firstHop) ?? 0) <= 0
+                            ) {
+                                directFirstHops.add(firstHop);
+                            }
+                        }
+                        hasSpareFreeCarrier = idleHere > directFirstHops.size;
+                    }
+                    if (!hasSpareFreeCarrier) {
+                        if (exitChild !== undefined) {
+                            let set = deferredBranchesAt.get(midIdx);
+                            if (!set) {
+                                set = new Set<number>();
+                                deferredBranchesAt.set(midIdx, set);
+                            }
+                            set.add(exitChild);
+                        }
+                        if (extraNeed > 0) {
+                            deferredShipsAt.set(
+                                midIdx,
+                                (deferredShipsAt.get(midIdx) ?? 0) + extraNeed,
+                            );
+                        }
+                        deferred = true;
+                        break;
+                    }
+                }
+                if (deferred) continue;
+            }
+
             // Chain-to-leaf: one carrier keeps going past `target` along stars it
             // reaches at their earliest possible tick, toward the farthest one, so
             // each star on the chain doesn't get its own carrier from the interior.
@@ -4905,16 +5093,15 @@ export class TacticalExecutor {
             const branchShips =
                 subtreeBeyond >= 1 ? Math.min(4, 1 + subtreeBeyond) : 1;
 
+            const wpStarIdx = wps.map(
+                (w) => starIndexOf.get(w.destination.toString()) ?? -1,
+            );
+            const wpSet = new Set(wpStarIdx);
+
             // Identify intermediate unclaimed waypoints on a multi-hop bridge that
             // have additional unclaimed side-branches outside `withinOwnHs`.
             let bridgeDropIndices: number[] = [];
             if (wps.length >= 2) {
-                const wpStarIdx = wps.map((w) =>
-                    stars.findIndex(
-                        (s) => s._id.toString() === w.destination.toString(),
-                    ),
-                );
-                const wpSet = new Set(wpStarIdx);
                 for (let m = 0; m < wps.length - 1; m++) {
                     const midIdx = wpStarIdx[m];
                     if (midIdx < 0 || stars[midIdx].ownedByPlayerId) continue;
@@ -4942,6 +5129,99 @@ export class TacticalExecutor {
                 }
             }
 
+            // S14: Count exact deferred fork leaf drops required at each unowned
+            // intermediate waypoint on `wps` so all exiting side-branches receive
+            // seed ships on the fork star's capture tick with zero ETA penalty.
+            const deferredDropNeeds = new Map<number, number>();
+            const deferredByThisRoute = new Set<number>();
+            if (this.cfg.deferForkClaimCarriers && wps.length >= 2) {
+                const wpIndexByStar = new Map<number, number>();
+                const wpArrivalEta = new Float32Array(wps.length);
+                let accEta = 0;
+                let prevN = bestSrc;
+                for (let m = 0; m < wps.length; m++) {
+                    const sIdx = wpStarIdx[m];
+                    if (sIdx >= 0) {
+                        accEta += this._hopTicks(
+                            game,
+                            player,
+                            distMatrix,
+                            S,
+                            prevN,
+                            sIdx,
+                        );
+                        wpArrivalEta[m] = accEta;
+                        wpIndexByStar.set(sIdx, m);
+                        prevN = sIdx;
+                    }
+                }
+                const exitingByWp = new Map<number, Set<number>>();
+                for (const c of candidates) {
+                    if (wpSet.has(c.target)) continue;
+                    if ((committedTargets.get(c.target) ?? 0) > 0) continue;
+                    const srcC = fastestSrc[c.target];
+                    if (srcC < 0) continue;
+                    const path = traceClaimPath(srcC, c.target);
+                    if (!path || path.length < 3) continue;
+                    // Find deepest unowned intermediate waypoint on `wps` along `path`
+                    // that this carrier reaches no later than `srcC`.
+                    let forkWp = -1;
+                    for (let pi = 1; pi < path.length - 1; pi++) {
+                        const node = path[pi];
+                        const m = wpIndexByStar.get(node);
+                        if (
+                            m !== undefined &&
+                            m < wps.length - 1 &&
+                            !stars[node].ownedByPlayerId &&
+                            wpArrivalEta[m] <=
+                                claimGraph.ticks[srcC * S + node]
+                        ) {
+                            forkWp = m;
+                        }
+                    }
+                    if (forkWp >= 0) {
+                        let set = exitingByWp.get(forkWp);
+                        if (!set) {
+                            set = new Set<number>();
+                            exitingByWp.set(forkWp, set);
+                        }
+                        set.add(c.target);
+                        deferredByThisRoute.add(c.target);
+                    }
+                }
+                // Count leaves (nodes not acting as parent of another node in `exitSet`)
+                // so a 3-star linear side-chain drops 1 ship, while 3 separate leaves drop 3.
+                for (const [m, exitSet] of exitingByWp.entries()) {
+                    const parentsInSet = new Set<number>();
+                    for (const k of exitSet) {
+                        const srcK = fastestSrc[k];
+                        const p =
+                            srcK >= 0 && claimGraph.prev
+                                ? claimGraph.prev[srcK * S + k]
+                                : -1;
+                        if (p >= 0 && exitSet.has(p)) {
+                            parentsInSet.add(p);
+                        }
+                    }
+                    let shipsAtFork = 0;
+                    for (const k of exitSet) {
+                        if (parentsInSet.has(k)) continue;
+                        const contK =
+                            this.cfg.contestedClaimHedge &&
+                            this.cfg.contestedClaimHedgeMult > 0
+                                ? enemyInboundToNeutral.get(k)
+                                : undefined;
+                        shipsAtFork +=
+                            contK && bestEtaAt[k] >= contK.eta - 1
+                                ? contestNeedFor(contK)
+                                : 1;
+                    }
+                    if (shipsAtFork > 0) {
+                        deferredDropNeeds.set(m, shipsAtFork);
+                    }
+                }
+            }
+
             const surplus = this._availableShipsAt(
                 stars[bestSrc],
                 idleCarriersAt.get(bestSrc),
@@ -4950,9 +5230,29 @@ export class TacticalExecutor {
             // Capturing a neutral star costs no ships, so one ship carries the
             // whole route; extra ships only seed planned drops and the leaf's
             // out-of-range subtree.
+            let totalPlannedDrops = 0;
+            const combinedDropNeeds = new Map<number, number>();
+            for (const m of bridgeDropIndices) {
+                combinedDropNeeds.set(m, 1);
+            }
+            for (const [m, need] of deferredDropNeeds.entries()) {
+                combinedDropNeeds.set(
+                    m,
+                    Math.max(combinedDropNeeds.get(m) ?? 0, need),
+                );
+            }
+            for (const need of combinedDropNeeds.values()) {
+                totalPlannedDrops += need;
+            }
+            const seedCap = this.cfg.deferForkClaimCarriers
+                ? Math.max(
+                      this.cfg.maxSubtreeSeedShips,
+                      1 + Math.min(totalPlannedDrops, 8),
+                  )
+                : this.cfg.maxSubtreeSeedShips;
             let desiredShips = Math.min(
-                this.cfg.maxSubtreeSeedShips,
-                branchShips + bridgeDropIndices.length,
+                seedCap,
+                branchShips + totalPlannedDrops,
             );
 
             // S10c: If a visible enemy carrier is racing to any unowned star on this
@@ -4995,6 +5295,13 @@ export class TacticalExecutor {
                                 bridgeDropIndices = bridgeDropIndices.filter(
                                     (m) => m < wps.length - 1,
                                 );
+                                for (const m of Array.from(
+                                    combinedDropNeeds.keys(),
+                                )) {
+                                    if (m >= wps.length - 1) {
+                                        combinedDropNeeds.delete(m);
+                                    }
+                                }
                             }
                             break;
                         }
@@ -5012,7 +5319,9 @@ export class TacticalExecutor {
 
             // Seed ships are a hedge; never let them starve another claim this
             // star is the fastest source for (each needs one ship to leave on
-            // time), which would push it to a slower source.
+            // time), which would push it to a slower source. With S14 enabled,
+            // candidates riding on this carrier as deferred forks are passengers,
+            // not separate pending launches from `bestSrc`.
             const routeStars = new Set<number>();
             for (const w of wps) {
                 const i = starIndexOf.get(w.destination.toString());
@@ -5022,15 +5331,23 @@ export class TacticalExecutor {
             for (const c of candidates) {
                 if (routeStars.has(c.target)) continue;
                 if ((committedTargets.get(c.target) ?? 0) > 0) continue;
+                if (deferredByThisRoute.has(c.target)) continue;
                 if (fastestSrc[c.target] === bestSrc) pending++;
             }
             const seedRoom = Math.max(0, surplus - 1 - pending);
+            const postTruncDrops = Array.from(
+                combinedDropNeeds.values(),
+            ).reduce((a, b) => a + b, 0);
+            const contestPlusDrops =
+                this.cfg.deferForkClaimCarriers && contestMinShips > 1
+                    ? Math.min(surplus, contestMinShips + postTruncDrops)
+                    : contestMinShips;
             const send =
                 contestMinShips > 1
                     ? Math.min(
                           surplus,
                           Math.max(
-                              contestMinShips,
+                              contestPlusDrops,
                               1 +
                                   Math.min(
                                       Math.max(0, desiredShips - 1),
@@ -5043,14 +5360,20 @@ export class TacticalExecutor {
                           1 + Math.min(Math.max(0, desiredShips - 1), seedRoom),
                       );
 
-            // Only emit `drop 1` seed waypoints when the carrier has surplus ships
-            // to still arrive at the final `target` with >= 1 ship.
+            // Emit `drop` seed waypoints when the carrier has surplus ships to still
+            // arrive at the final `target` with >= 1 ship.
             let spareForDrops = Math.max(0, send - 1);
-            for (const m of bridgeDropIndices) {
-                if (spareForDrops <= 0) break;
-                wps[m].action = "drop";
-                wps[m].actionShips = 1;
-                spareForDrops--;
+            const dropEntries = Array.from(combinedDropNeeds.entries()).sort(
+                (a, b) => a[0] - b[0],
+            );
+            for (const [m, need] of dropEntries) {
+                if (spareForDrops <= 0 || m >= wps.length - 1) break;
+                const dropAmt = Math.min(spareForDrops, need);
+                if (dropAmt > 0) {
+                    wps[m].action = "drop";
+                    wps[m].actionShips = dropAmt;
+                    spareForDrops -= dropAmt;
+                }
             }
 
             const res = await this._launchShips(
@@ -5065,11 +5388,51 @@ export class TacticalExecutor {
             );
             if (res.launched) {
                 ownCarrierCount = res.ownCarrierCount;
-                for (const wp of wps) {
-                    const idx = stars.findIndex(
-                        (s) => s._id.toString() === wp.destination.toString(),
-                    );
-                    if (idx >= 0) committedTargets.set(idx, res.shipsSent);
+                let cumEta = 0;
+                let prevNode = bestSrc;
+                let remShips = res.shipsSent;
+                for (let wi = 0; wi < wps.length; wi++) {
+                    const wp = wps[wi];
+                    const idx =
+                        starIndexOf.get(wp.destination.toString()) ?? -1;
+                    if (idx >= 0) {
+                        committedTargets.set(idx, res.shipsSent);
+                        if (this.cfg.deferForkClaimCarriers) {
+                            cumEta += this._hopTicks(
+                                game,
+                                player,
+                                distMatrix,
+                                S,
+                                prevNode,
+                                idx,
+                            );
+                            const isLast = wi === wps.length - 1;
+                            let dropped = 0;
+                            if (isLast) {
+                                dropped = remShips;
+                            } else if (wp.action === "drop") {
+                                dropped = Math.min(
+                                    Math.max(0, remShips - 1),
+                                    Math.max(0, wp.actionShips ?? 0),
+                                );
+                                remShips -= dropped;
+                            }
+                            if (!stars[idx].ownedByPlayerId) {
+                                const prevEta = committedArrivalEta.get(idx);
+                                if (prevEta === undefined || cumEta < prevEta) {
+                                    committedArrivalEta.set(idx, cumEta);
+                                }
+                                if (dropped > 0) {
+                                    committedDropShipsAt.set(
+                                        idx,
+                                        (committedDropShipsAt.get(idx) ?? 0) +
+                                            dropped,
+                                    );
+                                }
+                            }
+                            prevNode = idx;
+                        }
+                    }
                 }
             }
         }
