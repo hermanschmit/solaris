@@ -19,7 +19,7 @@ import {
 } from "./diplomaticPolicy";
 import { hashWaypoints, normalizeWaypoints } from "./sharedSeat";
 import { SolarisHttpError, SolarisLiveClient } from "./solarisClient";
-import { LiveAction, LiveAlert } from "./types";
+import { CycleReserveState, LiveAction, LiveAlert } from "./types";
 
 export interface ShadowPlanOutput {
     actions: LiveAction[];
@@ -27,6 +27,114 @@ export interface ShadowPlanOutput {
     alerts: LiveAlert[];
     offenseTrace: TacticalOffenseTraceEntry[];
     cycleEcoHoldCredits?: number;
+    cycleEcoDeficitCredits?: number;
+    postExecCredits: number;
+}
+
+/**
+ * Computes the effective protected `cash_reserve` for the current tick using
+ * cycle-anchored accounting:
+ * - On a new cycle (`cycleIndex !== prev.cycleIndex` or no prior state), resets
+ *   the floor to the full `configuredReserve` so reserve refills happen on Tick 1
+ *   (paid proportionally by E/I/S) rather than exclusively out of Tick-19 Economy.
+ * - Mid-cycle, any external/human credit spend detected since `prev.lastPostExecCredits`
+ *   debits `effectiveFloor` down to `hardFloor` (`cash_floor`), so spending your
+ *   trade reserve on a tech trade does not steal Tick-19's `cycleEcoHold`.
+ * - Mid-cycle edits to `cash_reserve` adjust `effectiveFloor` by the exact delta.
+ */
+export function computeEffectiveCycleReserve(params: {
+    prev: CycleReserveState | null | undefined;
+    cycleIndex: number;
+    configuredReserve: number;
+    configuredFloor?: number;
+    liveCreditsBeforeExec: number;
+}): {
+    effectiveReserve: number;
+    externalSpendDetected: number;
+    isNewCycle: boolean;
+} {
+    const configuredReserve = Math.max(0, Math.floor(params.configuredReserve));
+    const hardFloor = Math.min(
+        configuredReserve,
+        Math.max(0, Math.floor(params.configuredFloor ?? 0)),
+    );
+    const liveCredits = Math.max(0, Math.floor(params.liveCreditsBeforeExec));
+    const prev = params.prev;
+
+    if (!prev || prev.cycleIndex !== params.cycleIndex) {
+        return {
+            effectiveReserve: configuredReserve,
+            externalSpendDetected: 0,
+            isNewCycle: true,
+        };
+    }
+
+    const deltaConfig = configuredReserve - Math.max(0, Math.floor(prev.configuredReserve));
+    let floor = Math.max(
+        hardFloor,
+        Math.min(configuredReserve, Math.floor(prev.effectiveFloor) + deltaConfig),
+    );
+    const externalSpendDetected =
+        prev.lastPostExecCredits != null
+            ? Math.max(0, Math.floor(prev.lastPostExecCredits) - liveCredits)
+            : 0;
+    if (externalSpendDetected > 0) {
+        floor = Math.max(hardFloor, floor - externalSpendDetected);
+    }
+    return {
+        effectiveReserve: floor,
+        externalSpendDetected,
+        isNewCycle: false,
+    };
+}
+
+/**
+ * Advances `CycleReserveState` after Admiral finishes planning/dispatching a tick.
+ * If Admiral itself dipped below `effectiveReserve` (e.g. emergency defense), the
+ * floor is also debited down to `postExecCredits` (clamped at `hardFloor`) so the
+ * emergency dip is refilled proportionally on next Tick 1 rather than starving Tick 19.
+ */
+export function advanceCycleReserveState(params: {
+    cycleIndex: number;
+    tick: number;
+    configuredReserve: number;
+    configuredFloor?: number;
+    effectiveReserveBeforeExec: number;
+    preExecCredits?: number;
+    postExecCredits: number;
+}): CycleReserveState {
+    const configuredReserve = Math.max(0, Math.floor(params.configuredReserve));
+    const hardFloor = Math.min(
+        configuredReserve,
+        Math.max(0, Math.floor(params.configuredFloor ?? 0)),
+    );
+    const effectiveBefore = Math.min(
+        configuredReserve,
+        Math.max(0, Math.floor(params.effectiveReserveBeforeExec)),
+    );
+    const postExec = Math.max(0, Math.floor(params.postExecCredits));
+    const preExec =
+        params.preExecCredits != null
+            ? Math.max(0, Math.floor(params.preExecCredits))
+            : undefined;
+    // Only debit `effectiveFloor` by credits Admiral actually spent from inside
+    // the reserved band (e.g. emergency defense dip). If the player simply began
+    // the tick below `effectiveBefore` and Admiral spent $0, keep the floor intact.
+    const admiralDip =
+        preExec != null
+            ? Math.max(0, Math.min(preExec, effectiveBefore) - postExec)
+            : Math.max(0, effectiveBefore - postExec);
+    const nextFloor = Math.max(
+        hardFloor,
+        Math.min(configuredReserve, effectiveBefore - admiralDip),
+    );
+    return {
+        cycleIndex: params.cycleIndex,
+        configuredReserve,
+        effectiveFloor: nextFloor,
+        lastPostExecCredits: postExec,
+        lastTick: params.tick,
+    };
 }
 
 export interface DispatchBatchResult {
@@ -90,6 +198,7 @@ export async function recordShadowTickActions(params: {
     bannedStarSpecialists?: ReadonlySet<number>;
     executorConfig?: Partial<TacticalExecutorConfig>;
     cycleEcoHoldCredits?: number;
+    cycleEcoDeficitCredits?: number;
     collectOffenseTrace?: boolean;
 }): Promise<ShadowPlanOutput> {
     const {
@@ -108,6 +217,7 @@ export async function recordShadowTickActions(params: {
     const alerts: LiveAlert[] = [];
     const offenseTrace: TacticalOffenseTraceEntry[] = [];
     let updatedCycleEcoHold: number | undefined = undefined;
+    let updatedCycleEcoDeficit: number | undefined = undefined;
 
     const emitAlert = (a: LiveAlert) => alerts.push(a);
 
@@ -358,6 +468,10 @@ export async function recordShadowTickActions(params: {
         cycleEcoHoldCredits: params.cycleEcoHoldCredits,
         onCycleEcoHoldChange: (credits) => {
             updatedCycleEcoHold = credits;
+        },
+        cycleEcoDeficitCredits: params.cycleEcoDeficitCredits,
+        onCycleEcoDeficitChange: (credits) => {
+            updatedCycleEcoDeficit = credits;
         },
         onOffenseTrace: params.collectOffenseTrace
             ? (entry) => offenseTrace.push(entry)
@@ -660,6 +774,8 @@ export async function recordShadowTickActions(params: {
         alerts,
         offenseTrace,
         cycleEcoHoldCredits: updatedCycleEcoHold,
+        cycleEcoDeficitCredits: updatedCycleEcoDeficit,
+        postExecCredits: Math.max(0, Math.floor(player.credits ?? 0)),
     };
 }
 

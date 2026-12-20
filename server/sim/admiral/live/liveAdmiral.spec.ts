@@ -12,8 +12,10 @@ import {
     LiveStateStore,
     PythonAdmiralBridge,
     SolarisLiveClient,
+    advanceCycleReserveState,
     buildDiplomaticPolicy,
     buildPeaceCancellationActions,
+    computeEffectiveCycleReserve,
     computeNextTickDate,
     computeResearchMasks,
     coordinateResearch,
@@ -3896,6 +3898,383 @@ describe("Live Diplomatic Admiral stack", () => {
             expect(
                 plan.actions.filter((a) => a.type === "BuildCarrier").length,
             ).toBe(0);
+        });
+    });
+
+    describe("Cycle-anchored cash_reserve, cash_floor & cross-cycle Economy deficit catch-up", () => {
+        it("parses optional cash_floor in AI Notes and debits cycle-anchored reserve on mid-cycle trades without starving Tick 19", () => {
+            const parsed = parseNotesDirectives(
+                "# === AI ===\ncash_reserve: 120\ncash_floor: 25\n# === END AI ===",
+                null,
+            );
+            expect(parsed.ok).toBeTrue();
+            expect(parsed.directives.cashReserve).toBe(120);
+            expect(parsed.directives.cashFloor).toBe(25);
+
+            const invalid = parseNotesDirectives(
+                "# === AI ===\ncash_floor: -10\n# === END AI ===",
+                parsed.directives,
+            );
+            expect(invalid.ok).toBeFalse();
+            expect(invalid.directives.cashFloor).toBe(25);
+
+            // Cycle 1 Tick 21 (new cycle): full cash_reserve = 100 protected.
+            const t21Calc = computeEffectiveCycleReserve({
+                prev: null,
+                cycleIndex: 1,
+                configuredReserve: 100,
+                configuredFloor: 20,
+                liveCreditsBeforeExec: 300,
+            });
+            expect(t21Calc.isNewCycle).toBeTrue();
+            expect(t21Calc.effectiveReserve).toBe(100);
+
+            // After Admiral spends $100 on Ind+Sci on Tick 21, bank is $200 ($100 reserve + $100 EcoHold).
+            const st21 = advanceCycleReserveState({
+                cycleIndex: 1,
+                tick: 21,
+                configuredReserve: 100,
+                configuredFloor: 20,
+                effectiveReserveBeforeExec: t21Calc.effectiveReserve,
+                postExecCredits: 200,
+            });
+            expect(st21.effectiveFloor).toBe(100);
+            expect(st21.lastPostExecCredits).toBe(200);
+
+            // Tick 28: human spends $100 on a tech trade -> bank drops 200 -> 100.
+            // Effective reserve debits down to cash_floor=20 (or 0 when cash_floor=0).
+            const t28WithFloor = computeEffectiveCycleReserve({
+                prev: st21,
+                cycleIndex: 1,
+                configuredReserve: 100,
+                configuredFloor: 20,
+                liveCreditsBeforeExec: 100,
+            });
+            expect(t28WithFloor.externalSpendDetected).toBe(100);
+            expect(t28WithFloor.effectiveReserve).toBe(20);
+
+            const t28NoFloor = computeEffectiveCycleReserve({
+                prev: st21,
+                cycleIndex: 1,
+                configuredReserve: 100,
+                configuredFloor: 0,
+                liveCreditsBeforeExec: 100,
+            });
+            expect(t28NoFloor.effectiveReserve).toBe(0);
+
+            // Mid-cycle Admiral emergency dip below effectiveFloor also debits floor.
+            const stEmergency = advanceCycleReserveState({
+                cycleIndex: 1,
+                tick: 30,
+                configuredReserve: 100,
+                configuredFloor: 0,
+                effectiveReserveBeforeExec: 100,
+                preExecCredits: 120,
+                postExecCredits: 40,
+            });
+            expect(stEmergency.effectiveFloor).toBe(40);
+
+            // Low starting cash with zero Admiral spend does NOT squash effectiveFloor.
+            const stLowStartNoSpend = advanceCycleReserveState({
+                cycleIndex: 2,
+                tick: 40,
+                configuredReserve: 100,
+                configuredFloor: 0,
+                effectiveReserveBeforeExec: 100,
+                preExecCredits: 50,
+                postExecCredits: 50,
+            });
+            expect(stLowStartNoSpend.effectiveFloor).toBe(100);
+
+            // Mid-cycle user directive raise (+50) raises effectiveFloor by +50 (clamped).
+            const raised = computeEffectiveCycleReserve({
+                prev: stEmergency,
+                cycleIndex: 1,
+                configuredReserve: 150,
+                configuredFloor: 0,
+                liveCreditsBeforeExec: 40,
+            });
+            expect(raised.effectiveReserve).toBe(90);
+
+            // Next cycle (cycleIndex=2): reserve resets back to full configuredReserve=100
+            // so the refill is shared proportionally by E/I/S on Tick 1.
+            const nextCycle = computeEffectiveCycleReserve({
+                prev: stEmergency,
+                cycleIndex: 2,
+                configuredReserve: 100,
+                configuredFloor: 0,
+                liveCreditsBeforeExec: 320,
+            });
+            expect(nextCycle.isNewCycle).toBeTrue();
+            expect(nextCycle.effectiveReserve).toBe(100);
+        });
+
+        it("preserves Tick-19 Economy when human spends cash_reserve mid-cycle", async () => {
+            const { engine, executor } = createShadowEngine();
+            engine.seed(905);
+            const game = await engine.createGame(
+                engine.loadSettings("standard"),
+            );
+            const prodTicks = game.settings.galaxy.productionTicks || 20;
+            const me = game.galaxy.players[0];
+            me.credits = 300; // $100 cash_reserve + $200 spendable -> 50/50/100 Sci/Ind/Eco
+            me.creditsSpecialists = 0;
+            game.state.tick = prodTicks + 1; // Cycle 1, Tick 1
+            game.galaxy.carriers = [];
+
+            const diplomacy = buildDiplomaticPolicy({
+                myPlayerId: me._id.toString(),
+                diplomaticStatuses: [],
+                players: game.galaxy.players.map((p) => ({
+                    _id: p._id.toString(),
+                    alias: p.alias,
+                })),
+                neutralBorderPosture: "defend",
+                tick: game.state.tick,
+            });
+            const decision = {
+                budgetSplit: [0.25, 0.25, 0.5, 0, 0],
+                attackDesire: new Array(game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(game.galaxy.stars.length).fill(0),
+            };
+            const mem1 = new SeatMemory(game.galaxy.stars.length);
+            mem1.update(engine, game, me);
+
+            const c1r1 = computeEffectiveCycleReserve({
+                prev: null,
+                cycleIndex: 1,
+                configuredReserve: 100,
+                configuredFloor: 0,
+                liveCreditsBeforeExec: me.credits,
+            });
+            const plan1 = await recordShadowTickActions({
+                engine,
+                executor,
+                shadowGame: game,
+                mySeatIndex: 0,
+                seatMemory: mem1,
+                view: mem1.view!,
+                decision,
+                researchActions: [],
+                diplomacy,
+                pinnedCarrierIds: new Set<string>(),
+                cashReserveCredits: c1r1.effectiveReserve,
+                scheduledActionCredits: 0,
+            });
+            expect(plan1.cycleEcoHoldCredits).toBe(100);
+            const reserveState1 = advanceCycleReserveState({
+                cycleIndex: 1,
+                tick: game.state.tick,
+                configuredReserve: 100,
+                configuredFloor: 0,
+                effectiveReserveBeforeExec: c1r1.effectiveReserve,
+                postExecCredits: plan1.postExecCredits,
+            });
+
+            // Human spends $100 on a tech trade mid-cycle!
+            const creditsAfterTrade = Math.max(0, plan1.postExecCredits - 100);
+            const c1r19 = computeEffectiveCycleReserve({
+                prev: reserveState1,
+                cycleIndex: 1,
+                configuredReserve: 100,
+                configuredFloor: 0,
+                liveCreditsBeforeExec: creditsAfterTrade,
+            });
+            expect(c1r19.externalSpendDetected).toBe(100);
+            expect(c1r19.effectiveReserve).toBe(0);
+
+            // Cycle 1, Tick 19: Economy MUST still receive its full ~$100 hold!
+            const { engine: eng19, executor: exec19 } = createShadowEngine();
+            const game19 = eng19.fromJSON(engine.toJSON(game));
+            game19.state.tick = 2 * prodTicks - 1;
+            const me19 = game19.galaxy.players[0];
+            me19.credits = creditsAfterTrade;
+            me19.creditsSpecialists = 0;
+            const mem19 = new SeatMemory(game19.galaxy.stars.length);
+            mem19.update(eng19, game19, me19);
+
+            const plan19 = await recordShadowTickActions({
+                engine: eng19,
+                executor: exec19,
+                shadowGame: game19,
+                mySeatIndex: 0,
+                seatMemory: mem19,
+                view: mem19.view!,
+                decision,
+                researchActions: [],
+                diplomacy,
+                pinnedCarrierIds: new Set<string>(),
+                cashReserveCredits: c1r19.effectiveReserve,
+                scheduledActionCredits: 0,
+                cycleEcoHoldCredits: plan1.cycleEcoHoldCredits,
+            });
+            const ecoSpent = creditsAfterTrade - plan19.postExecCredits;
+            expect(ecoSpent).toBeGreaterThan(50);
+            expect(plan19.cycleEcoDeficitCredits).toBe(0);
+        });
+
+        it("carries Tick-19 Economy shortfall across LiveStateStore and rebalances next cycle's Tick-1 E/I/S split", async () => {
+            const { engine, executor } = createShadowEngine();
+            engine.seed(906);
+            const game = await engine.createGame(
+                engine.loadSettings("standard"),
+            );
+            const prodTicks = game.settings.galaxy.productionTicks || 20;
+            const me = game.galaxy.players[0];
+            me.credits = 200;
+            me.creditsSpecialists = 0;
+            game.state.tick = prodTicks + 1;
+            game.galaxy.carriers = [];
+
+            const diplomacy = buildDiplomaticPolicy({
+                myPlayerId: me._id.toString(),
+                diplomaticStatuses: [],
+                players: game.galaxy.players.map((p) => ({
+                    _id: p._id.toString(),
+                    alias: p.alias,
+                })),
+                neutralBorderPosture: "defend",
+                tick: game.state.tick,
+            });
+            const decision = {
+                budgetSplit: [0.25, 0.25, 0.5, 0, 0],
+                attackDesire: new Array(game.galaxy.stars.length).fill(0),
+                garrisonTarget: new Array(game.galaxy.stars.length).fill(0),
+            };
+            const mem1 = new SeatMemory(game.galaxy.stars.length);
+            mem1.update(engine, game, me);
+
+            // Cycle 1 Tick 1: $200 -> 50 Sci / 50 Ind / 100 EcoHold.
+            const plan1 = await recordShadowTickActions({
+                engine,
+                executor,
+                shadowGame: game,
+                mySeatIndex: 0,
+                seatMemory: mem1,
+                view: mem1.view!,
+                decision,
+                researchActions: [],
+                diplomacy,
+                pinnedCarrierIds: new Set<string>(),
+                cashReserveCredits: 0,
+                scheduledActionCredits: 0,
+            });
+            expect(plan1.cycleEcoHoldCredits).toBe(100);
+
+            // Cycle 1 Tick 19: simulate mid-cycle emergency/overspend leaving only $40!
+            const { engine: eng19, executor: exec19 } = createShadowEngine();
+            const game19 = eng19.fromJSON(engine.toJSON(game));
+            game19.state.tick = 2 * prodTicks - 1;
+            const me19 = game19.galaxy.players[0];
+            me19.credits = 40;
+            me19.creditsSpecialists = 0;
+            const mem19 = new SeatMemory(game19.galaxy.stars.length);
+            mem19.update(eng19, game19, me19);
+
+            const plan19 = await recordShadowTickActions({
+                engine: eng19,
+                executor: exec19,
+                shadowGame: game19,
+                mySeatIndex: 0,
+                seatMemory: mem19,
+                view: mem19.view!,
+                decision,
+                researchActions: [],
+                diplomacy,
+                pinnedCarrierIds: new Set<string>(),
+                cashReserveCredits: 0,
+                scheduledActionCredits: 0,
+                cycleEcoHoldCredits: plan1.cycleEcoHoldCredits,
+            });
+            // Planned $100 EcoHold minus $40 available = $60 Economy deficit!
+            expect(plan19.cycleEcoDeficitCredits).toBe(60);
+
+            // Round-trip `cycleEcoDeficit` and `cycleReserveState` through SQLite LiveStateStore.
+            const tmpDir = fs.mkdtempSync(
+                path.join(os.tmpdir(), "admiral_eco_deficit_"),
+            );
+            try {
+                const dbPath = path.join(tmpDir, "state.db");
+                const store = new LiveStateStore(dbPath);
+                const state = store.load("g_deficit", me._id.toString());
+                state.cycleEcoDeficit = {
+                    credits: plan19.cycleEcoDeficitCredits!,
+                    updatedTick: game19.state.tick,
+                };
+                store.save(state);
+                store.close();
+
+                const store2 = new LiveStateStore(dbPath);
+                const reloaded = store2.load("g_deficit", me._id.toString());
+                store2.close();
+                expect(reloaded.cycleEcoDeficit).toEqual({
+                    credits: 60,
+                    updatedTick: game19.state.tick,
+                });
+
+                // Cycle 2 Tick 1 ($200 payout, 50/25/25 E/I/S):
+                // Catch-up shifts $60 from Tick-1 (Sci+Ind=$100) into Economy ->
+                // cycleEcoHold rises from $100 to $160, Tick-1 spend <= $40, deficit clears to 0!
+                const { engine: engNext, executor: execNext } =
+                    createShadowEngine();
+                const gameNext = engNext.fromJSON(engine.toJSON(game));
+                gameNext.state.tick = 2 * prodTicks + 1;
+                const meNext = gameNext.galaxy.players[0];
+                meNext.credits = 200;
+                meNext.creditsSpecialists = 0;
+                const memNext = new SeatMemory(gameNext.galaxy.stars.length);
+                memNext.update(engNext, gameNext, meNext);
+
+                const planNext = await recordShadowTickActions({
+                    engine: engNext,
+                    executor: execNext,
+                    shadowGame: gameNext,
+                    mySeatIndex: 0,
+                    seatMemory: memNext,
+                    view: memNext.view!,
+                    decision,
+                    researchActions: [],
+                    diplomacy,
+                    pinnedCarrierIds: new Set<string>(),
+                    cashReserveCredits: 0,
+                    scheduledActionCredits: 0,
+                    cycleEcoDeficitCredits: reloaded.cycleEcoDeficit!.credits,
+                });
+                expect(planNext.cycleEcoHoldCredits).toBe(160);
+                expect(planNext.cycleEcoDeficitCredits).toBe(0);
+                expect(planNext.postExecCredits).toBeGreaterThanOrEqual(160);
+
+                // Verify switch off (`ecoDeficitCatchup: false`) preserves exact legacy $100 hold.
+                const { engine: engOff, executor: execOff } =
+                    createShadowEngine();
+                const gameOff = engOff.fromJSON(engine.toJSON(game));
+                gameOff.state.tick = 2 * prodTicks + 1;
+                const meOff = gameOff.galaxy.players[0];
+                meOff.credits = 200;
+                meOff.creditsSpecialists = 0;
+                const memOff = new SeatMemory(gameOff.galaxy.stars.length);
+                memOff.update(engOff, gameOff, meOff);
+
+                const planOff = await recordShadowTickActions({
+                    engine: engOff,
+                    executor: execOff,
+                    shadowGame: gameOff,
+                    mySeatIndex: 0,
+                    seatMemory: memOff,
+                    view: memOff.view!,
+                    decision,
+                    researchActions: [],
+                    diplomacy,
+                    pinnedCarrierIds: new Set<string>(),
+                    cashReserveCredits: 0,
+                    scheduledActionCredits: 0,
+                    cycleEcoDeficitCredits: 60,
+                    executorConfig: { ecoDeficitCatchup: false },
+                });
+                expect(planOff.cycleEcoHoldCredits).toBe(100);
+            } finally {
+                fs.rmSync(tmpDir, { recursive: true, force: true });
+            }
         });
     });
 });

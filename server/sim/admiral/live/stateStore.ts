@@ -34,6 +34,8 @@ export function createEmptyPersistedState(
         seatMemory: null,
         beliefTracker: null,
         cycleEcoHold: null,
+        cycleReserveState: null,
+        cycleEcoDeficit: null,
         human: createEmptyHumanState(),
     };
 }

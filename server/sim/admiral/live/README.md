@@ -21,7 +21,7 @@ Live human-in-the-loop bridge for running **`Admiral`** (`TacticalExecutor` + `A
    - **Independent Session Login:** Logs in via `POST /api/auth/login` with its own session cookie so your browser tab is never logged out.
    - **Sequential Rate Limiter & `Idempotency-Key`:** Strict `concurrency = 1` queue (default `3 req/s`; use `2 req/s` for Two-Hybrid shared-IP Docker testing) with deterministic `Idempotency-Key` headers and automatic `400 ValidationError` stale-state abort + 1x re-plan.
    - **Human Carrier Pinning (`humanPinnedCarriers`):** Automatically protects `isGift === true`, `waypointsLooped === true`, `[H]`/`MANUAL`-prefixed, and GUI-created/modified carriers (plus a configurable idle grace window, default `2` ticks) so `Admiral` never strips ships off a carrier you are staging or gifting.
-   - **Protected Cash Reserve & `ignoreBulkUpgrade`:** Shields `cashReserveCredits + scheduledActionCredits` from Tick 1 & Tick 19 infrastructure upgrades and respects per-star `ignoreBulkUpgrade` toggles.
+   - **Cycle-Anchored Cash Reserve, `cash_floor`, Economy Catch-Up & `ignoreBulkUpgrade`:** Shields `cash_reserve + scheduledActionCredits` from Tick 1 upgrades, debits mid-cycle human/emergency reserve spending down to `cash_floor` (default `0`) for the remainder of the cycle so tech trades don't starve Tick-19 Economy (refilling proportionally across E/I/S on next Tick 1), carries any unpaid Tick-19 Economy shortfall (`ecoDeficitCatchup`) into the next cycle's E/I/S split, and respects per-star `ignoreBulkUpgrade` toggles.
    - **Instant Research Coordination:** Subscribes to Socket.IO `playerTechnologyReceived` to switch `researchingNow` / `researchQueue` within seconds when an ally trades you a tech, avoids researching techs an in-range formal ally already holds higher (`TRADE_OPPORTUNITY`), and respects manual GUI research selections (`humanResearchPin`).
    - **SQLite / JSON Persistence & Time-Machine Backfill:** Persists `SeatMemory`, `BeliefTracker`, `aiCommittedCarriers`, `humanPinnedCarriers`, and `dispatchedIdempotencyKeys` across restarts, and warms up fog/belief history via `GET /api/game/:gameId/galaxy?tick=T` when attaching mid-game.
 
@@ -45,7 +45,8 @@ Everything works through standard Solaris GUI controls (Diplomacy, Trade, Resear
 ```yaml
 # === AI ===
 mode: autonomous        # paused | advisor | approval | autonomous
-cash_reserve: 150       # credits Admiral must keep unspent for manual tech/credit trades
+cash_reserve: 150       # cycle-anchored credit reserve for manual tech/credit trades (refilled on Tick 1)
+cash_floor: 0           # optional hard credit floor kept even across Tick 19 Economy
 specialist_reserve: 3   # specialist tokens reserved for human or battle-swing emergency dips
 attack: [PlayerAliasX]  # covertly treat listed neutral player(s) as HOSTILE without declareEnemy
 truce: [(PlayerAliasY, 240)] # suspend attacks (even during war) until tick 240, or omit tick for indefinite truce

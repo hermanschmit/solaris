@@ -257,6 +257,19 @@ export function parseNotesDirectives(
                 }
                 break;
             }
+            case "cash_floor":
+            case "cashfloor": {
+                const n = Number(unquote(rawVal));
+                if (!Number.isFinite(n) || n < 0) {
+                    warnings.push(
+                        `Invalid cash_floor '${rawVal}' in AI Notes (expected non-negative number).`,
+                    );
+                    fatalError = true;
+                } else {
+                    parsed.cashFloor = Math.floor(n);
+                }
+                break;
+            }
             case "specialist_reserve":
             case "specialistreserve": {
                 const n = Number(unquote(rawVal));
