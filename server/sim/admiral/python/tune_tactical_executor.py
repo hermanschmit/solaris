@@ -79,7 +79,7 @@ SEARCH_SPACE: dict[str, tuple[str, float, float, float]] = {
     "defensiveSpecMinEmpireShare": ("float", 0.01, 1.0, 0.9022),
     "explorerDefensiveRush": ("bool", 0, 1, 1),
     "explorerRushMinEmpireShare": ("float", 0.01, 1.0, 0.8427),
-    "evacuateDebuffCarriers": ("bool", 0, 1, 0),
+    "evacuateDebuffCarriers": ("bool", 0, 1, 1),
     "scuttleDebuffMinEmpireShare": ("float", 0.01, 1.0, 0.2562),
     "evacuateAvoidC2c": ("bool", 0, 1, 0),
     "multiWaveDefense": ("bool", 0, 1, 1),
@@ -107,6 +107,7 @@ SEARCH_SPACE: dict[str, tuple[str, float, float, float]] = {
     "abortDoomedReinforcements": ("bool", 0, 1, 1),
     "reuseIdleCarriers": ("bool", 0, 1, 1),
     "idleCarrierPullMaxTicks": ("int", 0, 24, 12),
+    "protectUtilitySpecialists": ("bool", 0, 1, 1),
 }
 
 # Non-redundant tactical strategy parameters searched by `--tactical-only` (and
@@ -148,6 +149,7 @@ TACTICAL_SEARCH_KEYS: tuple[str, ...] = (
     "ecoDeficitMaxShiftFrac",
     "abortDoomedReinforcements",
     "idleCarrierPullMaxTicks",
+    "protectUtilitySpecialists",
 )
 
 

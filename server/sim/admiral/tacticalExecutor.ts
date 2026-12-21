@@ -219,6 +219,8 @@ export interface TacticalExecutorConfig {
     reuseIdleCarriers: boolean;
     // S17 max travel ticks to pull/reposition an idle carrier instead of buying a new carrier (0 disables)
     idleCarrierPullMaxTicks: number;
+    // S18: Protect non-combat utility specialists (Pathfinder, Explorer, Smuggler, Scrambler, Stellar Bomb, etc.) from enemy combat selection, buy a plain carrier instead when sole orbiting carrier, and evacuate them off attacked stars before combat
+    protectUtilitySpecialists: boolean;
 }
 
 interface EmpireScaleMetrics {
@@ -281,7 +283,7 @@ export const DEFAULT_TACTICAL_EXECUTOR_CONFIG: TacticalExecutorConfig = {
     defensiveSpecMinEmpireShare: 0.9022,
     explorerDefensiveRush: true,
     explorerRushMinEmpireShare: 0.8427,
-    evacuateDebuffCarriers: false,
+    evacuateDebuffCarriers: true,
     scuttleDebuffMinEmpireShare: 0.2562,
     evacuateAvoidC2c: false,
     multiWaveDefense: true,
@@ -309,6 +311,7 @@ export const DEFAULT_TACTICAL_EXECUTOR_CONFIG: TacticalExecutorConfig = {
     abortDoomedReinforcements: true,
     reuseIdleCarriers: true,
     idleCarrierPullMaxTicks: 12,
+    protectUtilitySpecialists: true,
 };
 
 /** Full-activation tactical scenario override used by synthetic unit scenario specs. */
@@ -345,6 +348,7 @@ export const ALL_TACTICAL_SCENARIOS_ON: Partial<TacticalExecutorConfig> = {
     abortDoomedReinforcements: true,
     reuseIdleCarriers: true,
     idleCarrierPullMaxTicks: 12,
+    protectUtilitySpecialists: true,
 };
 
 /** Exact legacy no-op values for all tactical scenario switches (bit-identical to pre-PR defaults). */
@@ -381,6 +385,7 @@ export const LEGACY_TACTICAL_SCENARIOS_OFF: Partial<TacticalExecutorConfig> = {
     abortDoomedReinforcements: false,
     reuseIdleCarriers: false,
     idleCarrierPullMaxTicks: 0,
+    protectUtilitySpecialists: false,
 };
 
 export interface TacticalOffenseTraceEntry {
@@ -1677,9 +1682,13 @@ export class TacticalExecutor {
                     continue;
                 }
 
-                // S3: Evacuate/scuttle orbiting negative-weapons carriers before combat
-                // so Raider/Explorer/Smuggler/Pirate debuffs don't sink star defense.
-                if (this.cfg.evacuateDebuffCarriers && wave.ticksUntil <= 3) {
+                // S3 / S18: Evacuate/scuttle orbiting negative-weapons carriers and
+                // evacuate non-combat utility specialists off threatened stars before combat.
+                if (
+                    (this.cfg.evacuateDebuffCarriers ||
+                        this.cfg.protectUtilitySpecialists) &&
+                    wave.ticksUntil <= 3
+                ) {
                     await this._evacuateDebuffCarriersAtStar(
                         game,
                         player,
@@ -1743,13 +1752,25 @@ export class TacticalExecutor {
                         if (u === defIdx || doomedStars.has(u)) continue;
                         const eta = ownGraph.ticks[u * S + defIdx];
                         if (eta <= wave.ticksUntil) {
+                            const idleList = idleCarriersAt.get(u);
                             const free = this._availableShipsAt(
                                 stars[u],
-                                idleCarriersAt.get(u),
+                                idleList,
                                 lockedShips[u],
                             );
+                            const hasSafeIdle =
+                                this.cfg.protectUtilitySpecialists &&
+                                eta >= wave.ticksUntil
+                                    ? (idleList ?? []).some(
+                                          (c) =>
+                                              !this._isNegativeWeaponsCarrier(
+                                                  game,
+                                                  c,
+                                              ),
+                                      )
+                                    : (idleList?.length ?? 0) > 0;
                             const canCarry =
-                                (idleCarriersAt.get(u)?.length ?? 0) > 0 ||
+                                hasSafeIdle ||
                                 this._canBuildCarrier(
                                     game,
                                     player,
@@ -2156,8 +2177,11 @@ export class TacticalExecutor {
                             0,
                             ownGraph.prev,
                         );
-                        const hadIdle =
-                            (idleCarriersAt.get(h.src)?.length ?? 0) > 0;
+                        const hadIdle = this.cfg.protectUtilitySpecialists
+                            ? (idleCarriersAt.get(h.src) ?? []).some(
+                                  (c) => !this._isUtilitySpecialistCarrier(game, c),
+                              )
+                            : (idleCarriersAt.get(h.src)?.length ?? 0) > 0;
                         let launchReserve = protectedCash;
                         let dippingNow = false;
                         if (
@@ -2191,6 +2215,9 @@ export class TacticalExecutor {
                             idleCarriersAt,
                             ownCarrierCount,
                             launchReserve,
+                            h.eta >= wave.ticksUntil
+                                ? "defense_at_impact"
+                                : "defense_early",
                         );
                         if (launched.launched) {
                             if (dippingNow) {
@@ -2645,6 +2672,44 @@ export class TacticalExecutor {
         return false;
     }
 
+    /**
+     * S18: Returns true for non-combat utility carrier specialists that should be
+     * kept out of combat when possible: all negative-weapons carriers (Admiral,
+     * Smuggler, Explorer, Raider, Pirate, Marauder) plus 0-weapon utility carriers
+     * without combat bonuses (Pathfinder, Scrambler, Warp Stabilizer, Coward,
+     * Stellar Bomb). Returns false for plain carriers and combat specialists
+     * (Lieutenant, Colonel, General, Destroyer, Infiltrator, Saboteur, Joker,
+     * War Hero, Siege Breaker, Plunderer).
+     */
+    private _isUtilitySpecialistCarrier(game: Game, carrier: Carrier): boolean {
+        if (carrier.specialistId == null) return false;
+        const spec = this.container.specialistService.getByIdCarrier(
+            carrier.specialistId,
+        );
+        if (!spec?.modifiers) return false;
+        const loc = (spec.modifiers.local ?? {}) as any;
+        const sp = (spec.modifiers.special ?? {}) as any;
+        if (
+            (loc.weapons ?? 0) < 0 ||
+            (loc.carrierToStarCombat?.defender?.weapons ?? 0) < 0 ||
+            (loc.carrierToStarCombat?.attacker?.weapons ?? 0) < 0
+        ) {
+            return true;
+        }
+        if (
+            (loc.weapons ?? 0) > 0 ||
+            (loc.carrierToStarCombat?.attacker?.weapons ?? 0) > 0 ||
+            (loc.carrierToStarCombat?.defender?.weapons ?? 0) > 0 ||
+            Boolean(loc.carrierToStarCombat?.attacker?.perAlly) ||
+            (sp.deductEnemyWeapons ?? 0) > 0 ||
+            Boolean(sp.combatSwapWeaponsTechnology) ||
+            (sp.starCaptureRewardMultiplier ?? 0) > 1
+        ) {
+            return false;
+        }
+        return true;
+    }
+
     private _shipsNeededToHold(
         game: Game,
         player: Player,
@@ -2656,7 +2721,9 @@ export class TacticalExecutor {
     ): number {
         const pid = player._id.toString();
         const ignoreDeparting =
-            this.cfg.evacuateDebuffCarriers || this.cfg.explorerDefensiveRush;
+            this.cfg.evacuateDebuffCarriers ||
+            this.cfg.explorerDefensiveRush ||
+            this.cfg.protectUtilitySpecialists;
         const orbitingFriendly = game.galaxy.carriers.filter(
             (c) =>
                 c.orbiting?.toString() === defStar._id.toString() &&
@@ -2839,7 +2906,9 @@ export class TacticalExecutor {
     ): number {
         const pid = player._id.toString();
         const ignoreDeparting =
-            this.cfg.evacuateDebuffCarriers || this.cfg.explorerDefensiveRush;
+            this.cfg.evacuateDebuffCarriers ||
+            this.cfg.explorerDefensiveRush ||
+            this.cfg.protectUtilitySpecialists;
         const orbitingFriendly = game.galaxy.carriers.filter(
             (c) =>
                 c.orbiting?.toString() === defStar._id.toString() &&
@@ -3021,17 +3090,29 @@ export class TacticalExecutor {
         const defStar = stars[defIdx];
         const defId = defStar._id.toString();
 
-        const debuffCarriers = game.galaxy.carriers.filter(
-            (c) =>
-                c.orbiting?.toString() === defId &&
-                c.ownedByPlayerId?.toString() === pid &&
-                !c.isGift &&
-                !this._isCarrierPinned(c) &&
-                (!c.waypoints ||
-                    c.waypoints.length === 0 ||
-                    (c.waypoints[0].delayTicks ?? 0) > 0) &&
-                this._isNegativeWeaponsCarrier(game, c),
-        );
+        const sds = this.container.starDataService;
+        const debuffCarriers = game.galaxy.carriers.filter((c) => {
+            if (
+                c.orbiting?.toString() !== defId ||
+                c.ownedByPlayerId?.toString() !== pid ||
+                c.isGift ||
+                this._isCarrierPinned(c) ||
+                (c.waypoints &&
+                    c.waypoints.length > 0 &&
+                    (c.waypoints[0].delayTicks ?? 0) <= 0)
+            ) {
+                return false;
+            }
+            const isNegWep = this._isNegativeWeaponsCarrier(game, c);
+            if (this.cfg.evacuateDebuffCarriers && isNegWep) return true;
+            if (
+                this.cfg.protectUtilitySpecialists &&
+                this._isUtilitySpecialistCarrier(game, c)
+            ) {
+                return true;
+            }
+            return false;
+        });
         if (!debuffCarriers.length) return;
 
         // Avoid flying head-on into inbound enemy carriers if C2C is enabled.
@@ -3044,26 +3125,7 @@ export class TacticalExecutor {
         }
 
         for (const c of debuffCarriers) {
-            // Transfer all but 1 ship to the defended star first.
-            if ((c.ships ?? 1) > 1) {
-                const drop = (c.ships ?? 1) - 1;
-                const newStarShips =
-                    Math.floor(defStar.shipsActual ?? defStar.ships ?? 0) + drop;
-                try {
-                    await this.container.shipTransferService.transfer(
-                        game,
-                        player,
-                        c._id,
-                        1,
-                        defStar._id,
-                        newStarShips,
-                        false,
-                    );
-                } catch (e: any) {
-                    if (!(e instanceof ValidationError)) throw e;
-                }
-            }
-
+            const isNegWep = this._isNegativeWeaponsCarrier(game, c);
             const cSpec =
                 c.specialistId != null
                     ? this.container.specialistService.getByIdCarrier(
@@ -3086,12 +3148,40 @@ export class TacticalExecutor {
             for (const v of ownStarIndices) {
                 if (v === defIdx || doomedStars.has(v)) continue;
                 const d = distMatrix[defIdx * S + v];
-                if (d > cHsDist) continue;
+                const inRange =
+                    d <= cHsDist || sds.isStarPairWormHole(defStar, stars[v]);
+                if (!inRange) continue;
                 const isBlocked = blockedSources.has(stars[v]._id.toString());
                 const scoreDist = isBlocked ? d + 1e9 : d;
                 if (scoreDist < bestDist) {
                     bestDist = scoreDist;
                     bestEsc = v;
+                }
+            }
+
+            // 0-weapon utility specialists (e.g. Pathfinder, Stellar Bomb) do not debuff
+            // defense — if no safe escape neighbor exists, leave them untouched (never scuttle).
+            if (!isNegWep && bestEsc < 0) {
+                continue;
+            }
+
+            // Transfer all but 1 ship to the defended star first.
+            if ((c.ships ?? 1) > 1) {
+                const drop = (c.ships ?? 1) - 1;
+                const newStarShips =
+                    Math.floor(defStar.shipsActual ?? defStar.ships ?? 0) + drop;
+                try {
+                    await this.container.shipTransferService.transfer(
+                        game,
+                        player,
+                        c._id,
+                        1,
+                        defStar._id,
+                        newStarShips,
+                        false,
+                    );
+                } catch (e: any) {
+                    if (!(e instanceof ValidationError)) throw e;
                 }
             }
 
@@ -3118,6 +3208,8 @@ export class TacticalExecutor {
                     if (!(e instanceof ValidationError)) throw e;
                 }
             } else if (
+                isNegWep &&
+                this.cfg.evacuateDebuffCarriers &&
                 wave.ticksUntil <= 1 &&
                 this.cfg.scuttleDebuffMinEmpireShare < 1.0 &&
                 (defStar.ships ?? 0) >=
@@ -3129,7 +3221,7 @@ export class TacticalExecutor {
                         ),
                     )
             ) {
-                // Mark carrier scuttled in memory (Solaris GameTickService._scuttleCarriers removes it).
+                // Mark negative-weapons carrier scuttled in memory (Solaris GameTickService._scuttleCarriers removes it).
                 c.isScuttled = true;
             }
 
@@ -4012,6 +4104,7 @@ export class TacticalExecutor {
         idleCarriersAt: Map<number, Carrier[]>,
         ownCarrierCount: number,
         reserveCredits: number,
+        missionKind: "auto" | "defense_at_impact" | "defense_early" = "auto",
     ): Promise<{
         launched: boolean;
         carrier: Carrier | null;
@@ -4029,16 +4122,88 @@ export class TacticalExecutor {
         const star = game.galaxy.stars[srcIdx];
         const idle = idleCarriersAt.get(srcIdx);
         let carrier: Carrier | undefined;
-        if (this.cfg.stripNegativeWeaponCarriers && idle && idle.length > 1) {
-            const lastDestId =
-                waypoints[waypoints.length - 1].destination.toString();
-            const destStar = game.galaxy.stars.find(
-                (s) => s._id.toString() === lastDestId,
-            );
-            const isEnemyDest =
-                destStar != null &&
-                this._isEnemy(game, player, destStar.ownedByPlayerId);
-            if (isEnemyDest) {
+        const lastDestId =
+            waypoints[waypoints.length - 1].destination.toString();
+        const destStar = game.galaxy.stars.find(
+            (s) => s._id.toString() === lastDestId,
+        );
+        const isEnemyDest =
+            destStar != null &&
+            this._isEnemy(game, player, destStar.ownedByPlayerId);
+        const isDefenseMission =
+            missionKind === "defense_at_impact" ||
+            missionKind === "defense_early";
+
+        if (
+            this.cfg.protectUtilitySpecialists &&
+            (isEnemyDest || isDefenseMission)
+        ) {
+            // S18 (Gaps #1 & #2): Never pick a utility specialist (negative-weapon OR
+            // 0-weapon like Pathfinder/Scrambler/Stellar Bomb) while any plain or
+            // combat carrier orbits `srcIdx`.
+            if (idle && idle.length > 0) {
+                let safeIdx = -1;
+                if (isDefenseMission) {
+                    // For defense, prefer a plain carrier first, then any non-utility carrier.
+                    safeIdx = idle.findIndex((c) => c.specialistId == null);
+                    if (safeIdx < 0) {
+                        safeIdx = idle.findIndex(
+                            (c) => !this._isUtilitySpecialistCarrier(game, c),
+                        );
+                    }
+                } else {
+                    // For enemy assaults, pick any non-utility carrier (combat specialist or plain).
+                    safeIdx = idle.findIndex(
+                        (c) => !this._isUtilitySpecialistCarrier(game, c),
+                    );
+                }
+                if (safeIdx >= 0) {
+                    carrier = idle.splice(safeIdx, 1)[0];
+                }
+            }
+            // If only utility specialist(s) remain in `idle`:
+            // - For enemy assaults: leave `carrier = undefined` so we buy a plain $25
+            //   carrier below (or refuse the assault if unaffordable) rather than
+            //   sacrificing a token utility specialist or debuffing combat.
+            // - For defense: prefer buying a plain $25 carrier if affordable; only fall
+            //   back to an orbiting utility carrier on zero-cash emergencies when it
+            //   won't debuff defense at impact.
+            if (
+                !carrier &&
+                isDefenseMission &&
+                idle &&
+                idle.length > 0 &&
+                !this._canBuildCarrier(
+                    game,
+                    player,
+                    star,
+                    ownCarrierCount,
+                    reserveCredits,
+                )
+            ) {
+                const fallbackIdx =
+                    missionKind === "defense_at_impact"
+                        ? idle.findIndex(
+                              (c) => !this._isNegativeWeaponsCarrier(game, c),
+                          )
+                        : idle.findIndex(
+                              (c) => !this._isNegativeWeaponsCarrier(game, c),
+                          ) >= 0
+                          ? idle.findIndex(
+                                (c) => !this._isNegativeWeaponsCarrier(game, c),
+                            )
+                          : 0;
+                if (fallbackIdx >= 0) {
+                    carrier = idle.splice(fallbackIdx, 1)[0];
+                }
+            }
+        } else {
+            if (
+                this.cfg.stripNegativeWeaponCarriers &&
+                idle &&
+                idle.length > 1 &&
+                isEnemyDest
+            ) {
                 const safeIdx = idle.findIndex((c) => {
                     if (c.specialistId == null) return true;
                     const spec =
@@ -4051,9 +4216,9 @@ export class TacticalExecutor {
                     carrier = idle.splice(safeIdx, 1)[0];
                 }
             }
-        }
-        if (!carrier) {
-            carrier = idle?.shift();
+            if (!carrier) {
+                carrier = idle?.shift();
+            }
         }
         if (
             this.cfg.stripNegativeWeaponCarriers &&
@@ -7822,13 +7987,19 @@ export class TacticalExecutor {
             for (const l of launchers) {
                 const guard = computeGuard(l.src, target);
                 const reserve = Math.max(lockedShips[l.src], guard);
+                const rawIdle = idleCarriersAt.get(l.src);
+                const combatIdle = this.cfg.protectUtilitySpecialists
+                    ? (rawIdle ?? []).filter(
+                          (c) => !this._isUtilitySpecialistCarrier(game, c),
+                      )
+                    : rawIdle;
                 const surplus = this._availableShipsAt(
                     stars[l.src],
-                    idleCarriersAt.get(l.src),
+                    combatIdle,
                     reserve,
                 );
                 if (surplus < 2) continue;
-                const hasIdle = (idleCarriersAt.get(l.src)?.length ?? 0) > 0;
+                const hasIdle = (combatIdle?.length ?? 0) > 0;
                 availLaunchers.push({
                     src: l.src,
                     eta: l.eta,
@@ -8108,7 +8279,13 @@ export class TacticalExecutor {
 
                 for (const u of ownStarIndices) {
                     if (doomedStars.has(u) || directSet.has(u)) continue;
-                    const hasIdle = (idleCarriersAt.get(u)?.length ?? 0) > 0;
+                    const rawIdle = idleCarriersAt.get(u);
+                    const combatIdle = this.cfg.protectUtilitySpecialists
+                        ? (rawIdle ?? []).filter(
+                              (c) => !this._isUtilitySpecialistCarrier(game, c),
+                          )
+                        : rawIdle;
+                    const hasIdle = (combatIdle?.length ?? 0) > 0;
                     if (
                         !hasIdle &&
                         !this._canBuildCarrier(
@@ -8127,7 +8304,7 @@ export class TacticalExecutor {
                             : 0;
                     const surplus = this._availableShipsAt(
                         stars[u],
-                        idleCarriersAt.get(u),
+                        combatIdle,
                         Math.max(lockedShips[u], guard),
                     );
                     if (surplus < 10) continue;
@@ -8561,14 +8738,24 @@ export class TacticalExecutor {
                     }
 
                     // Ensure we can afford carriers for both prongs before launching either.
+                    const hasCombatIdleAt = (sIdx: number) =>
+                        this.cfg.protectUtilitySpecialists
+                            ? (idleCarriersAt.get(sIdx) ?? []).some(
+                                  (c) =>
+                                      !this._isUtilitySpecialistCarrier(
+                                          game,
+                                          c,
+                                      ),
+                              )
+                            : (idleCarriersAt.get(sIdx)?.length ?? 0) > 0;
                     let buysNeeded = 0;
                     for (const l of aLaunch) {
-                        if ((idleCarriersAt.get(l.src)?.length ?? 0) === 0) {
+                        if (!hasCombatIdleAt(l.src)) {
                             buysNeeded++;
                         }
                     }
                     for (const l of bLaunch) {
-                        if ((idleCarriersAt.get(l.src)?.length ?? 0) === 0) {
+                        if (!hasCombatIdleAt(l.src)) {
                             buysNeeded++;
                         }
                     }

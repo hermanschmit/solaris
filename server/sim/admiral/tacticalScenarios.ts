@@ -5930,6 +5930,364 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
             };
         },
     },
+    {
+        id: "s18-buy-plain-carrier-instead-of-risking-sole-pathfinder",
+        title: "S18: Buy plain carrier instead of sending sole Pathfinder into combat",
+        category: "defensive-specialist",
+        description:
+            "S18: When a Pathfinder is the sole orbiting carrier on a launch star with affordable credits, Admiral leaves the Pathfinder parked safely and buys a plain $25 carrier to execute the enemy assault.",
+        setup: (speed) => ({
+            seed: 1801,
+            tick: 25,
+            players: {
+                0: { credits: 100, weapons: 2, hyperspace: 1, scanning: 3 },
+                1: { credits: 0, weapons: 2, hyperspace: 1, scanning: 3 },
+            },
+            stars: [
+                {
+                    key: "LaunchStar",
+                    owner: 0,
+                    x: 0,
+                    y: 0,
+                    ships: 60,
+                    homeStar: true,
+                    infrastructure: { economy: 2, industry: 2, science: 0 },
+                },
+                {
+                    key: "EnemyTarget",
+                    owner: 1,
+                    x: speed * 5,
+                    y: 0,
+                    ships: 8,
+                    homeStar: true,
+                    infrastructure: { economy: 1, industry: 0, science: 0 },
+                },
+            ],
+            carriers: [
+                {
+                    key: "MyPathfinder",
+                    owner: 0,
+                    ships: 1,
+                    orbiting: "LaunchStar",
+                    specialistId: 14, // Pathfinder (+1 HS, 0 wep)
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 6,
+            decision0: (ctx) => {
+                const desire = new Array(ctx.game.galaxy.stars.length).fill(0);
+                desire[ctx.starIndex("EnemyTarget")] = 10.0;
+                return {
+                    attackDesire: desire,
+                    budgetSplit: [0, 0, 0, 0, 1],
+                    garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(
+                        0,
+                    ),
+                    autoCarrierSpecialist: false,
+                };
+            },
+        }),
+        verifyBaseline: async (build) => {
+            // Legacy (protectUtilitySpecialists: false): grabs sole MyPathfinder and sends it into EnemyTarget.
+            const b = await build();
+            const execLegacy = new TacticalExecutor(b.env.engine.container);
+            execLegacy.setConfig({ protectUtilitySpecialists: false });
+            const desire = new Array(b.game.galaxy.stars.length).fill(0);
+            desire[b.starIndex("EnemyTarget")] = 10.0;
+            await execLegacy.executeTick(b.game, b.p0, {
+                attackDesire: desire,
+                budgetSplit: [0, 0, 0, 0, 1],
+                garrisonTarget: new Array(b.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            });
+            const pf = b.game.galaxy.carriers.find(
+                (c) => c.name === "MyPathfinder",
+            );
+            const sentPfToEnemy =
+                pf != null &&
+                pf.waypoints?.some(
+                    (w) =>
+                        w.destination.toString() ===
+                        b.star("EnemyTarget")._id.toString(),
+                );
+            if (!sentPfToEnemy) {
+                throw new Error(
+                    `Baseline failed: expected legacy _launchShips to send sole MyPathfinder to EnemyTarget`,
+                );
+            }
+        },
+        evaluate: (ctx) => {
+            const pf = ctx.game.galaxy.carriers.find(
+                (c) => c.name === "MyPathfinder",
+            );
+            const enemyId = ctx.star("EnemyTarget")._id.toString();
+            const pfSafe =
+                pf != null &&
+                pf.orbiting?.toString() !== enemyId &&
+                !(pf.waypoints ?? []).some(
+                    (w) => w.destination.toString() === enemyId,
+                );
+            const captured = owns(ctx.star("EnemyTarget"), ctx.p0);
+            const passed = captured && pfSafe;
+            return {
+                passed,
+                summary: passed
+                    ? `Bought plain carrier to capture EnemyTarget while keeping MyPathfinder out of combat`
+                    : `Failed: captured=${captured}, pfSafe=${pfSafe}, pfOrbiting=${pf?.orbiting}`,
+                details: { captured, pfSafe },
+            };
+        },
+    },
+    {
+        id: "s18-prefer-plain-carrier-over-pathfinder-in-combat",
+        title: "S18: Prefer plain carrier over 0-weapon Pathfinder when both orbit",
+        category: "defensive-specialist",
+        description:
+            "S18: When both a Pathfinder (listed first) and a plain carrier orbit a launch star with 0 credits, Admiral picks the plain carrier for the enemy assault and keeps the Pathfinder parked.",
+        setup: (speed) => ({
+            seed: 1802,
+            tick: 25,
+            players: {
+                0: { credits: 0, weapons: 2, hyperspace: 1, scanning: 3 },
+                1: { credits: 0, weapons: 2, hyperspace: 1, scanning: 3 },
+            },
+            stars: [
+                {
+                    key: "LaunchStar",
+                    owner: 0,
+                    x: 0,
+                    y: 0,
+                    ships: 60,
+                    homeStar: true,
+                    infrastructure: { economy: 2, industry: 2, science: 0 },
+                },
+                {
+                    key: "EnemyTarget",
+                    owner: 1,
+                    x: speed * 5,
+                    y: 0,
+                    ships: 8,
+                    homeStar: true,
+                    infrastructure: { economy: 1, industry: 0, science: 0 },
+                },
+            ],
+            carriers: [
+                {
+                    key: "MyPathfinder",
+                    owner: 0,
+                    ships: 1,
+                    orbiting: "LaunchStar",
+                    specialistId: 14, // Pathfinder listed FIRST in idle array
+                },
+                {
+                    key: "PlainCar",
+                    owner: 0,
+                    ships: 1,
+                    orbiting: "LaunchStar",
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 5,
+            decision0: (ctx) => {
+                const desire = new Array(ctx.game.galaxy.stars.length).fill(0);
+                desire[ctx.starIndex("EnemyTarget")] = 10.0;
+                return {
+                    attackDesire: desire,
+                    budgetSplit: [0, 0, 0, 0, 1],
+                    garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(
+                        0,
+                    ),
+                    autoCarrierSpecialist: false,
+                };
+            },
+        }),
+        verifyBaseline: async (build) => {
+            // Legacy (protectUtilitySpecialists: false): weapons >= 0 treats Pathfinder
+            // identically to PlainCar, picking MyPathfinder at index 0.
+            const b = await build();
+            const execLegacy = new TacticalExecutor(b.env.engine.container);
+            execLegacy.setConfig({ protectUtilitySpecialists: false });
+            const desire = new Array(b.game.galaxy.stars.length).fill(0);
+            desire[b.starIndex("EnemyTarget")] = 10.0;
+            await execLegacy.executeTick(b.game, b.p0, {
+                attackDesire: desire,
+                budgetSplit: [0, 0, 0, 0, 1],
+                garrisonTarget: new Array(b.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            });
+            const pf = b.game.galaxy.carriers.find(
+                (c) => c.name === "MyPathfinder",
+            );
+            const sentPfToEnemy =
+                pf != null &&
+                pf.waypoints?.some(
+                    (w) =>
+                        w.destination.toString() ===
+                        b.star("EnemyTarget")._id.toString(),
+                );
+            if (!sentPfToEnemy) {
+                throw new Error(
+                    `Baseline failed: expected legacy selection (weapons >= 0) to pick MyPathfinder ahead of PlainCar`,
+                );
+            }
+        },
+        evaluate: (ctx) => {
+            const pf = ctx.game.galaxy.carriers.find(
+                (c) => c.name === "MyPathfinder",
+            );
+            const plain = ctx.game.galaxy.carriers.find(
+                (c) => c.name === "PlainCar",
+            );
+            const enemyId = ctx.star("EnemyTarget")._id.toString();
+            const pfSafe =
+                pf != null &&
+                pf.orbiting?.toString() !== enemyId &&
+                !(pf.waypoints ?? []).some(
+                    (w) => w.destination.toString() === enemyId,
+                );
+            const plainUsed =
+                plain != null &&
+                (plain.orbiting?.toString() === enemyId ||
+                    (plain.waypoints ?? []).some(
+                        (w) => w.destination.toString() === enemyId,
+                    ));
+            const captured = owns(ctx.star("EnemyTarget"), ctx.p0);
+            const passed = captured && pfSafe && plainUsed;
+            return {
+                passed,
+                summary: passed
+                    ? `Selected PlainCar over MyPathfinder for EnemyTarget assault`
+                    : `Failed: captured=${captured}, pfSafe=${pfSafe}, plainUsed=${plainUsed}`,
+                details: { captured, pfSafe, plainUsed },
+            };
+        },
+    },
+    {
+        id: "s18-evacuate-pathfinder-from-attacked-star-before-combat",
+        title: "S18: Evacuate 0-weapon Pathfinder off attacked star before combat",
+        category: "defensive-specialist",
+        description:
+            "S18: A Pathfinder orbiting an attacked star drops its excess ships onto the star and evacuates to SafeRear before enemy impact instead of sitting in combat orbit.",
+        setup: (speed) => ({
+            seed: 1803,
+            tick: 25,
+            players: {
+                0: { credits: 0, weapons: 2, hyperspace: 1, scanning: 3 },
+                1: { credits: 0, weapons: 2, hyperspace: 1, scanning: 3 },
+            },
+            stars: [
+                {
+                    key: "SafeRear",
+                    owner: 0,
+                    x: 0,
+                    y: 0,
+                    ships: 10,
+                    homeStar: true,
+                    infrastructure: { economy: 2, industry: 1, science: 0 },
+                },
+                {
+                    key: "ThreatenedStar",
+                    owner: 0,
+                    x: speed * 5,
+                    y: 0,
+                    ships: 25,
+                    infrastructure: { economy: 1, industry: 0, science: 0 },
+                },
+                {
+                    key: "EnemyBase",
+                    owner: 1,
+                    x: speed * 10,
+                    y: 0,
+                    ships: 10,
+                    homeStar: true,
+                    infrastructure: { economy: 2, industry: 1, science: 0 },
+                },
+            ],
+            carriers: [
+                {
+                    key: "MyPathfinder",
+                    owner: 0,
+                    ships: 8,
+                    orbiting: "ThreatenedStar",
+                    specialistId: 14, // Pathfinder (0 weapons)
+                },
+                {
+                    key: "EnemyWave",
+                    owner: 1,
+                    ships: 20,
+                    // ETA 2 to ThreatenedStar; ThreatenedStar holds easily, but legacy leaves Pathfinder sitting in combat orbit.
+                    x: speed * 7,
+                    y: 0,
+                    waypoints: [
+                        {
+                            source: "EnemyBase",
+                            destination: "ThreatenedStar",
+                            action: "dropAll",
+                        },
+                    ],
+                },
+            ],
+            opponentMode: "scripted",
+            ticks: 7,
+            decision0: (ctx) => ({
+                attackDesire: new Array(ctx.game.galaxy.stars.length).fill(0),
+                budgetSplit: [0, 0, 0, 0, 1],
+                garrisonTarget: new Array(ctx.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            }),
+        }),
+        verifyBaseline: async (build) => {
+            // Legacy (protectUtilitySpecialists: false, evacuateDebuffCarriers: true):
+            // Pathfinder has weapons === 0 so S3 ignores it and leaves it orbiting ThreatenedStar.
+            const b = await build();
+            const execLegacy = new TacticalExecutor(b.env.engine.container);
+            execLegacy.setConfig({
+                evacuateDebuffCarriers: true,
+                protectUtilitySpecialists: false,
+            });
+            await execLegacy.executeTick(b.game, b.p0, {
+                attackDesire: new Array(b.game.galaxy.stars.length).fill(0),
+                budgetSplit: [0, 0, 0, 0, 1],
+                garrisonTarget: new Array(b.game.galaxy.stars.length).fill(0),
+                autoCarrierSpecialist: false,
+            });
+            const pf = b.game.galaxy.carriers.find(
+                (c) => c.name === "MyPathfinder",
+            );
+            const leftInOrbit =
+                pf != null &&
+                pf.orbiting?.toString() ===
+                    b.star("ThreatenedStar")._id.toString() &&
+                (!pf.waypoints || pf.waypoints.length === 0);
+            if (!leftInOrbit) {
+                throw new Error(
+                    `Baseline failed: expected legacy S3-only config to leave 0-weapon MyPathfinder orbiting ThreatenedStar`,
+                );
+            }
+        },
+        evaluate: (ctx) => {
+            const p0Id = ctx.p0._id.toString();
+            const pf = ctx.game.galaxy.carriers.find(
+                (c) =>
+                    c.ownedByPlayerId?.toString() === p0Id &&
+                    c.name === "MyPathfinder",
+            );
+            const threatenedId = ctx.star("ThreatenedStar")._id.toString();
+            const evacuated =
+                pf != null &&
+                !pf.isScuttled &&
+                pf.orbiting?.toString() !== threatenedId;
+            const starHeld = owns(ctx.star("ThreatenedStar"), ctx.p0);
+            const passed = evacuated && starHeld;
+            return {
+                passed,
+                summary: passed
+                    ? `Evacuated MyPathfinder off ThreatenedStar while holding star (pfOrbiting=${pf?.orbiting}, ships=${pf?.ships})`
+                    : `Failed: evacuated=${evacuated}, starHeld=${starHeld}, pfOrbiting=${pf?.orbiting}`,
+                details: { evacuated, starHeld, pfShips: pf?.ships },
+            };
+        },
+    },
 ];
 
 // Standalone CLI scorecard runner
