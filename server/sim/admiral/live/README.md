@@ -44,16 +44,19 @@ Everything works through standard Solaris GUI controls (Diplomacy, Trade, Resear
 
 ```yaml
 # === AI ===
-mode: autonomous        # paused | advisor | approval | autonomous
+mode: autonomous        # paused | advisor | approval | autonomous | override
 cash_reserve: 150       # cycle-anchored credit reserve for manual tech/credit trades (refilled on Tick 1)
 cash_floor: 0           # optional hard credit floor kept even across Tick 19 Economy
 specialist_reserve: 3   # specialist tokens reserved for human or battle-swing emergency dips
+auto_ready: false       # true | false (turn-based auto-ready)
 attack: [PlayerAliasX]  # covertly treat listed neutral player(s) as HOSTILE without declareEnemy
 truce: [(PlayerAliasY, 240)] # suspend attacks (even during war) until tick 240, or omit tick for indefinite truce
 expect_tech: [weapons]  # promised by an ally in chat; skip researching locally
 neutral_border: defend  # defend (deterrence garrison) | open (unfortified)
 # === END AI ===        # optional: if omitted, parses through the end of Notes
 ```
+
+When your In-Game Notes are completely empty at startup, the daemon automatically populates them once with an `# === AI ===` block matching your active CLI defaults and inline `#` grammar comments (existing Notes are never overwritten, and clearing Notes later is respected). Pass `--no-seed-notes` to disable this behavior.
 
 ---
 

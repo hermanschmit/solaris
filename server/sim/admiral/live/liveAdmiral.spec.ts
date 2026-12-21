@@ -24,6 +24,7 @@ import {
     deserializeSeatMemory,
     detectReceivedTechnologies,
     estimateScheduledActionsReserve,
+    formatDefaultNotesTemplate,
     formatLiveAction,
     hydrateShadowFromGalaxy,
     parseDebugTraceJsonl,
@@ -4272,6 +4273,260 @@ describe("Live Diplomatic Admiral stack", () => {
                     executorConfig: { ecoDeficitCatchup: false },
                 });
                 expect(planOff.cycleEcoHoldCredits).toBe(100);
+            } finally {
+                fs.rmSync(tmpDir, { recursive: true, force: true });
+            }
+        });
+    });
+
+    describe("Empty In-Game Notes auto-seeding", () => {
+        it("formats bare CLI defaults into a valid self-documenting AI block that round-trips cleanly", () => {
+            const notes = formatDefaultNotesTemplate({
+                mode: "advisor",
+                neutralBorderPosture: "defend",
+                cashReserveCredits: 100,
+                cashFloorCredits: 0,
+                specialistReserveTokens: 0,
+                autoReady: false,
+            });
+
+            expect(notes.length).toBeLessThan(5000);
+            expect(notes).toContain("# === AI ===");
+            expect(notes).toContain("# === END AI ===");
+            expect(notes).toContain("# paused | advisor | approval | autonomous | override");
+
+            const parsed = parseNotesDirectives(notes, null);
+            expect(parsed.ok).toBeTrue();
+            expect(parsed.hasBlock).toBeTrue();
+            expect(parsed.warnings).toEqual([]);
+            expect(parsed.directives.mode).toBe("advisor");
+            expect(parsed.directives.neutralBorder).toBe("defend");
+            expect(parsed.directives.cashReserve).toBe(100);
+            expect(parsed.directives.cashFloor).toBe(0);
+            expect(parsed.directives.specialistReserve).toBe(0);
+            expect(parsed.directives.autoReady).toBeFalse();
+            expect(parsed.directives.attack).toEqual([]);
+            expect(parsed.directives.truce).toEqual([]);
+            expect(parsed.directives.expectTech).toEqual([]);
+        });
+
+        it("preserves populated CLI overrides (including timed tuples and '#' in player names) on round-trip", () => {
+            const notes = formatDefaultNotesTemplate({
+                mode: "autonomous",
+                neutralBorderPosture: "open",
+                cashReserveCredits: 250,
+                cashFloorCredits: 40,
+                specialistReserveTokens: 3,
+                autoReady: true,
+                attackOverrides: ["Bob", "Player Two@120", "Evil#1", "(Smith, Jr., 180)"],
+                truceOverrides: ["(AllyOne, 240)"],
+                expectTech: ["weapons", "terraforming"],
+            });
+
+            expect(notes.length).toBeLessThan(5000);
+            const parsed = parseNotesDirectives(notes, null);
+            expect(parsed.ok).toBeTrue();
+            expect(parsed.hasBlock).toBeTrue();
+            expect(parsed.warnings).toEqual([]);
+            expect(parsed.directives.mode).toBe("autonomous");
+            expect(parsed.directives.neutralBorder).toBe("open");
+            expect(parsed.directives.cashReserve).toBe(250);
+            expect(parsed.directives.cashFloor).toBe(40);
+            expect(parsed.directives.specialistReserve).toBe(3);
+            expect(parsed.directives.autoReady).toBeTrue();
+            expect(notes).toContain("(Player Two, 120)");
+            expect(notes).toContain('"Evil#1"');
+            expect(notes).toContain('("Smith, Jr.", 180)');
+            expect(notes).toContain("(AllyOne, 240)");
+            expect(parsed.directives.attack).toEqual([
+                "Bob",
+                "Player Two@120",
+                "Evil#1",
+                "Smith, Jr.@180",
+            ]);
+            expect(parsed.directives.truce).toEqual(["AllyOne@240"]);
+            expect(parsed.directives.expectTech).toEqual([
+                "weapons",
+                "terraforming",
+            ]);
+        });
+
+        it("seeds empty Notes once, persists notesSeeded, never overwrites existing Notes or failed fetches, and respects seedEmptyNotes=false", async () => {
+            const tmpDir = fs.mkdtempSync(
+                path.join(os.tmpdir(), "admiral-live-seed-notes-"),
+            );
+            try {
+                const { engine } = createShadowEngine();
+                const settings = engine.loadSettings("standard");
+                settings.gameTime.gameType = "turnBased";
+                const game = await engine.createGame(settings);
+                game.state.tick = 1;
+                game.state.startDate = new Date(Date.now() - 60_000);
+                const p0 = game.galaxy.players[0];
+                const uid = new mongoose.Types.ObjectId();
+                engine.setExternallyControlled(game, p0._id, uid);
+                const liveGalaxy = await engine.viewAs(game, uid);
+
+                const makeMockDaemon = (opts: {
+                    stateFile: string;
+                    seedEmptyNotes?: boolean;
+                    getNotesImpl: () => Promise<{ notes?: string }>;
+                }) => {
+                    const savedNotes: string[] = [];
+                    const daemon = new LiveAdmiralDaemon({
+                        apiUrl: "http://example.test",
+                        gameId: "g_seed_notes",
+                        mode: "advisor",
+                        autoReady: false,
+                        cashReserveCredits: 125,
+                        cashFloorCredits: 25,
+                        specialistReserveTokens: 2,
+                        neutralBorderPosture: "defend",
+                        attackOverrides: ["Rogue#1"],
+                        expectTech: ["weapons"],
+                        seedEmptyNotes: opts.seedEmptyNotes,
+                        maxRequestsPerSecond: 100,
+                        carrierGraceTicks: 2,
+                        allowEmergencyDefenseReserveDip: true,
+                        tickOffsetMs: 0,
+                        pollIntervalMs: 1000,
+                        deadlineSafetyMs: 0,
+                        statePath: opts.stateFile,
+                        enableSockets: false,
+                    });
+                    const d = daemon as any;
+                    d.myPlayerId = p0._id.toString();
+                    d.seatMemory = new SeatMemory(
+                        liveGalaxy.galaxy.stars.length,
+                    );
+                    d.pythonInitialized = true;
+                    d.persisted = d.store.load(
+                        "g_seed_notes",
+                        p0._id.toString(),
+                    );
+                    d.client = {
+                        getGalaxy: async () => structuredClone(liveGalaxy),
+                        getDiplomacy: async () => [],
+                        getEvents: async () => ({ count: 0, events: [] }),
+                        getNotes: opts.getNotesImpl,
+                        saveNotes: async (_gid: string, notes: string) => {
+                            savedNotes.push(notes);
+                        },
+                        updateResearchNow: async () => ({}),
+                        updateResearchQueue: async () => ({}),
+                        upgradeStar: async () => ({}),
+                        buildWarpGate: async () => ({}),
+                        buildCarrier: async () => ({
+                            carrier: {
+                                _id: new mongoose.Types.ObjectId().toString(),
+                            },
+                            starShips: 0,
+                        }),
+                        transferShips: async () => ({}),
+                        hireStarSpecialist: async () => ({}),
+                        hireCarrierSpecialist: async () => ({}),
+                        saveWaypoints: async () => ({}),
+                        readyTurn: async () => ({}),
+                    };
+                    d.python = {
+                        decide: async () => ({
+                            decision: {
+                                attackDesire: new Array(
+                                    liveGalaxy.galaxy.stars.length,
+                                ).fill(0),
+                            },
+                            resLogits: new Array(9).fill(0),
+                            trackerState: null,
+                        }),
+                    };
+                    return { daemon, savedNotes };
+                };
+
+                // 1. Empty/whitespace Notes -> seeds once, emits NOTES_SEEDED, persists notesSeeded=true,
+                //    and does NOT re-seed even if the user later clears Notes to "".
+                const state1 = path.join(tmpDir, "seed_once.json");
+                let serverNotes1 = "   \n";
+                const run1 = makeMockDaemon({
+                    stateFile: state1,
+                    getNotesImpl: async () => ({ notes: serverNotes1 }),
+                });
+                const rep1 = await run1.daemon.runOnce("tick");
+                expect(run1.savedNotes.length).toBe(1);
+                expect(run1.savedNotes[0]).toContain("cash_reserve: 125");
+                expect(run1.savedNotes[0]).toContain("cash_floor: 25");
+                expect(run1.savedNotes[0]).toContain("specialist_reserve: 2");
+                expect(run1.savedNotes[0]).toContain('attack: ["Rogue#1"]');
+                expect(run1.savedNotes[0]).toContain("expect_tech: [weapons]");
+                expect(
+                    rep1.alerts.some((a) => a.code === "NOTES_SEEDED"),
+                ).toBeTrue();
+                expect(
+                    run1.daemon.getPersistedState().human.notesSeeded,
+                ).toBeTrue();
+
+                // Simulate human clearing Notes and restarting daemon from persisted state:
+                serverNotes1 = "";
+                const run1Reload = makeMockDaemon({
+                    stateFile: state1,
+                    getNotesImpl: async () => ({ notes: serverNotes1 }),
+                });
+                const rep1Reload = await run1Reload.daemon.runOnce("tick");
+                expect(run1Reload.savedNotes.length).toBe(0);
+                expect(
+                    rep1Reload.alerts.some((a) => a.code === "NOTES_SEEDED"),
+                ).toBeFalse();
+
+                // 2. Existing non-empty Notes -> never overwritten, and marks notesSeeded=true.
+                const state2 = path.join(tmpDir, "non_empty.json");
+                const run2 = makeMockDaemon({
+                    stateFile: state2,
+                    getNotesImpl: async () => ({
+                        notes: "My personal diplomacy notes",
+                    }),
+                });
+                await run2.daemon.runOnce("tick");
+                expect(run2.savedNotes.length).toBe(0);
+                expect(
+                    run2.daemon.getPersistedState().human.notesSeeded,
+                ).toBeTrue();
+
+                // 3. Transient getNotes failure -> never seeds on undefined, then seeds once fetch recovers.
+                const state3 = path.join(tmpDir, "transient_err.json");
+                let failFetch = true;
+                const run3 = makeMockDaemon({
+                    stateFile: state3,
+                    getNotesImpl: async () => {
+                        if (failFetch) {
+                            throw new Error("503 Service Unavailable");
+                        }
+                        return { notes: "" };
+                    },
+                });
+                await run3.daemon.runOnce("tick");
+                expect(run3.savedNotes.length).toBe(0);
+                expect(
+                    run3.daemon.getPersistedState().human.notesSeeded,
+                ).toBeFalsy();
+
+                failFetch = false;
+                await run3.daemon.runOnce("tick");
+                expect(run3.savedNotes.length).toBe(1);
+                expect(
+                    run3.daemon.getPersistedState().human.notesSeeded,
+                ).toBeTrue();
+
+                // 4. Explicit opt-out (`seedEmptyNotes: false`, i.e. `--no-seed-notes`) -> never seeds.
+                const state4 = path.join(tmpDir, "opt_out.json");
+                const run4 = makeMockDaemon({
+                    stateFile: state4,
+                    seedEmptyNotes: false,
+                    getNotesImpl: async () => ({ notes: "" }),
+                });
+                await run4.daemon.runOnce("tick");
+                expect(run4.savedNotes.length).toBe(0);
+                expect(
+                    run4.daemon.getPersistedState().human.notesSeeded,
+                ).toBeFalsy();
             } finally {
                 fs.rmSync(tmpDir, { recursive: true, force: true });
             }
