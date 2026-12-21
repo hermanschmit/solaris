@@ -193,6 +193,10 @@ export class LiveAdmiralDaemon {
     private cachedFileExecutorConfig: Partial<TacticalExecutorConfig> | null =
         null;
     private cachedFileExecutorConfigMtimeMs = -1;
+    private preLobbyNotesState: {
+        seeded: boolean;
+        lastNotesRaw?: string;
+    } | null = null;
 
     constructor(config: LiveDaemonConfig) {
         this.config = config;
@@ -484,6 +488,20 @@ export class LiveAdmiralDaemon {
             this.monthlyBannedCarrierSpecs = [];
         }
 
+        // Seed Solaris In-Game Notes immediately after login (even while waiting in
+        // a lobby before `startDate` is assigned — Solaris's GET/PUT /notes routes
+        // only require auth + seated player, not game start).
+        if (
+            this.config.seedEmptyNotes !== false &&
+            !this.store.hasNotesSeededForGame(this.config.gameId) &&
+            typeof this.client.getNotes === "function"
+        ) {
+            const notesResp = await this.client
+                .getNotes(this.config.gameId)
+                .catch(() => ({ notes: undefined }));
+            await this.seedEmptyNotesIfNeeded(notesResp?.notes, 0);
+        }
+
         await this.waitForStartDateIfNeeded();
         if (this.stopped) {
             throw new Error(
@@ -533,8 +551,20 @@ export class LiveAdmiralDaemon {
         // Mid-game attach Time-Machine backfill (`GET /api/game/:gameId/galaxy?tick=T`):
         await this.backfillFromTimeMachineIfNeeded(galaxy);
 
-        // Seed Solaris In-Game Notes once on startup if currently empty so the
-        // human can see and edit the active CLI defaults immediately.
+        // Carry over pre-lobby Notes seeding state into persisted storage, and
+        // fall back to seeding now if pre-lobby Notes fetch failed transiently.
+        let notesStateChanged = false;
+        if (
+            this.preLobbyNotesState?.seeded &&
+            !this.persisted.human.notesSeeded
+        ) {
+            this.persisted.human.notesSeeded = true;
+            if (this.preLobbyNotesState.lastNotesRaw !== undefined) {
+                this.persisted.human.lastNotesRaw =
+                    this.preLobbyNotesState.lastNotesRaw;
+            }
+            notesStateChanged = true;
+        }
         const initTick = Number(galaxy.state.tick ?? 0);
         const wasNotesSeeded = Boolean(this.persisted.human.notesSeeded);
         if (
@@ -547,8 +577,11 @@ export class LiveAdmiralDaemon {
                 .catch(() => ({ notes: undefined }));
             await this.seedEmptyNotesIfNeeded(notesResp?.notes, initTick);
             if (this.persisted.human.notesSeeded && !wasNotesSeeded) {
-                this.store.save(this.persisted);
+                notesStateChanged = true;
             }
+        }
+        if (notesStateChanged) {
+            this.store.save(this.persisted);
         }
 
         if (this.config.enableSockets !== false) {
@@ -571,15 +604,17 @@ export class LiveAdmiralDaemon {
     /**
      * Populates Solaris private In-Game Notes once with a self-documenting
      * `# === AI ===` block derived from CLI instantiation defaults when Notes
-     * is genuinely empty (`typeof existingNotesRaw === "string"` and blank).
+     * is genuinely empty (`null` — Solaris's default for untouched seats — or a
+     * blank string).
      *
      * Guardrails:
      * - Respects `config.seedEmptyNotes === false` (`--no-seed-notes`).
-     * - Never treats a failed/missing `getNotes` response (`undefined`/`null`)
-     *   as empty, preventing transient network errors from overwriting Notes.
+     * - Never treats a failed/missing `getNotes` response (`undefined`) as
+     *   empty, preventing transient network errors from overwriting Notes.
      * - Never overwrites existing non-empty Notes; marks `notesSeeded = true`
      *   so clearing Notes manually later is also respected.
-     * - Gracefully ignores `saveNotes` errors or stub clients lacking `saveNotes`.
+     * - Safe to invoke before `this.persisted` is loaded (during lobby wait)
+     *   and gracefully ignores `saveNotes` errors or stub clients lacking it.
      */
     private async seedEmptyNotesIfNeeded(
         existingNotesRaw: string | null | undefined,
@@ -588,25 +623,41 @@ export class LiveAdmiralDaemon {
     ): Promise<string | null> {
         const emit = onAlert ?? ((a: LiveAlert) => this.emitAlert(a));
 
-        if (
-            this.config.seedEmptyNotes === false ||
-            this.persisted.human.notesSeeded
-        ) {
-            return existingNotesRaw ?? null;
+        const alreadySeeded = this.persisted
+            ? Boolean(this.persisted.human.notesSeeded)
+            : Boolean(
+                  this.preLobbyNotesState?.seeded ||
+                      this.store.hasNotesSeededForGame(this.config.gameId),
+              );
+
+        if (this.config.seedEmptyNotes === false || alreadySeeded) {
+            return typeof existingNotesRaw === "string"
+                ? existingNotesRaw
+                : null;
         }
 
-        // Only inspect when `getNotes` actually succeeded and returned a string.
-        if (typeof existingNotesRaw !== "string") {
+        // `undefined` indicates a failed `getNotes` request — never overwrite.
+        // `null` (brand-new Solaris player) or blank string is genuinely empty.
+        if (existingNotesRaw === undefined) {
             return null;
         }
 
-        if (existingNotesRaw.trim().length > 0) {
-            this.persisted.human.notesSeeded = true;
+        if (
+            typeof existingNotesRaw === "string" &&
+            existingNotesRaw.trim().length > 0
+        ) {
+            if (this.persisted) {
+                this.persisted.human.notesSeeded = true;
+            } else {
+                this.preLobbyNotesState = { seeded: true };
+            }
             return existingNotesRaw;
         }
 
         if (typeof this.client.saveNotes !== "function") {
-            return existingNotesRaw;
+            return typeof existingNotesRaw === "string"
+                ? existingNotesRaw
+                : null;
         }
 
         const template = formatDefaultNotesTemplate({
@@ -622,8 +673,15 @@ export class LiveAdmiralDaemon {
 
         try {
             await this.client.saveNotes(this.config.gameId, template);
-            this.persisted.human.notesSeeded = true;
-            this.persisted.human.lastNotesRaw = template;
+            if (this.persisted) {
+                this.persisted.human.notesSeeded = true;
+                this.persisted.human.lastNotesRaw = template;
+            } else {
+                this.preLobbyNotesState = {
+                    seeded: true,
+                    lastNotesRaw: template,
+                };
+            }
             emit({
                 timestamp: new Date().toISOString(),
                 tick,
@@ -641,7 +699,9 @@ export class LiveAdmiralDaemon {
                 code: "NOTES_PARSE_WARNING",
                 message: `Failed to seed empty Solaris In-Game Notes: ${err?.message ?? String(err)}`,
             });
-            return existingNotesRaw;
+            return typeof existingNotesRaw === "string"
+                ? existingNotesRaw
+                : null;
         }
     }
 
