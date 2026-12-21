@@ -313,7 +313,7 @@ export class SolarisLiveClient {
         return this.request("GET", `/api/game/${gameId}/events${qs}`);
     }
 
-    async getNotes(gameId: string): Promise<{ notes?: string }> {
+    async getNotes(gameId: string): Promise<{ notes?: string | null }> {
         return this.request("GET", `/api/game/${gameId}/notes`);
     }
 

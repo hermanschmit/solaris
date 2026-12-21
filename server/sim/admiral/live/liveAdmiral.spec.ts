@@ -4370,7 +4370,7 @@ describe("Live Diplomatic Admiral stack", () => {
                 const makeMockDaemon = (opts: {
                     stateFile: string;
                     seedEmptyNotes?: boolean;
-                    getNotesImpl: () => Promise<{ notes?: string }>;
+                    getNotesImpl: () => Promise<{ notes?: string | null }>;
                 }) => {
                     const savedNotes: string[] = [];
                     const daemon = new LiveAdmiralDaemon({
@@ -4527,6 +4527,179 @@ describe("Live Diplomatic Admiral stack", () => {
                 expect(
                     run4.daemon.getPersistedState().human.notesSeeded,
                 ).toBeFalsy();
+
+                // 5. Solaris untouched player seat (`{ notes: null }`) -> treated as empty and seeded once.
+                const state5 = path.join(tmpDir, "null_notes.json");
+                const run5 = makeMockDaemon({
+                    stateFile: state5,
+                    getNotesImpl: async () => ({ notes: null }),
+                });
+                const rep5 = await run5.daemon.runOnce("tick");
+                expect(run5.savedNotes.length).toBe(1);
+                expect(
+                    rep5.alerts.some((a) => a.code === "NOTES_SEEDED"),
+                ).toBeTrue();
+                expect(
+                    run5.daemon.getPersistedState().human.notesSeeded,
+                ).toBeTrue();
+            } finally {
+                fs.rmSync(tmpDir, { recursive: true, force: true });
+            }
+        });
+
+        it("seeds empty Notes immediately during initialize() before the lobby fills, and does not re-seed after restart if cleared", async () => {
+            const tmpDir = fs.mkdtempSync(
+                path.join(os.tmpdir(), "admiral-live-lobby-notes-"),
+            );
+            const stateFile = path.join(tmpDir, "lobby_state.db");
+            try {
+                const { engine } = createShadowEngine();
+                engine.seed(19);
+                const fullGame = await engine.createGame(
+                    engine.loadSettings("standard"),
+                );
+                const rawGalaxy = JSON.parse(JSON.stringify(fullGame));
+                rawGalaxy.galaxy.players[0].hasPerspective = true;
+                rawGalaxy.state.tick = 0;
+                rawGalaxy.state.startDate = new Date(
+                    Date.now() + 3600_000,
+                ).toISOString();
+
+                const alerts: LiveAlert[] = [];
+                const savedNotes: string[] = [];
+                let lobbyFilled = false;
+                let seededBeforeLobbyFill = false;
+                let statePolls = 0;
+
+                const daemon = new LiveAdmiralDaemon({
+                    apiUrl: "http://127.0.0.1:9",
+                    gameId: "g_lobby_notes",
+                    cookie: "connect.sid=fake",
+                    mode: "autonomous",
+                    cashReserveCredits: 150,
+                    neutralBorderPosture: "defend",
+                    maxRequestsPerSecond: 20,
+                    carrierGraceTicks: 2,
+                    allowEmergencyDefenseReserveDip: true,
+                    tickOffsetMs: 100,
+                    pollIntervalMs: 250,
+                    lobbyPollIntervalMs: 250,
+                    waitForGameStart: true,
+                    deadlineSafetyMs: 1000,
+                    statePath: stateFile,
+                    enableSockets: false,
+                    onAlert: (a) => alerts.push(a),
+                });
+
+                (daemon.client as any).login = async () => ({
+                    _id: "u1",
+                    username: "Alpha",
+                });
+                (daemon.client as any).getMonthlySpecialistBans = async () => ({
+                    star: [],
+                    carrier: [],
+                });
+                (daemon.client as any).getNotes = async () => ({
+                    notes: null,
+                });
+                (daemon.client as any).saveNotes = async (
+                    _gid: string,
+                    notes: string,
+                ) => {
+                    if (!lobbyFilled && statePolls === 0) {
+                        seededBeforeLobbyFill = true;
+                    }
+                    savedNotes.push(notes);
+                };
+                (daemon.client as any).getState = async () => {
+                    statePolls++;
+                    if (statePolls < 2) {
+                        return {
+                            state: {
+                                tick: 0,
+                                players: 3,
+                                startDate: null,
+                                paused: true,
+                            },
+                        };
+                    }
+                    lobbyFilled = true;
+                    return {
+                        state: {
+                            tick: 0,
+                            players: 8,
+                            startDate: rawGalaxy.state.startDate,
+                            paused: false,
+                        },
+                    };
+                };
+                (daemon.client as any).getGalaxy = async () => rawGalaxy;
+                (daemon.python as any).init = async () => {};
+
+                await daemon.initialize();
+                daemon.stop();
+
+                expect(seededBeforeLobbyFill).toBeTrue();
+                expect(savedNotes.length).toBe(1);
+                expect(savedNotes[0]).toContain("mode: autonomous");
+                expect(savedNotes[0]).toContain("cash_reserve: 150");
+                expect(
+                    alerts.filter((a) => a.code === "NOTES_SEEDED").length,
+                ).toBe(1);
+                expect(
+                    daemon.getPersistedState().human.notesSeeded,
+                ).toBeTrue();
+
+                // Restart against the same SQLite state file after human clears Notes to ""
+                // -> pre-lobby check sees `hasNotesSeededForGame === true` and does NOT re-seed.
+                const savedNotes2: string[] = [];
+                const daemon2 = new LiveAdmiralDaemon({
+                    apiUrl: "http://127.0.0.1:9",
+                    gameId: "g_lobby_notes",
+                    cookie: "connect.sid=fake",
+                    mode: "autonomous",
+                    cashReserveCredits: 150,
+                    neutralBorderPosture: "defend",
+                    maxRequestsPerSecond: 20,
+                    carrierGraceTicks: 2,
+                    allowEmergencyDefenseReserveDip: true,
+                    tickOffsetMs: 100,
+                    pollIntervalMs: 250,
+                    lobbyPollIntervalMs: 250,
+                    waitForGameStart: true,
+                    deadlineSafetyMs: 1000,
+                    statePath: stateFile,
+                    enableSockets: false,
+                });
+                (daemon2.client as any).login = async () => ({
+                    _id: "u1",
+                    username: "Alpha",
+                });
+                (daemon2.client as any).getMonthlySpecialistBans = async () => ({
+                    star: [],
+                    carrier: [],
+                });
+                (daemon2.client as any).getNotes = async () => ({ notes: "" });
+                (daemon2.client as any).saveNotes = async (
+                    _gid: string,
+                    notes: string,
+                ) => {
+                    savedNotes2.push(notes);
+                };
+                (daemon2.client as any).getState = async () => ({
+                    state: {
+                        tick: 0,
+                        players: 8,
+                        startDate: rawGalaxy.state.startDate,
+                        paused: false,
+                    },
+                });
+                (daemon2.client as any).getGalaxy = async () => rawGalaxy;
+                (daemon2.python as any).init = async () => {};
+
+                await daemon2.initialize();
+                daemon2.stop();
+                expect(savedNotes2.length).toBe(0);
             } finally {
                 fs.rmSync(tmpDir, { recursive: true, force: true });
             }

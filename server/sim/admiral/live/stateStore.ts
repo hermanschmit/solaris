@@ -128,6 +128,42 @@ export class LiveStateStore {
         return parsed;
     }
 
+    /**
+     * Checks whether any persisted seat state for `gameId` has already recorded
+     * `human.notesSeeded === true`. Used before `waitForStartDateIfNeeded()`
+     * (when `playerId` is not yet known from `/galaxy`) so restarting a daemon
+     * on an existing game never re-seeds Notes that the user intentionally cleared.
+     */
+    hasNotesSeededForGame(gameId: string): boolean {
+        try {
+            if (this.sqliteDb) {
+                const stmt = this.sqliteDb.prepare(
+                    "SELECT payload FROM admiral_live_state WHERE game_id = ?",
+                );
+                const rows = stmt.all(gameId) as { payload: string }[];
+                for (const row of rows) {
+                    if (!row?.payload) continue;
+                    const parsed = JSON.parse(row.payload) as PersistedGameState;
+                    if (parsed?.human?.notesSeeded === true) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (!fs.existsSync(this.filePath)) {
+                return false;
+            }
+            const raw = fs.readFileSync(this.filePath, "utf8");
+            const parsed = JSON.parse(raw) as PersistedGameState;
+            return (
+                parsed?.gameId === gameId &&
+                parsed?.human?.notesSeeded === true
+            );
+        } catch {
+            return false;
+        }
+    }
+
     save(state: PersistedGameState) {
         // Bound auditLog, alerts, and idempotency history so multi-week games stay compact.
         if (state.human.auditLog.length > 200) {
