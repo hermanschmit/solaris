@@ -428,3 +428,89 @@ export function parseNotesDirectives(
         fallbackUsed: false,
     };
 }
+
+export interface DefaultNotesTemplateOptions {
+    mode: OperatingMode;
+    neutralBorderPosture: NeutralBorderPosture;
+    cashReserveCredits: number;
+    cashFloorCredits?: number;
+    specialistReserveTokens?: number;
+    autoReady?: boolean;
+    attackOverrides?: string[];
+    truceOverrides?: string[];
+    expectTech?: string[];
+}
+
+const formatNotesListItem = (item: string): string => {
+    const trimmed = item.trim();
+    if (/[#,\[\]()'"]/.test(trimmed)) {
+        return `"${trimmed.replace(/"/g, "'")}"`;
+    }
+    return trimmed;
+};
+
+const formatTargetList = (items?: string[]): string => {
+    if (!items || items.length === 0) return "[]";
+    const formatted: string[] = [];
+    for (const raw of items) {
+        const spec = parseAttackTargetSpec(raw);
+        if (!spec) continue;
+        const target = formatNotesListItem(spec.target);
+        formatted.push(
+            spec.startTick != null ? `(${target}, ${spec.startTick})` : target,
+        );
+    }
+    return formatted.length > 0 ? `[${formatted.join(", ")}]` : "[]";
+};
+
+const formatTechList = (items?: string[]): string => {
+    if (!items || items.length === 0) return "[]";
+    const valid = items
+        .map((s) => s.trim().toLowerCase())
+        .filter((s) => VALID_TECHS.has(s));
+    return valid.length > 0 ? `[${valid.join(", ")}]` : "[]";
+};
+
+/**
+ * Formats a clean, self-documenting `# === AI === ... # === END AI ===` Notes
+ * template populated with the active CLI instantiation defaults and `#`-comment
+ * grammar/options reference. Intended to seed Solaris In-Game Notes once when
+ * the player's Notes field is empty, and guaranteed to round-trip cleanly
+ * through `parseNotesDirectives` with zero warnings and well under Solaris's
+ * 5,000-character Notes limit.
+ */
+export function formatDefaultNotesTemplate(
+    opts: DefaultNotesTemplateOptions,
+): string {
+    const mode = VALID_MODES.has(opts.mode) ? opts.mode : "advisor";
+    const neutralBorder: NeutralBorderPosture =
+        opts.neutralBorderPosture === "open" ? "open" : "defend";
+    const cashReserve = Math.max(0, Math.floor(opts.cashReserveCredits ?? 0));
+    const cashFloor = Math.max(0, Math.floor(opts.cashFloorCredits ?? 0));
+    const specialistReserve = Math.max(
+        0,
+        Math.floor(opts.specialistReserveTokens ?? 0),
+    );
+    const autoReady = Boolean(opts.autoReady);
+    const attackStr = formatTargetList(opts.attackOverrides);
+    const truceStr = formatTargetList(opts.truceOverrides);
+    const expectTechStr = formatTechList(opts.expectTech);
+
+    return [
+        "# === AI ===",
+        `mode: ${mode}  # paused | advisor | approval | autonomous | override`,
+        `neutral_border: ${neutralBorder}  # defend | open`,
+        `cash_reserve: ${cashReserve}  # cycle-anchored credits kept for trades (>= 0)`,
+        `cash_floor: ${cashFloor}  # hard credit floor kept even on Tick-19 Eco (>= 0)`,
+        `specialist_reserve: ${specialistReserve}  # protected specialist tokens (>= 0)`,
+        `auto_ready: ${autoReady}  # true | false (turn-based auto-ready)`,
+        `attack: ${attackStr}  # [Alias, (Alias, <tick>)] or [Alias@<tick>]`,
+        `truce: ${truceStr}  # [Alias, (Alias, <tick>)] non-aggression overrides`,
+        `expect_tech: ${expectTechStr}  # [weapons, manufacturing, hyperspace, scanning, banking, terraforming, experimentation, specialists]`,
+        "# === END AI ===",
+        "",
+        "# Seeded from Admiral CLI defaults because Notes was empty.",
+        "# Edit any value inside the AI block above; lines outside it are ignored.",
+    ].join("\n");
+}
+

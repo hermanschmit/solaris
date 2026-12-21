@@ -89,6 +89,7 @@ async function main() {
                 "  --search-plans <n>          Number of candidate plans for --search (default: 8)",
                 "  --search-worlds <n>         Number of sampled belief worlds for --search (default: 3)",
                 "  --search-temperature <t>    Sampling temperature for --search plans (default: 0.85)",
+                "  --no-seed-notes             Do not auto-populate empty In-Game Notes with CLI defaults & grammar",
                 "  --once                      Run a single synchronization/planning pass and exit",
             ].join("\n"),
         );
@@ -182,6 +183,7 @@ async function main() {
                 : undefined,
         backfillMaxTicks: Number(args["backfill-ticks"] ?? 24),
         enableSockets: !args.once,
+        seedEmptyNotes: args["no-seed-notes"] !== true,
         approvalHandler: mode === "approval" ? promptApproval : undefined,
         onAlert: (alert) => {
             console.log(

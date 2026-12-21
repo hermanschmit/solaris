@@ -130,7 +130,8 @@ export type LiveAlertCode =
     | "AUTH_RENEWED"
     | "AUTO_READY_SKIPPED"
     | "EXECUTOR_CONFIG_RELOADED"
-    | "EXECUTOR_CONFIG_WARNING";
+    | "EXECUTOR_CONFIG_WARNING"
+    | "NOTES_SEEDED";
 
 export interface LiveAlert {
     timestamp: string;
@@ -207,6 +208,8 @@ export interface HumanState {
     humanPinnedCarriers: Record<string, PinnedCarrierState>;
     lastValidDirectives: NotesDirectives | null;
     lastNotesRaw: string | null;
+    /** True once empty Notes seeding has been evaluated/completed for this game so clearing Notes later is respected. */
+    notesSeeded?: boolean;
     lastDiplomaticTiers: Record<string, DiplomaticTier>;
     processedEventIds: string[];
     dispatchedIdempotencyKeys: string[];
@@ -289,6 +292,8 @@ export interface LiveDaemonConfig {
     searchTemperature?: number;
     backfillMaxTicks?: number;
     enableSockets?: boolean;
+    /** Auto-populate Solaris In-Game Notes once with CLI defaults & grammar when Notes is empty (default: true). */
+    seedEmptyNotes?: boolean;
     approvalHandler?: (actions: LiveAction[], tick: number) => Promise<boolean>;
     onAlert?: (alert: LiveAlert) => void;
     onCycleReport?: (summary: CycleSummary) => void;

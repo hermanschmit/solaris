@@ -317,6 +317,10 @@ export class SolarisLiveClient {
         return this.request("GET", `/api/game/${gameId}/notes`);
     }
 
+    async saveNotes(gameId: string, notes: string): Promise<void> {
+        await this.request("PUT", `/api/game/${gameId}/notes`, { notes });
+    }
+
     async getMonthlySpecialistBans(): Promise<{
         carrier: { id: number }[];
         star: { id: number }[];

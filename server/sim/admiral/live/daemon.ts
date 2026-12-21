@@ -14,7 +14,10 @@ import {
     buildDiplomaticPolicy,
     buildPeaceCancellationActions,
 } from "./diplomaticPolicy";
-import { parseNotesDirectives } from "./notesParser";
+import {
+    formatDefaultNotesTemplate,
+    parseNotesDirectives,
+} from "./notesParser";
 import {
     computeResearchMasks,
     coordinateResearch,
@@ -530,6 +533,24 @@ export class LiveAdmiralDaemon {
         // Mid-game attach Time-Machine backfill (`GET /api/game/:gameId/galaxy?tick=T`):
         await this.backfillFromTimeMachineIfNeeded(galaxy);
 
+        // Seed Solaris In-Game Notes once on startup if currently empty so the
+        // human can see and edit the active CLI defaults immediately.
+        const initTick = Number(galaxy.state.tick ?? 0);
+        const wasNotesSeeded = Boolean(this.persisted.human.notesSeeded);
+        if (
+            this.config.seedEmptyNotes !== false &&
+            !wasNotesSeeded &&
+            typeof this.client.getNotes === "function"
+        ) {
+            const notesResp = await this.client
+                .getNotes(this.config.gameId)
+                .catch(() => ({ notes: undefined }));
+            await this.seedEmptyNotesIfNeeded(notesResp?.notes, initTick);
+            if (this.persisted.human.notesSeeded && !wasNotesSeeded) {
+                this.store.save(this.persisted);
+            }
+        }
+
         if (this.config.enableSockets !== false) {
             await this.client.connectSocket(this.config.gameId, playerId);
         }
@@ -543,8 +564,85 @@ export class LiveAdmiralDaemon {
             startDate: galaxy?.state?.startDate
                 ? new Date(galaxy.state.startDate).toISOString()
                 : null,
-            tick: Number(galaxy.state.tick ?? 0),
+            tick: initTick,
         };
+    }
+
+    /**
+     * Populates Solaris private In-Game Notes once with a self-documenting
+     * `# === AI ===` block derived from CLI instantiation defaults when Notes
+     * is genuinely empty (`typeof existingNotesRaw === "string"` and blank).
+     *
+     * Guardrails:
+     * - Respects `config.seedEmptyNotes === false` (`--no-seed-notes`).
+     * - Never treats a failed/missing `getNotes` response (`undefined`/`null`)
+     *   as empty, preventing transient network errors from overwriting Notes.
+     * - Never overwrites existing non-empty Notes; marks `notesSeeded = true`
+     *   so clearing Notes manually later is also respected.
+     * - Gracefully ignores `saveNotes` errors or stub clients lacking `saveNotes`.
+     */
+    private async seedEmptyNotesIfNeeded(
+        existingNotesRaw: string | null | undefined,
+        tick: number,
+        onAlert?: (alert: LiveAlert) => void,
+    ): Promise<string | null> {
+        const emit = onAlert ?? ((a: LiveAlert) => this.emitAlert(a));
+
+        if (
+            this.config.seedEmptyNotes === false ||
+            this.persisted.human.notesSeeded
+        ) {
+            return existingNotesRaw ?? null;
+        }
+
+        // Only inspect when `getNotes` actually succeeded and returned a string.
+        if (typeof existingNotesRaw !== "string") {
+            return null;
+        }
+
+        if (existingNotesRaw.trim().length > 0) {
+            this.persisted.human.notesSeeded = true;
+            return existingNotesRaw;
+        }
+
+        if (typeof this.client.saveNotes !== "function") {
+            return existingNotesRaw;
+        }
+
+        const template = formatDefaultNotesTemplate({
+            mode: this.config.mode,
+            neutralBorderPosture: this.config.neutralBorderPosture,
+            cashReserveCredits: this.config.cashReserveCredits,
+            cashFloorCredits: this.config.cashFloorCredits,
+            specialistReserveTokens: this.config.specialistReserveTokens,
+            autoReady: this.config.autoReady,
+            attackOverrides: this.config.attackOverrides,
+            expectTech: this.config.expectTech,
+        });
+
+        try {
+            await this.client.saveNotes(this.config.gameId, template);
+            this.persisted.human.notesSeeded = true;
+            this.persisted.human.lastNotesRaw = template;
+            emit({
+                timestamp: new Date().toISOString(),
+                tick,
+                severity: "info",
+                code: "NOTES_SEEDED",
+                message:
+                    "Seeded empty Solaris In-Game Notes with Admiral CLI defaults.",
+            });
+            return template;
+        } catch (err: any) {
+            emit({
+                timestamp: new Date().toISOString(),
+                tick,
+                severity: "warn",
+                code: "NOTES_PARSE_WARNING",
+                message: `Failed to seed empty Solaris In-Game Notes: ${err?.message ?? String(err)}`,
+            });
+            return existingNotesRaw;
+        }
     }
 
     private async backfillFromTimeMachineIfNeeded(currentGalaxy: any) {
@@ -907,8 +1005,12 @@ export class LiveAdmiralDaemon {
             this.emitAlert(a);
         };
 
-        // 1. Parse `# === AI ===` private In-Game Notes directives (if present).
-        const notesRaw = notesResp?.notes ?? null;
+        // 1. Seed empty Solaris In-Game Notes once with CLI defaults, then parse `# === AI ===` directives.
+        const notesRaw = await this.seedEmptyNotesIfNeeded(
+            notesResp?.notes,
+            tick,
+            recordAlert,
+        );
         const notesRes = parseNotesDirectives(
             notesRaw,
             this.persisted.human.lastValidDirectives,
