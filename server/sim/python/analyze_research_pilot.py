@@ -154,3 +154,28 @@ if len(keys) > 2:
     d = own - fixed
     print(f"state-specific minus fixed: {d.mean():+.2f} ± "
           f"{d.std(ddof=1)/np.sqrt(len(d)):.2f}")
+
+# Shorter horizons: the focal seat's star and ship shares 2, 5 and 10
+# cycles after the pick, with the same tech-vs-noise test and the per-tech
+# shift from the average pick.
+print()
+for mk in ["c2", "c5", "c10"]:
+    for q in ["stars", "ships"]:
+        S = defaultdict(dict)
+        for r in rows:
+            if mk in r["marks"]:
+                S[(r["seed"], r["cycle"])][(r["rep"], r["tech"])] = r["marks"][mk][q]
+        tabs = []
+        for d in S.values():
+            reps = sorted({k[0] for k in d})
+            if len(reps) >= 2 and all((a, t) in d for a in reps for t in TECHS):
+                tabs.append(np.array([[d[(a, t)] for t in TECHS] for a in reps]))
+        if not tabs:
+            continue
+        a = anova(tabs)
+        sh, _ = split_half(tabs)
+        pt = per_tech(tabs)
+        top = sorted(pt.items(), key=lambda x: -x[1][0])
+        print(f"+{mk[1:]} cycles, {q} share: F={a['F']:.2f} p={a['p']:.2g} "
+              f"split-half {sh:.2f}; best {top[0][0]} {top[0][1][0]:+.4f}, "
+              f"worst {top[-1][0]} {top[-1][1][0]:+.4f}")
