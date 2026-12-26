@@ -221,15 +221,17 @@ export interface TacticalExecutorConfig {
     idleCarrierPullMaxTicks: number;
     // S18: Protect non-combat utility specialists (Pathfinder, Explorer, Smuggler, Scrambler, Stellar Bomb, etc.) from enemy combat selection, buy a plain carrier instead when sole orbiting carrier, and evacuate them off attacked stars before combat
     protectUtilitySpecialists: boolean;
-    // S19: Built-in AI & pre-takeover AFK seat blitz meta (BACKLOG #8 / New Kenor)
+    // S19a: Pre-takeover AFK seat blitz (zero reserves, tight margin, zero border guard vs untouched AFK humans)
+    afkBlitzMeta: boolean;
+    // S19b: Built-in AI seat blitz meta (BACKLOG #8 / New Kenor; off by default until Optuna-tuned)
     aiBlitzMeta: boolean;
-    // S19 multiplier on S8 evident enemy reserves for built-in AI seats (0.0 ignores AI reserves, 1.0 treats like human)
+    // S19b multiplier on S8 evident enemy reserves for built-in AI seats (0.0 ignores AI reserves, 1.0 treats like human)
     aiEnemyReserveScale: number;
-    // S19 multiplier on effective offense attack margin against built-in AI seats (1.0 treats like human)
+    // S19b multiplier on effective offense attack margin against built-in AI seats (1.0 treats like human)
     aiAttackMarginScale: number;
-    // S19 multiplier on border-guard hold contributed by built-in AI neighbor stars (0.0 holds nothing vs AI, 1.0 treats like human)
+    // S19b multiplier on border-guard hold contributed by built-in AI neighbor stars (0.0 holds nothing vs AI, 1.0 treats like human)
     aiBorderGuardScale: number;
-    // S19 send 1-ship plain-carrier pinning probes to freeze adjacent AI reserve stars (ai.ts:1077) when striking a built-in AI star
+    // S19b send 1-ship plain-carrier pinning probes to freeze adjacent AI reserve stars (ai.ts:1077) when striking a built-in AI star
     aiPinningProbes: boolean;
 }
 
@@ -440,7 +442,8 @@ export const DEFAULT_TACTICAL_EXECUTOR_CONFIG: TacticalExecutorConfig = {
     reuseIdleCarriers: true,
     idleCarrierPullMaxTicks: 12,
     protectUtilitySpecialists: true,
-    aiBlitzMeta: true,
+    afkBlitzMeta: true,
+    aiBlitzMeta: false,
     aiEnemyReserveScale: 0.25,
     aiAttackMarginScale: 0.72,
     aiBorderGuardScale: 0.35,
@@ -482,6 +485,7 @@ export const ALL_TACTICAL_SCENARIOS_ON: Partial<TacticalExecutorConfig> = {
     reuseIdleCarriers: true,
     idleCarrierPullMaxTicks: 12,
     protectUtilitySpecialists: true,
+    afkBlitzMeta: true,
     aiBlitzMeta: true,
     aiEnemyReserveScale: 0.25,
     aiAttackMarginScale: 0.72,
@@ -524,6 +528,7 @@ export const LEGACY_TACTICAL_SCENARIOS_OFF: Partial<TacticalExecutorConfig> = {
     reuseIdleCarriers: false,
     idleCarrierPullMaxTicks: 0,
     protectUtilitySpecialists: false,
+    afkBlitzMeta: false,
     aiBlitzMeta: false,
     aiEnemyReserveScale: 1.0,
     aiAttackMarginScale: 1.0,
@@ -7715,22 +7720,20 @@ export class TacticalExecutor {
             };
         }
 
-        // S19: Pre-takeover AFK seats do not dispatch reinforcements; built-in AI
-        // seats reinforce far more predictably/slowly than reactive humans.
+        // S19a/S19b: Pre-takeover AFK seats do not dispatch reinforcements;
+        // built-in AI seats optionally use a discounted reserve scale when aiBlitzMeta is enabled.
         let weight = baseWeight;
-        if (this.cfg.aiBlitzMeta) {
-            if (isSuspectedAfkPlayer(game, ePlayer)) {
-                return {
-                    totalReserveShips: 0,
-                    reserveShipsByStar,
-                    rawReserveShipsByStar,
-                };
-            }
-            if (isAIControlledPlayer(ePlayer)) {
-                weight =
-                    baseWeight *
-                    Math.max(0, Math.min(1, this.cfg.aiEnemyReserveScale));
-            }
+        if (this.cfg.afkBlitzMeta && isSuspectedAfkPlayer(game, ePlayer)) {
+            return {
+                totalReserveShips: 0,
+                reserveShipsByStar,
+                rawReserveShipsByStar,
+            };
+        }
+        if (this.cfg.aiBlitzMeta && isAIControlledPlayer(ePlayer)) {
+            weight =
+                baseWeight *
+                Math.max(0, Math.min(1, this.cfg.aiEnemyReserveScale));
         }
 
         const orbitingByStarId = new Map<string, number>();
@@ -7871,17 +7874,20 @@ export class TacticalExecutor {
         const baseMargin = decision.attackMargin ?? 3.2;
         const directTickCap = Math.min(maxAttackTicks, 26);
 
-        // S19: Precompute built-in AI and pre-takeover AFK enemy sets once per tick.
+        // S19a/S19b: Precompute pre-takeover AFK and built-in AI enemy sets once per tick.
         const aiControlledPids = new Set<string>();
         const suspectedAfkPids = new Set<string>();
-        if (this.cfg.aiBlitzMeta) {
+        if (this.cfg.afkBlitzMeta || this.cfg.aiBlitzMeta) {
             const myPid = player._id.toString();
             for (const opp of game.galaxy.players) {
                 const oPid = opp._id.toString();
                 if (oPid === myPid || opp.defeated) continue;
-                if (isAIControlledPlayer(opp)) {
+                if (this.cfg.aiBlitzMeta && isAIControlledPlayer(opp)) {
                     aiControlledPids.add(oPid);
-                } else if (isSuspectedAfkPlayer(game, opp)) {
+                } else if (
+                    this.cfg.afkBlitzMeta &&
+                    isSuspectedAfkPlayer(game, opp)
+                ) {
                     suspectedAfkPids.add(oPid);
                 }
             }
@@ -8007,7 +8013,7 @@ export class TacticalExecutor {
                       ? Math.min(baseMargin, Math.max(1.3, 0.65 * baseMargin))
                       : baseMargin;
             const tOwnerPid = stars[t].ownedByPlayerId?.toString();
-            if (this.cfg.aiBlitzMeta && tOwnerPid) {
+            if (tOwnerPid) {
                 if (suspectedAfkPids.has(tOwnerPid)) {
                     effMargin = Math.min(effMargin, 1.15);
                 } else if (aiControlledPids.has(tOwnerPid)) {
@@ -8099,7 +8105,7 @@ export class TacticalExecutor {
             }
 
             let value = this._starStrategicValue(stars[t]) * desire;
-            if (this.cfg.aiBlitzMeta && tOwnerPid) {
+            if (tOwnerPid) {
                 if (suspectedAfkPids.has(tOwnerPid)) {
                     value *= 1.35;
                 } else if (aiControlledPids.has(tOwnerPid)) {
@@ -8171,17 +8177,13 @@ export class TacticalExecutor {
                 const eRange = enemyRangeByPid.get(ePid) ?? 0;
                 if (distMatrix[srcIdx * S + e] <= eRange) {
                     const eShips = stars[e].ships ?? 0;
-                    if (this.cfg.aiBlitzMeta && suspectedAfkPids.has(ePid)) {
+                    if (suspectedAfkPids.has(ePid)) {
                         // Pre-takeover AFK seat cannot counter-attack.
                         continue;
                     }
-                    const guardMult =
-                        this.cfg.aiBlitzMeta && aiControlledPids.has(ePid)
-                            ? Math.max(
-                                  0,
-                                  Math.min(1, this.cfg.aiBorderGuardScale),
-                              )
-                            : 1.0;
+                    const guardMult = aiControlledPids.has(ePid)
+                        ? Math.max(0, Math.min(1, this.cfg.aiBorderGuardScale))
+                        : 1.0;
                     otherEnemyShips += eShips * guardMult;
                 }
             }

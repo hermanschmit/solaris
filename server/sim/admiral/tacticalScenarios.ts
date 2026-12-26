@@ -6382,6 +6382,7 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
             execLegacy.setConfig({
                 offenseReinforcementAware: true,
                 offenseEnemyReserveWeight: 1.0,
+                afkBlitzMeta: false,
                 aiBlitzMeta: false,
             });
             const desire = new Array(b.game.galaxy.stars.length).fill(0);
