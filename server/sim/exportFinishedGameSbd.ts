@@ -223,6 +223,42 @@ export function isOfficialStandard10pFfa(
 interface WatchlistFile {
     updatedAt: string;
     inProgressIds: string[];
+    pendingFinishedIds?: string[];
+}
+
+const WATCHLIST_FILENAME = "standard_10p_watchlist.json";
+
+/**
+ * Removes a completed game ID from `pendingFinishedIds` inside
+ * `standard_10p_watchlist.json` after its `.sbd` has been successfully written.
+ */
+export function removeFromWatchlistPending(
+    outDir: string,
+    gameId: string,
+): void {
+    const watchlistPath = path.join(outDir, WATCHLIST_FILENAME);
+    if (!fs.existsSync(watchlistPath)) return;
+    try {
+        const parsed = JSON.parse(
+            fs.readFileSync(watchlistPath, "utf8"),
+        ) as WatchlistFile;
+        const prevPending = Array.isArray(parsed?.pendingFinishedIds)
+            ? parsed.pendingFinishedIds.map(String)
+            : [];
+        if (!prevPending.includes(gameId)) return;
+        const updated: WatchlistFile = {
+            updatedAt: new Date().toISOString(),
+            inProgressIds: Array.isArray(parsed?.inProgressIds)
+                ? parsed.inProgressIds.map(String)
+                : [],
+            pendingFinishedIds: prevPending
+                .filter((id) => id !== gameId)
+                .sort(),
+        };
+        fs.writeFileSync(watchlistPath, JSON.stringify(updated, null, 2));
+    } catch {
+        // Non-fatal: watchlist will reconcile on next --discover run
+    }
 }
 
 /**
@@ -241,6 +277,7 @@ export async function discoverFinishedStandardGames(params: {
     badgeUsersLimit: number;
     maxAgeDays: number;
     skipExisting: boolean;
+    dryRun?: boolean;
 }): Promise<{
     discovered: DiscoveredGameCandidate[];
     skippedExisting: number;
@@ -253,6 +290,7 @@ export async function discoverFinishedStandardGames(params: {
         badgeUsersLimit,
         maxAgeDays,
         skipExisting,
+        dryRun = false,
     } = params;
 
     const candidateSource = new Map<string, string>();
@@ -310,9 +348,12 @@ export async function discoverFinishedStandardGames(params: {
     }
 
     // 3. Uncapped active-games watchlist (`standard_10p_watchlist.json`)
-    fs.mkdirSync(path.resolve(outDir), { recursive: true });
-    const watchlistPath = path.join(outDir, "standard_10p_watchlist.json");
+    if (!dryRun) {
+        fs.mkdirSync(path.resolve(outDir), { recursive: true });
+    }
+    const watchlistPath = path.join(outDir, WATCHLIST_FILENAME);
     let prevWatchIds: string[] = [];
+    let prevPendingIds: string[] = [];
     if (fs.existsSync(watchlistPath)) {
         try {
             const parsed = JSON.parse(
@@ -321,14 +362,21 @@ export async function discoverFinishedStandardGames(params: {
             prevWatchIds = Array.isArray(parsed?.inProgressIds)
                 ? parsed.inProgressIds.map(String)
                 : [];
+            prevPendingIds = Array.isArray(parsed?.pendingFinishedIds)
+                ? parsed.pendingFinishedIds.map(String)
+                : [];
         } catch {
             prevWatchIds = [];
+            prevPendingIds = [];
         }
     }
 
     let activeStandardIds = new Set<string>();
+    const pendingFinishedIds = new Set<string>(prevPendingIds);
+    let inProgressFetchOk = false;
     try {
         const inProgress = await client.listInProgressGames();
+        inProgressFetchOk = true;
         for (const g of inProgress ?? []) {
             const id = strId(g?._id);
             const gType = String(g?.settings?.general?.type ?? "");
@@ -339,19 +387,22 @@ export async function discoverFinishedStandardGames(params: {
         }
         for (const oldId of prevWatchIds) {
             if (!activeStandardIds.has(oldId)) {
-                addCandidate(oldId, "watchlist");
-            } else {
-                // Keep previously watched games that are still running
-                activeStandardIds.add(oldId);
+                pendingFinishedIds.add(oldId);
             }
         }
-        const wlPayload: WatchlistFile = {
-            updatedAt: new Date().toISOString(),
-            inProgressIds: [...activeStandardIds].sort(),
-        };
-        fs.writeFileSync(watchlistPath, JSON.stringify(wlPayload, null, 2));
+        for (const pendId of [...pendingFinishedIds]) {
+            if (activeStandardIds.has(pendId)) {
+                pendingFinishedIds.delete(pendId);
+            }
+        }
     } catch {
         activeStandardIds = new Set(prevWatchIds);
+    }
+
+    for (const pendId of pendingFinishedIds) {
+        if (!activeStandardIds.has(pendId)) {
+            addCandidate(pendId, "watchlist");
+        }
     }
 
     // 4. Recent badge trail across top active/ranked & renown leaderboard players
@@ -396,9 +447,12 @@ export async function discoverFinishedStandardGames(params: {
     for (const [gid, via] of candidateSource.entries()) {
         if (activeStandardIds.has(gid)) continue;
         const sbdPath = path.join(outDir, `g_${gid}.sbd`);
-        if (skipExisting && fs.existsSync(sbdPath)) {
-            skippedExisting++;
-            continue;
+        if (fs.existsSync(sbdPath)) {
+            pendingFinishedIds.delete(gid);
+            if (skipExisting) {
+                skippedExisting++;
+                continue;
+            }
         }
         toInspect.push([gid, via]);
     }
@@ -409,12 +463,17 @@ export async function discoverFinishedStandardGames(params: {
         try {
             const info = await client.getGameInfo(gid);
             const check = isOfficialStandard10pFfa(info, allowedTypes);
-            if (!check.ok) continue;
+            if (!check.ok) {
+                // Cleaned, non-standard, or still active — no longer pending export.
+                pendingFinishedIds.delete(gid);
+                continue;
+            }
 
             const endStr = String(info.state.endDate);
             const endMs = Date.parse(endStr);
             if (!Number.isNaN(endMs) && endMs < cutoffMs) {
-                // Extra guard if an old game hasn't run cleanup cron yet
+                pendingFinishedIds.delete(gid);
+                continue;
             }
             discovered.push({
                 gameId: gid,
@@ -424,9 +483,24 @@ export async function discoverFinishedStandardGames(params: {
                 endDate: endStr,
                 discoveredVia: via,
             });
-        } catch {
-            // Deleted or inaccessible game
+        } catch (err: any) {
+            // Drop permanently deleted/missing games (404), but keep transient
+            // network/5xx errors in pendingFinishedIds so the next run retries.
+            const status = Number(err?.status ?? err?.statusCode ?? 0);
+            if (status === 404) {
+                pendingFinishedIds.delete(gid);
+            }
         }
+    }
+
+    // Persist watchlist only after validation and never on --dry-run.
+    if (!dryRun && inProgressFetchOk) {
+        const wlPayload: WatchlistFile = {
+            updatedAt: new Date().toISOString(),
+            inProgressIds: [...activeStandardIds].sort(),
+            pendingFinishedIds: [...pendingFinishedIds].sort(),
+        };
+        fs.writeFileSync(watchlistPath, JSON.stringify(wlPayload, null, 2));
     }
 
     // Sort newest finished first
@@ -653,11 +727,12 @@ async function main() {
             badgeUsersLimit,
             maxAgeDays,
             skipExisting: !overwrite,
+            dryRun,
         });
         console.log(
             `Discovery complete: ${disc.discovered.length} new exportable game(s) found, ` +
                 `${disc.skippedExisting} already in ${outDir}, ` +
-                `${disc.activeWatchedCount} active 10p Standard game(s) saved to watchlist.`,
+                `${disc.activeWatchedCount} active 10p Standard game(s)${dryRun ? " (dry-run: watchlist not modified)" : " saved to watchlist"}.`,
         );
         for (const g of disc.discovered) {
             console.log(
@@ -681,6 +756,7 @@ async function main() {
     }
 
     const engine = new SimEngine();
+    let failedCount = 0;
 
     for (const gameId of targetIds) {
         const outPath = opts.out
@@ -688,17 +764,32 @@ async function main() {
             : path.join(outDir, `g_${gameId}.sbd`);
         if (!overwrite && !opts.out && fs.existsSync(outPath)) {
             console.log(`Skipping ${gameId} (already exists at ${outPath}).`);
+            removeFromWatchlistPending(outDir, gameId);
             continue;
         }
-        await fetchAndExportGame({
-            client,
-            engine,
-            gameId,
-            outPath,
-            step,
-            cacheDir,
-            allowUnfinished,
-        });
+        try {
+            await fetchAndExportGame({
+                client,
+                engine,
+                gameId,
+                outPath,
+                step,
+                cacheDir,
+                allowUnfinished,
+            });
+            if (!opts.out) {
+                removeFromWatchlistPending(outDir, gameId);
+            }
+        } catch (err: any) {
+            failedCount++;
+            console.error(
+                `Failed to export ${gameId}: ${err?.message ?? String(err)} (continuing...)`,
+            );
+        }
+    }
+
+    if (failedCount > 0 && games.length > 0 && !discover) {
+        process.exitCode = 1;
     }
 }
 

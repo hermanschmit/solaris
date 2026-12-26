@@ -6,24 +6,24 @@ Consolidated from empirical human `.sbd` comparisons (5 finished human games / 2
 > - PR #40–#45: Traffic-weighted Warp Gates + carrier rerouting, frontier-first Binary Star claims, scheduled assaults (`@<tick>`), Commander-league training.
 > - PR #60–#66: Empirical `.sbd` profiler (`compare_sbd_profiles.py`), 5-gene head mixing, mirror `--swap-seats` + clustered SE, hybrid-vs-hybrid eval, topology study (`analyze_sbd_topology.py`), offline hybrid distillation (`admiral_distill.py`) + `--init-ckpt`.
 > - PR #70–#72: Specialist economy overhaul (Issue #67), island-spawn `HS2Unlock2c` breakout + 1-token *Pathfinder* + 3-hop subtree sizing + multi-hop `prev` bugfix (Issue #68), *Lieutenant* (`90` ships) / *Colonel* (`75` ships) threshold tuning.
+> - 72h Campaign + PR #100–#118: `axis1_combo` promoted (*Smuggler* rear-to-front mega-ferries + arrival negative-weapon stripping, `voronoiBorderGuardScale`, `rivalKnockoutBonus`, `frontierFurthestFirstBonus`), 3-generation synchronous budget-anchored League PPO (`pposync3_best.pt`), `--search 4x1`, S1–S18 parameterized tactical scenarios & switches (129/129 green, including S14 deferred fork claim carriers, S15 cycle-anchored cash reserve + eco deficit catch-up, S16 doomed-reinforcement abort/bounce-out, S17 idle carrier reuse, S18 utility specialist protection), `.sbd` anomaly miner (`mine_sbd_anomalies.py`), nebula belief debug map, and automatic empty In-Game Notes seeding.
 
 ---
 
 ## Priority 1 — High-ROI Simulator & Policy Improvements (Autonomous 48h `/goal` Targets)
 
-### 1. Systematic `TacticalExecutorConfig` Hyperparameter Optimization
-- **Why:** `TacticalExecutor` exposes ~26 scalar thresholds (specialist ship thresholds, *Mineral Extractor* credit savings floors, frontier/binary/natural-resource claim multipliers, defense/border-guard/logistics caps, warp-gate traffic thresholds). Hand-tuning single knobs (like *Lieutenant* `50 -> 90`) already showed big profile shifts.
-- **Approach:** Use `tune_tactical_executor.py` (Optuna CMA-ES/TPE or Google Vizier) with Common Random Numbers + 2-stage mirror screening (`--swap-seats`) against the frozen static baseline (`--opponent-baseline v1` + `runA_ema490.pt`), verifying the winner on untouched held-out seeds (`950000`–`950059`).
+### 1. Correlated CMA-ES Re-Tuning of `TacticalExecutorConfig` on `pposync3_best.pt`
+- **Status:** Stage-1 Optuna TPE tuning of the S1–S13 tactical switches was completed and promoted (`PR #105`). Remaining opportunity: re-tune a compact 8–12D correlated subset (including newer S14–S18 knobs) jointly on `pposync3_best.pt` using Optuna `CmaEsSampler` with Common Random Numbers + 2-stage mirror screening (`--swap-seats`), verifying winners on held-out seeds (`950000`–`950059`).
 
-### 2. Late-Game *Smuggler* (`id=5`, `2x` Speed) Raid & Mega-Ferry Support + Arrival Auto-Strip
-- **Empirical signal:** In longer human wars (`c15–c32`), *Smuggler* is the **#1 human winner carrier specialist (`3.0/winner`, `29%` share, med `c21.9`)**, halving transit time across non-gated border gaps to strike before defender reinforcements arrive.
-- **Design:** Allow `TacticalExecutor` to hire *Smuggler* (`id=5`) on high-ship rear-to-front ferries or cross-border blitz strikes where `eta_2x` beats known defender reinforcement windows, **paired with mandatory arrival ship-stripping** (`action: "dropAll"` on `t_arr` so *Smuggler*'s `-1` weapons penalty — and *Explorer*'s `-3` / *Admiral*'s `-1` — never defends a counter-attack).
+### 2. Offensive *Smuggler* (`id=5`, `2x` Speed) Cross-Border Blitz Strikes
+- **Status:** Rear-to-front *Smuggler* mega-ferries (`smugglerFerryMinShips`, `smugglerFerryMinEta`) and mandatory negative-weapon arrival stripping (`stripNegativeWeaponCarriers`) are **shipped and promoted** into `DEFAULT_TACTICAL_EXECUTOR_CONFIG`.
+- **Remaining:** Proactive offensive cross-border *Smuggler* strikes where `eta_2x` beats known defender reinforcement windows in late wars (`c15–c32`).
 
 ### 3. Fix `Specialists` Tech Exploration & `budget_head` Stability in PPO Fine-Tuning
 - **Empirical signal:** Human winners devote **`21.0%` of late-game (`c12+`) science** to `Specialists` tech (reaching level `7.0`), whereas even after PR #70's `tech_x` prior boost, un-retrained checkpoints and Run C stayed at `0%` `Specialists` research share (and Run C's `budget_head` drifted away from Warp Gates `3.8 -> 0.4` and Science `28 -> 13`).
 - **Ideas to test:**
   - Add a direct logit prior / floor on `res_logits` (or lower LR + KL penalty to `runA_ema490.pt` anchor on `budget_head` during PPO fine-tuning) so PPO explores `Specialists` tech once `science >= 35` and `min(W, M) >= 6` without collapsing Warp Gate or Science budgets.
-  - Explore **head-mixing `Run C` + `Run A`** (e.g., `C-A-A-A-AC` or `A-C-A-A-A`) to combine Run C's early breakout + specialist tempo with Run A's Science/Warp-Gate budget.
+  - Address `Terraforming` under-researching in `AdmiralNet` (remove/parameterize the `-1.00/lvl` static prior above level 2 and add a tech-ID embedding to `research_tech_head`).
 
 ### 4. Topology-Aware Spawn Priors (`VoronoiNbrs`, `VorBinary`)
 - **Empirical signal (`topology_study.json`):** Tick-0 geometry predicts `63.3%` of Admiral seat orderings (`VoronoiNbrs` alone shifts Top-3 from `85% -> 20%`). `VorBinary` (Binary Stars in Voronoi basin) is the #1 single correlate of Human victory (`r = +0.54**`).
@@ -33,8 +33,8 @@ Consolidated from empirical human `.sbd` comparisons (5 finished human games / 2
 - **Why:** If a self-play-trained model (like Run B / Run C) drifts on built-in AI benchmarks (`2.67` vs. Run A's `2.31`), routing built-in AI / AFK seats through a fast-snowballing belief/value net while routing human/strong seats through the strong-opponent net preserves maximum snowball speed in mixed lobbies.
 
 ### 6. Frontier-First Closest-Origin Expansion Consolidation (Issue #86)
-- **Observed issue:** When ~10 frontier neutral stars are reachable, `TacticalExecutor._executeClaims` can spawn ~10 separate carriers, with far-frontier claims sometimes originating from deeper interior stars once the closest frontier star's ships/carrier are consumed by nearer targets.
-- **Design:** Prioritize reaching the outermost edge of the frontier fastest by assigning the closest owned frontier star(s) to launch branches toward the furthest frontier targets first, consolidating multi-hop claims where appropriate, and letting interior stars handle closer fill-in claims and pathway fortification/reinforcement.
+- **Status:** Fork-carrier purchase deferral (`deferForkClaimCarriers`, S14, PR #113) and `frontierFurthestFirstBonus` are **shipped**, cutting early carrier bloat dramatically.
+- **Remaining:** Prioritize assigning the closest owned frontier star(s) to outermost frontier branches before deeper interior stars consume them on nearer fill-ins.
 
 ### 7. Fix `preStartOrders` Tick-0 Spend-Order Inversion & `lookaheadAdmiral` Parity (PR #90 Follow-Up)
 - **Empirical ablation (40 mirrored seed pairs / 80 games, `pposync3_best.pt` + `--search` vs `runA_ema490.pt` `v1`, seeds `940000`–`940039`):**

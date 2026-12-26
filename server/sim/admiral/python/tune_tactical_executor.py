@@ -262,6 +262,13 @@ class MirrorEvaluator:
         return False
 
     def evaluate(self, trial_id: int, raw_cfg: dict) -> tuple[float, dict]:
+        """Run Stage-1 screening and optional Stage-2 full-bank evaluation.
+
+        Note: Unpromoted trials return the Stage-1 screen score (`screen_seeds`)
+        while promoted trials return the lower-variance combined Stage-1+Stage-2
+        score. Both are fed to the optimizer on the same objective scale so clear
+        losers fail fast while promising configs get sharper estimates.
+        """
         cfg = _round_config(raw_cfg)
         t0 = time.time()
         s1 = self._run_seeds(cfg, self.screen_seeds)
@@ -341,7 +348,7 @@ class MirrorEvaluator:
             f"[trial {trial_id:03d}] promoted={promoted} score={final_score:+.3f} "
             f"PlAdv={rec['place_advantage']:+.3f}±{rec['place_advantage_se']:.3f} "
             f"mean_pl={rec['admiral_mean_place']:.3f} "
-            f"win={rec['admiral_win_rate']*300:.1f}% ({rec['sec']}s)",
+            f"win={rec['admiral_win_rate']*100:.1f}% ({rec['sec']}s)",
             flush=True,
         )
         return final_score, rec
@@ -397,12 +404,20 @@ def run_vizier(evaluator: MirrorEvaluator, trials: int, seed: int) -> None:
         if tid == 0:
             cfg = dict(evaluator.best_config)
             score, _ = evaluator.evaluate(tid, cfg)
+            init_params = {
+                k: (int(cfg[k]) if isinstance(cfg[k], bool) else cfg[k])
+                for k in evaluator.active_space
+            }
+            trial0 = vz.Trial(parameters=init_params)
+            trial0.complete(vz.Measurement(metrics={"score": score}))
+            study.add_trial(trial0)
             continue
         suggestions = study.suggest(count=1)
         s = suggestions[0]
         cfg = dict(evaluator.base_config)
-        for k in evaluator.active_space:
-            cfg[k] = s.parameters[k].value
+        for k, (kind, _lo, _hi, _) in evaluator.active_space.items():
+            val = s.parameters[k].value
+            cfg[k] = bool(val) if kind == "bool" else val
         score, _ = evaluator.evaluate(tid, cfg)
         s.complete(vz.Measurement(metrics={"score": score}))
 
