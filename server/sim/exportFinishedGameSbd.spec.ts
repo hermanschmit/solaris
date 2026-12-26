@@ -5,6 +5,7 @@ import {
     DEFAULT_OFFICIAL_STANDARD_TYPES,
     discoverFinishedStandardGames,
     isOfficialStandard10pFfa,
+    removeFromWatchlistPending,
 } from "./exportFinishedGameSbd";
 
 function makeStandardInfo(overrides: any = {}) {
@@ -266,6 +267,136 @@ describe("exportFinishedGameSbd auto-discovery", () => {
             expect(updatedWatchlist.inProgressIds).toEqual([
                 "new_active_std",
                 "still_running",
+            ]);
+            expect(updatedWatchlist.pendingFinishedIds).toEqual([
+                "watched_just_finished",
+            ]);
+
+            removeFromWatchlistPending(tmpDir, "watched_just_finished");
+            const afterExport = JSON.parse(
+                fs.readFileSync(
+                    path.join(tmpDir, "standard_10p_watchlist.json"),
+                    "utf8",
+                ),
+            );
+            expect(afterExport.pendingFinishedIds).toEqual([]);
+        } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+    });
+
+    it("preserves pendingFinishedIds across --dry-run, transient /info failures, and filters expired games by maxAgeDays (Issue #81)", async () => {
+        const tmpDir = fs.mkdtempSync(
+            path.join(os.tmpdir(), "solaris-sbd-watchlist-"),
+        );
+        try {
+            const watchlistPath = path.join(
+                tmpDir,
+                "standard_10p_watchlist.json",
+            );
+            const initialWatchlist = {
+                updatedAt: "2026-12-01T00:00:00.000Z",
+                inProgressIds: [
+                    "just_finished",
+                    "transient_fail",
+                    "too_old_game",
+                    "deleted_404",
+                ],
+            };
+            fs.writeFileSync(
+                watchlistPath,
+                JSON.stringify(initialWatchlist, null, 2),
+            );
+
+            const nowIso = new Date().toISOString();
+            const oldIso = new Date(
+                Date.now() - 45 * 24 * 3600 * 1000,
+            ).toISOString();
+
+            const mockClient: any = {
+                listRecentlyCompletedGames: async () => [],
+                listMyCompletedGames: async () => [],
+                listInProgressGames: async () => [],
+                listLeaderboard: async () => ({
+                    totalPlayers: 0,
+                    leaderboard: [],
+                }),
+                getGameInfo: async (gid: string) => {
+                    if (gid === "just_finished") {
+                        return makeStandardInfo({
+                            _id: gid,
+                            state: { endDate: nowIso, cleaned: false },
+                        });
+                    }
+                    if (gid === "too_old_game") {
+                        return makeStandardInfo({
+                            _id: gid,
+                            state: { endDate: oldIso, cleaned: false },
+                        });
+                    }
+                    if (gid === "deleted_404") {
+                        const err: any = new Error("Not found");
+                        err.status = 404;
+                        throw err;
+                    }
+                    const err: any = new Error("503 Service Unavailable");
+                    err.status = 503;
+                    throw err;
+                },
+            };
+
+            // 1. --dry-run must NOT overwrite the watchlist file at all.
+            const dryRes = await discoverFinishedStandardGames({
+                client: mockClient,
+                outDir: tmpDir,
+                allowedTypes: new Set(DEFAULT_OFFICIAL_STANDARD_TYPES),
+                badgeUsersLimit: 0,
+                maxAgeDays: 32,
+                skipExisting: true,
+                dryRun: true,
+            });
+            expect(dryRes.discovered.map((d) => d.gameId)).toEqual([
+                "just_finished",
+            ]);
+            const afterDry = JSON.parse(fs.readFileSync(watchlistPath, "utf8"));
+            expect(afterDry).toEqual(initialWatchlist);
+
+            // 2. Non-dry-run persists pendingFinishedIds for exportable + transient-error
+            //    games, while dropping expired (>maxAgeDays) and permanent 404 games.
+            const realRes = await discoverFinishedStandardGames({
+                client: mockClient,
+                outDir: tmpDir,
+                allowedTypes: new Set(DEFAULT_OFFICIAL_STANDARD_TYPES),
+                badgeUsersLimit: 0,
+                maxAgeDays: 32,
+                skipExisting: true,
+                dryRun: false,
+            });
+            expect(realRes.discovered.map((d) => d.gameId)).toEqual([
+                "just_finished",
+            ]);
+            const afterReal = JSON.parse(
+                fs.readFileSync(watchlistPath, "utf8"),
+            );
+            expect(afterReal.inProgressIds).toEqual([]);
+            expect(afterReal.pendingFinishedIds).toEqual([
+                "just_finished",
+                "transient_fail",
+            ]);
+
+            // 3. Subsequent discovery run still retries `just_finished` if not exported yet
+            //    (e.g. skipped due to --max-games or an earlier export crash).
+            const retryRes = await discoverFinishedStandardGames({
+                client: mockClient,
+                outDir: tmpDir,
+                allowedTypes: new Set(DEFAULT_OFFICIAL_STANDARD_TYPES),
+                badgeUsersLimit: 0,
+                maxAgeDays: 32,
+                skipExisting: true,
+                dryRun: false,
+            });
+            expect(retryRes.discovered.map((d) => d.gameId)).toEqual([
+                "just_finished",
             ]);
         } finally {
             fs.rmSync(tmpDir, { recursive: true, force: true });
