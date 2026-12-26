@@ -108,6 +108,11 @@ SEARCH_SPACE: dict[str, tuple[str, float, float, float]] = {
     "reuseIdleCarriers": ("bool", 0, 1, 1),
     "idleCarrierPullMaxTicks": ("int", 0, 24, 12),
     "protectUtilitySpecialists": ("bool", 0, 1, 1),
+    "aiBlitzMeta": ("bool", 0, 1, 1),
+    "aiEnemyReserveScale": ("float", 0.0, 1.0, 0.25),
+    "aiAttackMarginScale": ("float", 0.5, 1.0, 0.72),
+    "aiBorderGuardScale": ("float", 0.0, 1.0, 0.35),
+    "aiPinningProbes": ("bool", 0, 1, 1),
 }
 
 # Non-redundant tactical strategy parameters searched by `--tactical-only` (and
@@ -150,6 +155,11 @@ TACTICAL_SEARCH_KEYS: tuple[str, ...] = (
     "abortDoomedReinforcements",
     "idleCarrierPullMaxTicks",
     "protectUtilitySpecialists",
+    "aiBlitzMeta",
+    "aiEnemyReserveScale",
+    "aiAttackMarginScale",
+    "aiBorderGuardScale",
+    "aiPinningProbes",
 )
 
 
