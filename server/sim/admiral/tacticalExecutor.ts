@@ -617,6 +617,10 @@ export class TacticalExecutor {
     // Unpaid Economy shortfall carried from a prior cycle's Tick-19 spend so the
     // next cycle shifts part of its Tick-1 (Sci/Ind/WG) budget back into Economy.
     private cycleEcoDeficit = new WeakMap<Player, number>();
+    // Tracks the cycle index on which `isFirstTick` spending already ran so
+    // executing at Tick 0 (`preStartOrders` / live pre-start window) does not
+    // double-spend Cycle-0 Science/Industry/WarpGate budgets again at Tick 1.
+    private firstTickSpentCycle = new WeakMap<Player, number>();
     private activeOptions?: TacticalExecutionOptions;
     private defaultCfg: TacticalExecutorConfig =
         DEFAULT_TACTICAL_EXECUTOR_CONFIG;
@@ -1489,10 +1493,21 @@ export class TacticalExecutor {
                 ? Math.max(1, Number(game.settings.gameTime?.turnJumps ?? 1))
                 : 1;
             const cycleRem = game.state.tick % prodTicks;
+            const cycleIndex = Math.floor(
+                game.state.tick / Math.max(1, prodTicks),
+            );
             const ticksToPayout =
                 cycleRem === 0 ? prodTicks : prodTicks - cycleRem;
+            const alreadySpentCycle0AtTick0 =
+                turnJumps === 1 &&
+                game.state.tick <= 1 &&
+                (this.firstTickSpentCycle.get(player) === 0 ||
+                    options?.cycleEcoHoldCredits != null);
             const isFirstTick =
-                turnJumps > 1 ? cycleRem < turnJumps : cycleRem === 1;
+                turnJumps > 1
+                    ? cycleRem < turnJumps
+                    : (game.state.tick === 0 || cycleRem === 1) &&
+                      !alreadySpentCycle0AtTick0;
             const isLastTick =
                 turnJumps > 1
                     ? ticksToPayout <= turnJumps
@@ -2455,7 +2470,9 @@ export class TacticalExecutor {
             }
 
             const isPreFirstPayoutTick =
-                turnJumps === 1 && game.state.tick % prodTicks === 0;
+                turnJumps === 1 &&
+                game.state.tick > 0 &&
+                game.state.tick % prodTicks === 0;
             if (
                 options?.cycleEcoHoldCredits != null &&
                 !isFirstTick &&
@@ -2479,6 +2496,9 @@ export class TacticalExecutor {
                 //    Science/Industry/WarpGates, `isLastTick` for Economy compounding),
                 //    while reserving carrier cash for immediate reachable neutral claims.
                 if (isFirstTick || isLastTick) {
+                    if (isFirstTick) {
+                        this.firstTickSpentCycle.set(player, cycleIndex);
+                    }
                     let reachableUnclaimed = 0;
                     let totalIdleCarriers = 0;
                     for (const u of ownStarIndices) {

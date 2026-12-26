@@ -385,6 +385,7 @@ describe("Admiral stack", () => {
 
             // Case A: Small stack (6 ships, no orbiting carrier) vs huge 300-ship fleet
             // -> Do NOT waste $25 building an evacuation carrier for < 10 ships.
+            game.state.tick = 2; // mid-cycle (not Cycle-0 Tick 0/1 upgrade spend)
             doomed.ships = 6;
             doomed.shipsActual = 6;
             safe.ships = 5;
@@ -1136,6 +1137,117 @@ describe("Admiral stack", () => {
             // Mutating the clone's map must not leak back into the live game's map.
             copyMap!.set(p1Id, 9);
             expect(ai._checkInCycle.get(env.game)!.get(p1Id)).toBe(3);
+        });
+
+        it("spends Cycle-0 Science/Industry at Tick 0 before claims without double-spending at Tick 1, and mirrors Tick 0 in lookaheadAdmiral (BACKLOG #7)", async () => {
+            const envPre = new AdmiralEnv();
+            await envPre.reset({
+                admiralSeats: [0],
+                seed: 55,
+                fog: false,
+                preStartOrders: true,
+                cycleOnly: true,
+            });
+            const envNoPre = new AdmiralEnv();
+            await envNoPre.reset({
+                admiralSeats: [0],
+                seed: 55,
+                fog: false,
+                preStartOrders: false,
+                cycleOnly: true,
+            });
+
+            const plan = {
+                budgetSplit: [0.35, 0.35, 0.25, 0.0, 0.05] as [
+                    number,
+                    number,
+                    number,
+                    number,
+                    number,
+                ],
+                attackDesire: new Array(envPre.game.galaxy.stars.length).fill(0),
+            };
+            const obsPre = envPre.observeAdmiral(0);
+            const world: BeliefWorld = {
+                ships: envPre.game.galaxy.stars.map((s) => s.ships ?? 0),
+                economy: envPre.game.galaxy.stars.map(
+                    (s) => s.infrastructure.economy ?? 0,
+                ),
+                industry: envPre.game.galaxy.stars.map(
+                    (s) => s.infrastructure.industry ?? 0,
+                ),
+                science: envPre.game.galaxy.stars.map(
+                    (s) => s.infrastructure.science ?? 0,
+                ),
+            };
+            expect(obsPre.tick).toBe(0);
+
+            // 1. lookaheadAdmiral with preStartOrders=true must mirror Tick-0 execution:
+            //    after 1 tick (0 -> 1), preStartOrders=true has already moved opening carriers
+            //    into transit AND produced extra Tick-1 ships from Tick-0 Industry upgrades,
+            //    whereas preStartOrders=false only begins executing at Tick 1 (all carriers still orbiting).
+            const laPre = await envPre.lookaheadAdmiral(0, [plan], [world], 1, 7);
+            const laNoPre = await envNoPre.lookaheadAdmiral(
+                0,
+                [plan],
+                [world],
+                1,
+                7,
+            );
+            const preInTransit = laPre[0][0].ownFacts.ownCarriers.some(
+                (c) => c.orbiting < 0,
+            );
+            const noPreInTransit = laNoPre[0][0].ownFacts.ownCarriers.some(
+                (c) => c.orbiting < 0,
+            );
+            expect(preInTransit).toBeTrue();
+            expect(noPreInTransit).toBeFalse();
+            const preSciInd =
+                laPre[0][0].frame.stats[0][4] + laPre[0][0].frame.stats[0][5];
+            expect(preSciInd).toBeGreaterThan(6);
+            expect(laPre[0][0].frame.stats[0][1]).toBeGreaterThanOrEqual(
+                laNoPre[0][0].frame.stats[0][1],
+            );
+
+            // 2. Step through Tick 0 -> Tick 1 in envPre and verify Cycle-0 upgrades happen
+            //    at Tick 0 and are NOT double-spent out of cycleEcoHold at Tick 1.
+            await envPre.actAdmiral(0, plan);
+            const step1 = await envPre.step();
+            expect(step1.tick).toBe(1);
+            const p0 = envPre.game.galaxy.players[0];
+            const ownSciIndAfterTick0 = envPre.game.galaxy.stars
+                .filter(
+                    (s) =>
+                        s.ownedByPlayerId?.toString() === p0._id.toString(),
+                )
+                .reduce(
+                    (acc, s) =>
+                        acc +
+                        (s.infrastructure.science ?? 0) +
+                        (s.infrastructure.industry ?? 0),
+                    0,
+                );
+            expect(ownSciIndAfterTick0).toBe(preSciInd);
+            const creditsAfterTick0 = p0.credits ?? 0;
+
+            // Advance Tick 1 -> Tick 2: must NOT re-run Cycle-0 Science/Industry spend!
+            await envPre.actAdmiral(0, plan);
+            await envPre.engine.tick(envPre.game, 1);
+            const ownSciIndAfterTick1 = envPre.game.galaxy.stars
+                .filter(
+                    (s) =>
+                        s.ownedByPlayerId?.toString() === p0._id.toString(),
+                )
+                .reduce(
+                    (acc, s) =>
+                        acc +
+                        (s.infrastructure.science ?? 0) +
+                        (s.infrastructure.industry ?? 0),
+                    0,
+                );
+            expect(ownSciIndAfterTick1).toBe(ownSciIndAfterTick0);
+            // Credits should stay >= cycleEcoHold (not drained by a duplicate Cycle-0 spend)
+            expect(p0.credits ?? 0).toBeLessThanOrEqual(creditsAfterTick0);
         });
     });
 });

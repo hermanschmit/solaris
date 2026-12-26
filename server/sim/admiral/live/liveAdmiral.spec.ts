@@ -4882,4 +4882,92 @@ describe("Live Diplomatic Admiral stack", () => {
             }
         });
     });
+
+    describe("Tick-0 pre-start spend order & Tick-1 deduplication (BACKLOG #7)", () => {
+        it("spends Cycle-0 Science/Industry at Tick 0 before opening claims and skips duplicate Cycle-0 spend at Tick 1 when cycleEcoHold is persisted", async () => {
+            const { engine, executor } = createShadowEngine();
+            const game = await engine.createGame(engine.loadSettings("standard"));
+            game.state.tick = 0;
+            const me = game.galaxy.players[0];
+            me.credits = 500;
+            me.creditsSpecialists = 0;
+
+            const mem = new SeatMemory(game.galaxy.stars.length);
+            mem.update(engine, game, me);
+            const diplomacy = buildDiplomaticPolicy({
+                myPlayerId: me._id.toString(),
+                players: game.galaxy.players,
+                diplomaticStatuses: [],
+                tick: 0,
+            });
+            const decision = {
+                budgetSplit: [0.35, 0.35, 0.25, 0.0, 0.05] as [
+                    number,
+                    number,
+                    number,
+                    number,
+                    number,
+                ],
+                attackDesire: new Array(game.galaxy.stars.length).fill(0),
+            };
+
+            const plan0 = await recordShadowTickActions({
+                engine,
+                executor,
+                shadowGame: game,
+                mySeatIndex: 0,
+                seatMemory: mem,
+                view: mem.view!,
+                decision,
+                researchActions: [],
+                diplomacy,
+                pinnedCarrierIds: new Set<string>(),
+                cashReserveCredits: 0,
+                scheduledActionCredits: 0,
+            });
+
+            const sciIndUpgrades0 = plan0.actions.filter(
+                (a) =>
+                    a.type === "UpgradeStar" &&
+                    (a.infrastructure === "science" ||
+                        a.infrastructure === "industry"),
+            );
+            expect(sciIndUpgrades0.length).toBeGreaterThan(0);
+            expect(plan0.cycleEcoHoldCredits).toBe(125); // floor(500 * 0.25)
+
+            // Stateless Tick 1 (fresh executor, passing persisted cycleEcoHoldCredits=125):
+            // must NOT double-spend Cycle-0 Science/Industry upgrades out of ecoHold!
+            const { engine: eng1, executor: exec1 } = createShadowEngine();
+            const game1 = eng1.fromJSON(engine.toJSON(game));
+            game1.state.tick = 1;
+            const me1 = game1.galaxy.players[0];
+            me1.credits = 125;
+            const mem1 = new SeatMemory(game1.galaxy.stars.length);
+            mem1.update(eng1, game1, me1);
+
+            const plan1 = await recordShadowTickActions({
+                engine: eng1,
+                executor: exec1,
+                shadowGame: game1,
+                mySeatIndex: 0,
+                seatMemory: mem1,
+                view: mem1.view!,
+                decision,
+                researchActions: [],
+                diplomacy,
+                pinnedCarrierIds: new Set<string>(),
+                cashReserveCredits: 0,
+                scheduledActionCredits: 0,
+                cycleEcoHoldCredits: plan0.cycleEcoHoldCredits,
+            });
+            const sciIndUpgrades1 = plan1.actions.filter(
+                (a) =>
+                    a.type === "UpgradeStar" &&
+                    (a.infrastructure === "science" ||
+                        a.infrastructure === "industry"),
+            );
+            expect(sciIndUpgrades1.length).toBe(0);
+            expect(plan1.cycleEcoHoldCredits).toBe(125);
+        });
+    });
 });

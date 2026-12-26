@@ -1281,10 +1281,17 @@ export class LiveAdmiralDaemon {
                   Number(hyd.shadowGame.settings.gameTime?.turnJumps ?? 1),
               )
             : 1;
+        const currentCycleIndex = Math.floor(tick / Math.max(1, prodTicks));
+        const hasSavedCycleEcoHold =
+            this.persisted.cycleEcoHold != null &&
+            this.persisted.cycleEcoHold.cycleIndex === currentCycleIndex;
+        const alreadySpentCycle0AtTick0 =
+            turnJumps === 1 && tick === 1 && hasSavedCycleEcoHold;
         const isCycleStart =
             turnJumps > 1
                 ? tick % prodTicks < turnJumps
-                : tick % prodTicks === 1;
+                : (tick === 0 || tick % prodTicks === 1) &&
+                  !alreadySpentCycle0AtTick0;
         const allBannedStarSpecs = [
             ...(hyd.shadowGame.settings.specialGalaxy.specialistBans?.star ??
                 []),
@@ -1292,7 +1299,6 @@ export class LiveAdmiralDaemon {
         ];
 
         const executorConfig = this.resolveExecutorConfig(tick);
-        const currentCycleIndex = Math.floor(tick / Math.max(1, prodTicks));
         const liveCreditsBeforeExec = Math.max(
             0,
             Math.floor(hyd.myPlayer.credits ?? 0),
