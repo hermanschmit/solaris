@@ -4705,4 +4705,181 @@ describe("Live Diplomatic Admiral stack", () => {
             }
         });
     });
+
+    describe("Live AFK detection and built-in AI takeover alerts (S19 / BACKLOG #8)", () => {
+        it("preserves isAIControlled and public stats during shadow hydration and emits one-time AFK & AI takeover alerts", async () => {
+            const tmpDir = fs.mkdtempSync(
+                path.join(os.tmpdir(), "admiral-live-afk-ai-"),
+            );
+            const stateFile = path.join(tmpDir, "afk_state.json");
+            try {
+                const { engine } = createShadowEngine();
+                const settings = engine.loadSettings("standard");
+                settings.gameTime.gameType = "turnBased";
+                const game = await engine.createGame(settings);
+                game.state.tick = 26;
+                game.state.startDate = new Date(Date.now() - 3600_000);
+                const p0 = game.galaxy.players[0];
+                const p1 = game.galaxy.players[1];
+                const p2 = game.galaxy.players[2];
+                const p3 = game.galaxy.players[3];
+                const uid = new mongoose.Types.ObjectId();
+                engine.setExternallyControlled(game, p0._id, uid);
+                const liveGalaxy: any = await engine.viewAs(game, uid);
+
+                // Seat 1: pre-takeover AFK human (initial 6 stars, 5/5/1 infra, 1 carrier, not AI-controlled)
+                const rawP1 = liveGalaxy.galaxy.players[1];
+                rawP1.isAIControlled = false;
+                rawP1.afk = false;
+                rawP1.stats = {
+                    totalStars: 6,
+                    totalEconomy: 5,
+                    totalIndustry: 5,
+                    totalScience: 1,
+                    totalCarriers: 1,
+                };
+                // Seat 2: already kicked/replaced by built-in AI
+                const rawP2 = liveGalaxy.galaxy.players[2];
+                rawP2.isAIControlled = true;
+                rawP2.afk = true;
+                rawP2.stats = {
+                    totalStars: 7,
+                    totalEconomy: 6,
+                    totalIndustry: 6,
+                    totalScience: 1,
+                    totalCarriers: 3,
+                };
+                // Seat 3: active human (expanded & upgraded — must NOT trigger AFK or AI alerts)
+                const rawP3 = liveGalaxy.galaxy.players[3];
+                rawP3.isAIControlled = false;
+                rawP3.afk = false;
+                rawP3.stats = {
+                    totalStars: 11,
+                    totalEconomy: 14,
+                    totalIndustry: 10,
+                    totalScience: 4,
+                    totalCarriers: 5,
+                };
+                // Mark remaining seats defeated so only p1/p2/p3 are evaluated
+                for (let i = 4; i < liveGalaxy.galaxy.players.length; i++) {
+                    liveGalaxy.galaxy.players[i].defeated = true;
+                }
+                // Ensure no visible in-flight carriers for p1
+                liveGalaxy.galaxy.carriers = liveGalaxy.galaxy.carriers.filter(
+                    (c: any) =>
+                        String(c.ownedByPlayerId) !== p1._id.toString() ||
+                        c.orbiting != null,
+                );
+
+                // 1. Verify shadowHydrator preserves isAIControlled and stats
+                const mem = new SeatMemory(liveGalaxy.galaxy.stars.length);
+                const hyd = hydrateShadowFromGalaxy({
+                    engine,
+                    galaxyPayload: liveGalaxy,
+                    seatMemory: mem,
+                });
+                expect((hyd.shadowGame.galaxy.players[1] as any).isAIControlled).toBeFalse();
+                expect((hyd.shadowGame.galaxy.players[1] as any).stats.totalEconomy).toBe(5);
+                expect((hyd.shadowGame.galaxy.players[2] as any).isAIControlled).toBeTrue();
+                expect((hyd.shadowGame.galaxy.players[3] as any).stats.totalStars).toBe(11);
+
+                // 2. Verify LiveAdmiralDaemon emits one-time NEIGHBOR_AFK_DETECTED for p1
+                //    and NEIGHBOR_AI_TAKEOVER for p2, nothing for active p3, and does not
+                //    re-emit on subsequent ticks or reloads.
+                const makeDaemon = () => {
+                    const daemon = new LiveAdmiralDaemon({
+                        apiUrl: "http://example.test",
+                        gameId: "g_afk_alerts",
+                        mode: "advisor",
+                        autoReady: false,
+                        cashReserveCredits: 100,
+                        neutralBorderPosture: "defend",
+                        seedEmptyNotes: false,
+                        maxRequestsPerSecond: 100,
+                        carrierGraceTicks: 2,
+                        allowEmergencyDefenseReserveDip: true,
+                        tickOffsetMs: 0,
+                        pollIntervalMs: 1000,
+                        deadlineSafetyMs: 0,
+                        statePath: stateFile,
+                        enableSockets: false,
+                    });
+                    const d = daemon as any;
+                    d.myPlayerId = p0._id.toString();
+                    d.seatMemory = new SeatMemory(
+                        liveGalaxy.galaxy.stars.length,
+                    );
+                    d.pythonInitialized = true;
+                    d.persisted = d.store.load(
+                        "g_afk_alerts",
+                        p0._id.toString(),
+                    );
+                    d.client = {
+                        getGalaxy: async () => structuredClone(liveGalaxy),
+                        getDiplomacy: async () => [],
+                        getEvents: async () => ({ count: 0, events: [] }),
+                        getNotes: async () => ({ notes: "" }),
+                        updateResearchNow: async () => ({}),
+                        updateResearchQueue: async () => ({}),
+                        upgradeStar: async () => ({}),
+                        buildWarpGate: async () => ({}),
+                        buildCarrier: async () => ({
+                            carrier: {
+                                _id: new mongoose.Types.ObjectId().toString(),
+                            },
+                            starShips: 0,
+                        }),
+                        transferShips: async () => ({}),
+                        hireStarSpecialist: async () => ({}),
+                        hireCarrierSpecialist: async () => ({}),
+                        saveWaypoints: async () => ({}),
+                        readyTurn: async () => ({}),
+                    };
+                    d.python = {
+                        decide: async () => ({
+                            decision: {
+                                attackDesire: new Array(
+                                    liveGalaxy.galaxy.stars.length,
+                                ).fill(0),
+                            },
+                            resLogits: new Array(9).fill(0),
+                            trackerState: null,
+                        }),
+                    };
+                    return daemon;
+                };
+
+                const daemon1 = makeDaemon();
+                const rep1 = await daemon1.runOnce("tick");
+                const afkAlerts1 = rep1.alerts.filter(
+                    (a) => a.code === "NEIGHBOR_AFK_DETECTED",
+                );
+                const aiAlerts1 = rep1.alerts.filter(
+                    (a) => a.code === "NEIGHBOR_AI_TAKEOVER",
+                );
+                expect(afkAlerts1.length).toBe(1);
+                expect(afkAlerts1[0].details?.playerId).toBe(p1._id.toString());
+                expect(aiAlerts1.length).toBe(1);
+                expect(aiAlerts1[0].details?.playerId).toBe(p2._id.toString());
+                expect(
+                    rep1.alerts.some(
+                        (a) => a.details?.playerId === p3._id.toString(),
+                    ),
+                ).toBeFalse();
+
+                // Second run after reload -> zero duplicate alerts
+                const daemon2 = makeDaemon();
+                const rep2 = await daemon2.runOnce("tick");
+                expect(
+                    rep2.alerts.some(
+                        (a) =>
+                            a.code === "NEIGHBOR_AFK_DETECTED" ||
+                            a.code === "NEIGHBOR_AI_TAKEOVER",
+                    ),
+                ).toBeFalse();
+            } finally {
+                fs.rmSync(tmpDir, { recursive: true, force: true });
+            }
+        });
+    });
 });

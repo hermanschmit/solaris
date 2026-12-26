@@ -221,6 +221,134 @@ export interface TacticalExecutorConfig {
     idleCarrierPullMaxTicks: number;
     // S18: Protect non-combat utility specialists (Pathfinder, Explorer, Smuggler, Scrambler, Stellar Bomb, etc.) from enemy combat selection, buy a plain carrier instead when sole orbiting carrier, and evacuate them off attacked stars before combat
     protectUtilitySpecialists: boolean;
+    // S19: Built-in AI & pre-takeover AFK seat blitz meta (BACKLOG #8 / New Kenor)
+    aiBlitzMeta: boolean;
+    // S19 multiplier on S8 evident enemy reserves for built-in AI seats (0.0 ignores AI reserves, 1.0 treats like human)
+    aiEnemyReserveScale: number;
+    // S19 multiplier on effective offense attack margin against built-in AI seats (1.0 treats like human)
+    aiAttackMarginScale: number;
+    // S19 multiplier on border-guard hold contributed by built-in AI neighbor stars (0.0 holds nothing vs AI, 1.0 treats like human)
+    aiBorderGuardScale: number;
+    // S19 send 1-ship plain-carrier pinning probes to freeze adjacent AI reserve stars (ai.ts:1077) when striking a built-in AI star
+    aiPinningProbes: boolean;
+}
+
+/**
+ * Returns true if `opp` is controlled by Solaris's built-in AI (kicked/AFK
+ * takeover or non-human slot). Uses Solaris's explicit `isAIControlled` view
+ * field when present (live `/galaxy`), falling back to `!opp.userId` in
+ * `SimEngine` so live human opponents (whose `userId` is stripped) are never
+ * misclassified as AI.
+ */
+export function isAIControlledPlayer(opp: Player | undefined): boolean {
+    if (!opp) return false;
+    const explicit = (opp as any).isAIControlled;
+    if (typeof explicit === "boolean") {
+        return explicit || Boolean(opp.afk);
+    }
+    return Boolean(opp.defeated || opp.afk || !opp.userId);
+}
+
+/**
+ * Detects a human seat that appears AFK *before* Solaris's AFK timeout hands
+ * control to the built-in AI (BACKLOG #8 / New Kenor): past Cycle 1
+ * (`tick >= prodTicks + 2`), the player is still not AI-controlled, has no
+ * visible moving carriers, and their public scoreboard `E/I/S`, star count,
+ * and carrier count remain stuck at initial values.
+ */
+export function isSuspectedAfkPlayer(
+    game: Game,
+    opp: Player | undefined,
+): boolean {
+    if (!opp || opp.defeated || isAIControlledPlayer(opp)) return false;
+    const prodTicks = Math.max(
+        1,
+        game.settings?.galaxy?.productionTicks ?? 20,
+    );
+    const tick = Number(game.state?.tick ?? 0);
+    if (tick < prodTicks + 2) return false;
+
+    const pid = opp._id.toString();
+    // Any visible in-flight carrier owned by `opp` proves they are active.
+    for (const c of game.galaxy.carriers) {
+        if (c.ownedByPlayerId?.toString() === pid && !c.orbiting) {
+            return false;
+        }
+    }
+
+    const startStars = Math.max(
+        1,
+        Number(game.settings?.player?.startingStars ?? 6),
+    );
+    const startEco = Number(
+        game.settings?.player?.startingInfrastructure?.economy ?? 5,
+    );
+    const startInd = Number(
+        game.settings?.player?.startingInfrastructure?.industry ?? 5,
+    );
+    const startSci = Number(
+        game.settings?.player?.startingInfrastructure?.science ?? 1,
+    );
+    if (startEco + startInd + startSci <= 0) return false;
+
+    // Prefer authoritative public scoreboard `opp.stats` (live `/galaxy`).
+    const stats = (opp as any).stats;
+    let totalStars: number;
+    let totalEco: number;
+    let totalInd: number;
+    let totalSci: number;
+    let totalCarriers: number;
+    if (
+        stats &&
+        typeof stats.totalStars === "number" &&
+        typeof stats.totalEconomy === "number" &&
+        typeof stats.totalIndustry === "number" &&
+        typeof stats.totalScience === "number" &&
+        typeof stats.totalCarriers === "number"
+    ) {
+        totalStars = stats.totalStars;
+        totalEco = stats.totalEconomy;
+        totalInd = stats.totalIndustry;
+        totalSci = stats.totalScience;
+        totalCarriers = stats.totalCarriers;
+    } else {
+        // Never infer AFK from fogged placeholder stars in live shadow mode
+        // or ultra-dark galaxies if public `stats` are unavailable.
+        if (
+            (game as any).__isLiveShadow ||
+            game.settings?.specialGalaxy?.darkGalaxy === "extra"
+        ) {
+            return false;
+        }
+        totalStars = 0;
+        totalEco = 0;
+        totalInd = 0;
+        totalSci = 0;
+        for (const s of game.galaxy.stars) {
+            if (s.ownedByPlayerId?.toString() !== pid) continue;
+            totalStars++;
+            totalEco += s.infrastructure?.economy ?? 0;
+            totalInd += s.infrastructure?.industry ?? 0;
+            totalSci += s.infrastructure?.science ?? 0;
+        }
+        totalCarriers = 0;
+        for (const c of game.galaxy.carriers) {
+            if (c.ownedByPlayerId?.toString() === pid) totalCarriers++;
+        }
+    }
+
+    // Require star count within [startStars - 2, startStars] (still matches
+    // after 1-2 undefended outer 0/0/0 stars are captured, but avoids flagging
+    // near-eliminated late-game players or tiny synthetic test fixtures).
+    const minStars = Math.max(2, startStars - 2);
+    return (
+        totalStars >= minStars &&
+        totalStars <= startStars &&
+        totalEco === startEco &&
+        totalInd === startInd &&
+        totalSci === startSci &&
+        totalCarriers <= 1
+    );
 }
 
 interface EmpireScaleMetrics {
@@ -312,6 +440,11 @@ export const DEFAULT_TACTICAL_EXECUTOR_CONFIG: TacticalExecutorConfig = {
     reuseIdleCarriers: true,
     idleCarrierPullMaxTicks: 12,
     protectUtilitySpecialists: true,
+    aiBlitzMeta: true,
+    aiEnemyReserveScale: 0.25,
+    aiAttackMarginScale: 0.72,
+    aiBorderGuardScale: 0.35,
+    aiPinningProbes: true,
 };
 
 /** Full-activation tactical scenario override used by synthetic unit scenario specs. */
@@ -349,6 +482,11 @@ export const ALL_TACTICAL_SCENARIOS_ON: Partial<TacticalExecutorConfig> = {
     reuseIdleCarriers: true,
     idleCarrierPullMaxTicks: 12,
     protectUtilitySpecialists: true,
+    aiBlitzMeta: true,
+    aiEnemyReserveScale: 0.25,
+    aiAttackMarginScale: 0.72,
+    aiBorderGuardScale: 0.35,
+    aiPinningProbes: true,
 };
 
 /** Exact legacy no-op values for all tactical scenario switches (bit-identical to pre-PR defaults). */
@@ -386,6 +524,11 @@ export const LEGACY_TACTICAL_SCENARIOS_OFF: Partial<TacticalExecutorConfig> = {
     reuseIdleCarriers: false,
     idleCarrierPullMaxTicks: 0,
     protectUtilitySpecialists: false,
+    aiBlitzMeta: false,
+    aiEnemyReserveScale: 1.0,
+    aiAttackMarginScale: 1.0,
+    aiBorderGuardScale: 1.0,
+    aiPinningProbes: false,
 };
 
 export interface TacticalOffenseTraceEntry {
@@ -7529,24 +7672,66 @@ export class TacticalExecutor {
     ): {
         totalReserveShips: number;
         reserveShipsByStar: Map<number, number>;
+        rawReserveShipsByStar: Map<number, number>;
     } {
         const reserveShipsByStar = new Map<number, number>();
+        const rawReserveShipsByStar = new Map<number, number>();
         let totalReserveShips = 0;
-        const weight = this.cfg.offenseEnemyReserveWeight;
-        if (strikeEta <= 1 || weight <= 0) {
-            return { totalReserveShips, reserveShipsByStar };
+        const baseWeight = this.cfg.offenseEnemyReserveWeight;
+        if (strikeEta <= 1 || baseWeight <= 0) {
+            return {
+                totalReserveShips,
+                reserveShipsByStar,
+                rawReserveShipsByStar,
+            };
         }
         const stars = game.galaxy.stars;
         const S = stars.length;
         const targetOwner = stars[targetIdx].ownedByPlayerId;
-        if (!targetOwner) return { totalReserveShips, reserveShipsByStar };
+        if (!targetOwner) {
+            return {
+                totalReserveShips,
+                reserveShipsByStar,
+                rawReserveShipsByStar,
+            };
+        }
         const ePid = targetOwner.toString();
         const eRange = enemyRangeByPid.get(ePid) ?? 0;
-        if (eRange <= 0) return { totalReserveShips, reserveShipsByStar };
+        if (eRange <= 0) {
+            return {
+                totalReserveShips,
+                reserveShipsByStar,
+                rawReserveShipsByStar,
+            };
+        }
         const ePlayer = game.galaxy.players.find(
             (p) => p._id.toString() === ePid,
         );
-        if (!ePlayer) return { totalReserveShips, reserveShipsByStar };
+        if (!ePlayer) {
+            return {
+                totalReserveShips,
+                reserveShipsByStar,
+                rawReserveShipsByStar,
+            };
+        }
+
+        // S19: Pre-takeover AFK seats do not dispatch reinforcements; built-in AI
+        // seats reinforce far more predictably/slowly than reactive humans.
+        let weight = baseWeight;
+        if (this.cfg.aiBlitzMeta) {
+            if (isSuspectedAfkPlayer(game, ePlayer)) {
+                return {
+                    totalReserveShips: 0,
+                    reserveShipsByStar,
+                    rawReserveShipsByStar,
+                };
+            }
+            if (isAIControlledPlayer(ePlayer)) {
+                weight =
+                    baseWeight *
+                    Math.max(0, Math.min(1, this.cfg.aiEnemyReserveScale));
+            }
+        }
 
         const orbitingByStarId = new Map<string, number>();
         for (const c of game.galaxy.carriers) {
@@ -7636,6 +7821,7 @@ export class TacticalExecutor {
                 : hiddenReserveEstimate(r);
             const rShips = baseR + (orbitingByStarId.get(rSid) ?? 0);
             if (rShips >= minReserveShips) {
+                rawReserveShipsByStar.set(r, rShips);
                 const weighted = Math.round(rShips * weight);
                 if (weighted > 0) {
                     reserveShipsByStar.set(r, weighted);
@@ -7643,7 +7829,11 @@ export class TacticalExecutor {
                 }
             }
         }
-        return { totalReserveShips, reserveShipsByStar };
+        return {
+            totalReserveShips,
+            reserveShipsByStar,
+            rawReserveShipsByStar,
+        };
     }
 
     // Hybrid Coordinated Invasions:
@@ -7680,6 +7870,22 @@ export class TacticalExecutor {
         const S = stars.length;
         const baseMargin = decision.attackMargin ?? 3.2;
         const directTickCap = Math.min(maxAttackTicks, 26);
+
+        // S19: Precompute built-in AI and pre-takeover AFK enemy sets once per tick.
+        const aiControlledPids = new Set<string>();
+        const suspectedAfkPids = new Set<string>();
+        if (this.cfg.aiBlitzMeta) {
+            const myPid = player._id.toString();
+            for (const opp of game.galaxy.players) {
+                const oPid = opp._id.toString();
+                if (oPid === myPid || opp.defeated) continue;
+                if (isAIControlledPlayer(opp)) {
+                    aiControlledPids.add(oPid);
+                } else if (isSuspectedAfkPlayer(game, opp)) {
+                    suspectedAfkPids.add(oPid);
+                }
+            }
+        }
 
         // Optional single-rival knockout concentration (exact no-op when 0).
         const enemyStarCount = new Map<string, number>();
@@ -7794,12 +8000,27 @@ export class TacticalExecutor {
                     }
                 }
             }
-            const effMargin =
+            let effMargin =
                 starVisibility == null
                     ? baseMargin
                     : starVisibility[t] === VISIBLE
                       ? Math.min(baseMargin, Math.max(1.3, 0.65 * baseMargin))
                       : baseMargin;
+            const tOwnerPid = stars[t].ownedByPlayerId?.toString();
+            if (this.cfg.aiBlitzMeta && tOwnerPid) {
+                if (suspectedAfkPids.has(tOwnerPid)) {
+                    effMargin = Math.min(effMargin, 1.15);
+                } else if (aiControlledPids.has(tOwnerPid)) {
+                    const mScale = Math.max(
+                        0.4,
+                        Math.min(1.0, this.cfg.aiAttackMarginScale),
+                    );
+                    effMargin = Math.max(
+                        1.15,
+                        Math.min(effMargin, effMargin * mScale),
+                    );
+                }
+            }
             if (!launchers.length) {
                 if (traceByTarget) {
                     traceByTarget.set(t, {
@@ -7878,6 +8099,13 @@ export class TacticalExecutor {
             }
 
             let value = this._starStrategicValue(stars[t]) * desire;
+            if (this.cfg.aiBlitzMeta && tOwnerPid) {
+                if (suspectedAfkPids.has(tOwnerPid)) {
+                    value *= 1.35;
+                } else if (aiControlledPids.has(tOwnerPid)) {
+                    value *= 1.15;
+                }
+            }
             if (this.cfg.rivalKnockoutBonus > 0 && stars[t].ownedByPlayerId) {
                 const ePid = stars[t].ownedByPlayerId!.toString();
                 const eStars = enemyStarCount.get(ePid) ?? medianEnemyStars;
@@ -7939,9 +8167,22 @@ export class TacticalExecutor {
                 ) {
                     continue;
                 }
-                const eRange = enemyRangeByPid.get(eOwner!.toString()) ?? 0;
+                const ePid = eOwner!.toString();
+                const eRange = enemyRangeByPid.get(ePid) ?? 0;
                 if (distMatrix[srcIdx * S + e] <= eRange) {
-                    otherEnemyShips += stars[e].ships ?? 0;
+                    const eShips = stars[e].ships ?? 0;
+                    if (this.cfg.aiBlitzMeta && suspectedAfkPids.has(ePid)) {
+                        // Pre-takeover AFK seat cannot counter-attack.
+                        continue;
+                    }
+                    const guardMult =
+                        this.cfg.aiBlitzMeta && aiControlledPids.has(ePid)
+                            ? Math.max(
+                                  0,
+                                  Math.min(1, this.cfg.aiBorderGuardScale),
+                              )
+                            : 1.0;
+                    otherEnemyShips += eShips * guardMult;
                 }
             }
             return Math.min(
@@ -8062,6 +8303,7 @@ export class TacticalExecutor {
             let lastReqBase: number | null = null;
             let lastExtraRes = 0;
             let lastReserveMap: Map<number, number> | null = null;
+            let lastRawReserveMap: Map<number, number> | null = null;
             let lastReq: number | null = null;
 
             const canSiege =
@@ -8107,6 +8349,7 @@ export class TacticalExecutor {
                 let req = reqBase;
                 let extraEnemyReserves = 0;
                 let reserveMap: Map<number, number> | null = null;
+                let rawReserveMap: Map<number, number> | null = null;
                 const resMargin = Math.min(effMargin, 1.15);
                 if (this.cfg.offenseReinforcementAware) {
                     const resInfo = this._evidentEnemyReserves(
@@ -8119,6 +8362,7 @@ export class TacticalExecutor {
                         starVisibility,
                         decision.beliefs?.ships,
                     );
+                    rawReserveMap = resInfo.rawReserveShipsByStar;
                     extraEnemyReserves = resInfo.totalReserveShips;
                     if (extraEnemyReserves > 0) {
                         reserveMap = resInfo.reserveShipsByStar;
@@ -8169,6 +8413,7 @@ export class TacticalExecutor {
                 lastReqBase = reqBase;
                 lastExtraRes = extraEnemyReserves;
                 lastReserveMap = reserveMap;
+                lastRawReserveMap = rawReserveMap;
                 lastReq = req;
 
                 if (cumShips >= req) {
@@ -8504,6 +8749,124 @@ export class TacticalExecutor {
                         syncTick,
                     ),
                 );
+            }
+
+            // S19: 1-ship pinning probes against built-in AI reserve stars (`ai.ts:1077-1081`).
+            // Any inbound carrier on an AI star triggers `assignments.delete(order.star)`,
+            // freezing that star from reinforcing `target` while our strike is in flight.
+            if (
+                totalSentDirect > 0 &&
+                this.cfg.aiBlitzMeta &&
+                this.cfg.aiPinningProbes &&
+                targetOwnerId &&
+                aiControlledPids.has(targetOwnerId) &&
+                lastRawReserveMap &&
+                lastRawReserveMap.size > 0
+            ) {
+                const pinTargets = Array.from(lastRawReserveMap.entries())
+                    .filter(
+                        ([rIdx, rShips]) =>
+                            rShips >= 20 &&
+                            (committedTargets.get(rIdx) ?? 0) === 0 &&
+                            (starVisibility == null ||
+                                starVisibility[rIdx] === VISIBLE),
+                    )
+                    .sort((a, b) => b[1] - a[1])
+                    .slice(0, 2);
+
+                const aiOwner = game.galaxy.players.find(
+                    (p) => p._id.toString() === targetOwnerId,
+                );
+                for (const [rIdx] of pinTargets) {
+                    const rEta = aiOwner
+                        ? this._hopTicks(
+                              game,
+                              aiOwner,
+                              distMatrix,
+                              S,
+                              rIdx,
+                              target,
+                          )
+                        : 1;
+                    let bestPinSrc = -1;
+                    let bestPinScore = -Infinity;
+                    for (const u of ownStarIndices) {
+                        if (doomedStars.has(u)) continue;
+                        if (this.activeBlockedEdges?.has(`${u}->${rIdx}`))
+                            continue;
+                        if (distMatrix[u * S + rIdx] > hsDist) continue;
+                        const idleList = idleCarriersAt.get(u);
+                        if (
+                            !idleList?.some(
+                                (c) => c.specialistId == null && !c.isGift,
+                            )
+                        ) {
+                            continue;
+                        }
+                        const availU = this._availableShipsAt(
+                            stars[u],
+                            idleList,
+                            Math.max(lockedShips[u], computeGuard(u, rIdx)),
+                        );
+                        if (availU < 1) continue;
+                        const pinEta = this._hopTicks(
+                            game,
+                            player,
+                            distMatrix,
+                            S,
+                            u,
+                            rIdx,
+                        );
+                        // Only pin if the 1-ship carrier stays in flight long enough
+                        // that even after it dies at `t + pinEta`, `rIdx` cannot reach
+                        // `target` before our strike lands at `t + syncTick`.
+                        if (pinEta + rEta <= syncTick) continue;
+                        // Prefer pins that stay in flight past `syncTick`, else longest valid pinEta.
+                        const pinScore =
+                            pinEta >= syncTick
+                                ? 1000 - Math.abs(pinEta - syncTick)
+                                : pinEta;
+                        if (pinScore > bestPinScore) {
+                            bestPinScore = pinScore;
+                            bestPinSrc = u;
+                        }
+                    }
+                    if (bestPinSrc < 0) continue;
+
+                    const idleList = idleCarriersAt.get(bestPinSrc)!;
+                    const plainIdx = idleList.findIndex(
+                        (c) => c.specialistId == null && !c.isGift,
+                    );
+                    if (plainIdx < 0) continue;
+                    const pinCarrier = idleList.splice(plainIdx, 1)[0];
+                    const pinWps: CarrierWaypointBase<DBObjectId>[] = [
+                        {
+                            source: stars[bestPinSrc]._id,
+                            destination: stars[rIdx]._id,
+                            action: "nothing",
+                            actionShips: 0,
+                            delayTicks: 0,
+                        },
+                    ];
+                    try {
+                        await this.container.saveWaypointsService.saveWaypointsForCarrier(
+                            game,
+                            player,
+                            pinCarrier,
+                            pinWps,
+                            false,
+                            false,
+                        );
+                        committedTargets.set(
+                            rIdx,
+                            (committedTargets.get(rIdx) ?? 0) +
+                                Math.max(1, pinCarrier.ships ?? 1),
+                        );
+                    } catch (e: any) {
+                        idleList.push(pinCarrier);
+                        if (!(e instanceof ValidationError)) throw e;
+                    }
+                }
             }
 
             if (largestCarrier && decision.autoCarrierSpecialist !== false) {

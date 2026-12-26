@@ -8,6 +8,8 @@ import {
     AdmiralDecision,
     DEFAULT_TACTICAL_EXECUTOR_CONFIG,
     TacticalExecutorConfig,
+    isAIControlledPlayer,
+    isSuspectedAfkPlayer,
 } from "../tacticalExecutor";
 import {
     DiplomaticPolicy,
@@ -1137,6 +1139,47 @@ export class LiveAdmiralDaemon {
             monthlyBannedStarSpecs: this.monthlyBannedStarSpecs,
             monthlyBannedCarrierSpecs: this.monthlyBannedCarrierSpecs,
         });
+
+        // 3b. Surface one-time live alerts when non-allied seats appear AFK
+        //     (pre-takeover) or transition to built-in AI (BACKLOG #8 / New Kenor).
+        const reportedAfk = new Set<string>(
+            this.persisted.human.reportedAfkPlayerIds ?? [],
+        );
+        const reportedAi = new Set<string>(
+            this.persisted.human.reportedAiPlayerIds ?? [],
+        );
+        for (const opp of hyd.shadowGame.galaxy.players) {
+            const oPid = opp._id.toString();
+            if (oPid === this.myPlayerId || opp.defeated) continue;
+            if (diplomacy.getTier(oPid) === "ALLIED") continue;
+            if (isAIControlledPlayer(opp)) {
+                if (!reportedAi.has(oPid)) {
+                    reportedAi.add(oPid);
+                    recordAlert({
+                        timestamp: new Date().toISOString(),
+                        tick,
+                        severity: "info",
+                        code: "NEIGHBOR_AI_TAKEOVER",
+                        message: `Player '${opp.alias}' is AI-controlled (built-in AI blitz heuristics active if hostile).`,
+                        details: { playerId: oPid, alias: opp.alias },
+                    });
+                }
+            } else if (isSuspectedAfkPlayer(hyd.shadowGame, opp)) {
+                if (!reportedAfk.has(oPid)) {
+                    reportedAfk.add(oPid);
+                    recordAlert({
+                        timestamp: new Date().toISOString(),
+                        tick,
+                        severity: "info",
+                        code: "NEIGHBOR_AFK_DETECTED",
+                        message: `Player '${opp.alias}' appears AFK (initial E/I/S/stars unchanged at tick ${tick}; zero defense until AI takeover).`,
+                        details: { playerId: oPid, alias: opp.alias },
+                    });
+                }
+            }
+        }
+        this.persisted.human.reportedAfkPlayerIds = [...reportedAfk];
+        this.persisted.human.reportedAiPlayerIds = [...reportedAi];
 
         // 4. Shared-seat carrier pin detection (`humanPinnedCarriers`).
         const overrideManual = effectiveMode === "override";

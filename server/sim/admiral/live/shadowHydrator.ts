@@ -228,12 +228,29 @@ export function hydrateShadowFromGalaxy(params: {
     }
 
     const shadowGame = engine.fromJSON(raw);
-    // Preserve `isInScanningRange` and `ignoreBulkUpgrade` from raw `/galaxy` payload
-    // in case Mongoose schema stripped non-schema view fields!
+    (shadowGame as any).__isLiveShadow = true;
+    // Preserve non-schema view fields from raw `/galaxy` payload that Mongoose
+    // schema hydration may strip (`isInScanningRange`, `isAIControlled`, `stats`, etc.).
     shadowGame.galaxy.players.forEach((p, idx) => {
-        if (rawGalaxy.players[idx]?.isInScanningRange !== undefined) {
-            (p as any).isInScanningRange =
-                rawGalaxy.players[idx].isInScanningRange;
+        const rawP = rawGalaxy.players[idx];
+        if (!rawP) return;
+        if (rawP.isInScanningRange !== undefined) {
+            (p as any).isInScanningRange = rawP.isInScanningRange;
+        }
+        if (rawP.isAIControlled !== undefined) {
+            (p as any).isAIControlled = Boolean(rawP.isAIControlled);
+        }
+        if (rawP.isRealUser !== undefined) {
+            (p as any).isRealUser = Boolean(rawP.isRealUser);
+        }
+        if (rawP.afk !== undefined) {
+            p.afk = Boolean(rawP.afk);
+        }
+        if (rawP.isOpenSlot !== undefined) {
+            p.isOpenSlot = Boolean(rawP.isOpenSlot);
+        }
+        if (rawP.stats && typeof rawP.stats === "object") {
+            (p as any).stats = structuredClone(rawP.stats);
         }
     });
     shadowGame.galaxy.stars.forEach((s, idx) => {

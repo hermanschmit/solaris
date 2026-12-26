@@ -131,7 +131,9 @@ export type LiveAlertCode =
     | "AUTO_READY_SKIPPED"
     | "EXECUTOR_CONFIG_RELOADED"
     | "EXECUTOR_CONFIG_WARNING"
-    | "NOTES_SEEDED";
+    | "NOTES_SEEDED"
+    | "NEIGHBOR_AFK_DETECTED"
+    | "NEIGHBOR_AI_TAKEOVER";
 
 export interface LiveAlert {
     timestamp: string;
@@ -210,6 +212,10 @@ export interface HumanState {
     lastNotesRaw: string | null;
     /** True once empty Notes seeding has been evaluated/completed for this game so clearing Notes later is respected. */
     notesSeeded?: boolean;
+    /** Player IDs already surfaced via NEIGHBOR_AFK_DETECTED alerts. */
+    reportedAfkPlayerIds?: string[];
+    /** Player IDs already surfaced via NEIGHBOR_AI_TAKEOVER alerts. */
+    reportedAiPlayerIds?: string[];
     lastDiplomaticTiers: Record<string, DiplomaticTier>;
     processedEventIds: string[];
     dispatchedIdempotencyKeys: string[];

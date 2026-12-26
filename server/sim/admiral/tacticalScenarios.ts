@@ -97,6 +97,14 @@ export interface ScenarioPlayerSpec {
     manufacturing?: number;
     terraforming?: number;
     specialists?: number;
+    isAIControlled?: boolean;
+    stats?: {
+        totalStars: number;
+        totalEconomy: number;
+        totalIndustry: number;
+        totalScience: number;
+        totalCarriers: number;
+    };
 }
 
 export interface ScenarioDiplomacySpec {
@@ -229,6 +237,15 @@ export async function buildScenario(
         p.research.manufacturing.level = spec?.manufacturing ?? 1;
         p.research.terraforming.level = spec?.terraforming ?? 1;
         p.research.specialists.level = spec?.specialists ?? 1;
+        if (spec?.isAIControlled === true) {
+            p.userId = null;
+            (p as any).isAIControlled = true;
+        } else if (spec?.isAIControlled === false) {
+            (p as any).isAIControlled = false;
+        }
+        if (spec?.stats) {
+            (p as any).stats = { ...spec.stats };
+        }
     };
     applyPlayerSpec(p0, setup.players?.[0]);
     applyPlayerSpec(p1, setup.players?.[1]);
@@ -6285,6 +6302,348 @@ export const TACTICAL_SCENARIOS: TacticalScenario[] = [
                     ? `Evacuated MyPathfinder off ThreatenedStar while holding star (pfOrbiting=${pf?.orbiting}, ships=${pf?.ships})`
                     : `Failed: evacuated=${evacuated}, starHeld=${starHeld}, pfOrbiting=${pf?.orbiting}`,
                 details: { evacuated, starHeld, pfShips: pf?.ships },
+            };
+        },
+    },
+    {
+        id: "s19-afk-zero-reserve-blitz",
+        title: "S19: Blitz undefended outer star of pre-takeover AFK seat without reserve hesitation",
+        category: "offensive-reinforcements",
+        description:
+            "S19 (BACKLOG #8 / New Kenor): Past Cycle 1, a pre-takeover AFK human still holds initial 6 stars and 5/5/1 E/I/S with 1 stationary carrier. Admiral recognizes the AFK seat will not reinforce from its 50-ship home star and captures the undefended outer star immediately.",
+        setup: (speed) => ({
+            seed: 1901,
+            tick: 25,
+            opponentMode: "scripted",
+            ticks: 7,
+            players: {
+                0: { credits: 0, weapons: 2, hyperspace: 2, scanning: 4 },
+                1: {
+                    credits: 0,
+                    weapons: 2,
+                    hyperspace: 2,
+                    scanning: 4,
+                    isAIControlled: false,
+                    stats: {
+                        totalStars: 6,
+                        totalEconomy: 5,
+                        totalIndustry: 5,
+                        totalScience: 1,
+                        totalCarriers: 1,
+                    },
+                },
+            },
+            stars: [
+                {
+                    key: "LaunchStar",
+                    owner: 0,
+                    x: 0,
+                    y: 0,
+                    ships: 24,
+                    homeStar: true,
+                    infrastructure: { economy: 2, industry: 2, science: 0 },
+                },
+                {
+                    key: "AfkOuter",
+                    owner: 1,
+                    x: speed * 5,
+                    y: 0,
+                    ships: 10,
+                    infrastructure: { economy: 0, industry: 0, science: 0 },
+                },
+                {
+                    key: "AfkHome",
+                    owner: 1,
+                    x: speed * 7,
+                    y: 0,
+                    ships: 50,
+                    homeStar: true,
+                    infrastructure: { economy: 5, industry: 5, science: 1 },
+                },
+            ],
+            carriers: [
+                { key: "StrikeCar", owner: 0, ships: 1, orbiting: "LaunchStar" },
+                { key: "AfkIdleCar", owner: 1, ships: 1, orbiting: "AfkHome" },
+            ],
+            decision0: (ctx) => {
+                const desire = new Array(ctx.game.galaxy.stars.length).fill(0);
+                desire[ctx.starIndexByKey.get("AfkOuter")!] = 1.0;
+                return {
+                    attackDesire: desire,
+                    attackMargin: 2.0,
+                    budgetSplit: [0, 0, 0, 0, 1],
+                    autoCarrierSpecialist: false,
+                };
+            },
+        }),
+        verifyBaseline: async (build) => {
+            const b = await build();
+            const execLegacy = new TacticalExecutor(b.env.engine.container);
+            execLegacy.setConfig({
+                offenseReinforcementAware: true,
+                offenseEnemyReserveWeight: 1.0,
+                aiBlitzMeta: false,
+            });
+            const desire = new Array(b.game.galaxy.stars.length).fill(0);
+            desire[b.starIndexByKey.get("AfkOuter")!] = 1.0;
+            await execLegacy.executeTick(b.game, b.p0, {
+                attackDesire: desire,
+                attackMargin: 2.0,
+                budgetSplit: [0, 0, 0, 0, 1],
+                autoCarrierSpecialist: false,
+            });
+            const strikeCar = b.game.galaxy.carriers.find(
+                (c) => c.name === "StrikeCar",
+            );
+            const launched = (strikeCar?.waypoints?.length ?? 0) > 0;
+            if (launched) {
+                throw new Error(
+                    "Baseline failed: expected legacy (aiBlitzMeta: false) to hesitate against AfkHome's 50-ship reserve",
+                );
+            }
+        },
+        evaluate: (ctx) => {
+            const captured = owns(ctx.star("AfkOuter"), ctx.p0);
+            return {
+                passed: captured,
+                summary: captured
+                    ? `Blitzed and captured AfkOuter despite AfkHome's 50-ship garrison`
+                    : `Failed: AfkOuter owner=${ctx.star("AfkOuter").ownedByPlayerId}`,
+                details: { captured },
+            };
+        },
+    },
+    {
+        id: "s19-ai-discounted-reserve-and-pinning-probe",
+        title: "S19: Blitz built-in AI star with discounted reserve and 1-ship pinning probe",
+        category: "offensive-reinforcements",
+        description:
+            "S19 (BACKLOG #8 / New Kenor): Against a built-in AI seat with a 36-ship adjacent reserve star, Admiral discounts AI reserves, launches the strike from StrikeHub, and simultaneously sends a 1-ship plain-carrier pinning probe from PinOutpost to freeze AiReserve via ai.ts:1077 so StrikeHub captures AiTarget.",
+        setup: (speed) => ({
+            seed: 1902,
+            tick: 25,
+            opponentMode: "scripted",
+            ticks: 8,
+            players: {
+                0: { credits: 0, weapons: 2, hyperspace: 2, scanning: 4 },
+                1: {
+                    credits: 0,
+                    weapons: 2,
+                    hyperspace: 2,
+                    scanning: 4,
+                    isAIControlled: true,
+                },
+            },
+            stars: [
+                {
+                    key: "StrikeHub",
+                    owner: 0,
+                    x: 0,
+                    y: 0,
+                    ships: 40,
+                    homeStar: true,
+                    infrastructure: { economy: 2, industry: 2, science: 0 },
+                },
+                {
+                    key: "PinOutpost",
+                    owner: 0,
+                    x: speed * 4,
+                    y: speed * 6.5,
+                    ships: 5,
+                    infrastructure: { economy: 1, industry: 0, science: 0 },
+                },
+                {
+                    key: "AiTarget",
+                    owner: 1,
+                    x: speed * 6,
+                    y: 0,
+                    ships: 10,
+                    infrastructure: { economy: 2, industry: 0, science: 2 },
+                },
+                {
+                    key: "AiReserve",
+                    owner: 1,
+                    x: speed * 6,
+                    y: speed * 2.5,
+                    ships: 36,
+                    homeStar: true,
+                    infrastructure: { economy: 3, industry: 0, science: 1 },
+                },
+            ],
+            carriers: [
+                { key: "StrikeCar", owner: 0, ships: 1, orbiting: "StrikeHub" },
+                { key: "PinCar", owner: 0, ships: 1, orbiting: "PinOutpost" },
+                { key: "AiResCar", owner: 1, ships: 1, orbiting: "AiReserve" },
+            ],
+            decision0: (ctx) => {
+                const desire = new Array(ctx.game.galaxy.stars.length).fill(0);
+                desire[ctx.starIndexByKey.get("AiTarget")!] = 1.0;
+                return {
+                    attackDesire: desire,
+                    attackMargin: 2.0,
+                    budgetSplit: [0, 0, 0, 0, 1],
+                    autoCarrierSpecialist: false,
+                };
+            },
+        }),
+        verifyBaseline: async (build) => {
+            const b = await build();
+            const execLegacy = new TacticalExecutor(b.env.engine.container);
+            execLegacy.setConfig({
+                offenseReinforcementAware: true,
+                offenseEnemyReserveWeight: 1.0,
+                aiBlitzMeta: false,
+            });
+            const desire = new Array(b.game.galaxy.stars.length).fill(0);
+            desire[b.starIndexByKey.get("AiTarget")!] = 1.0;
+            await execLegacy.executeTick(b.game, b.p0, {
+                attackDesire: desire,
+                attackMargin: 2.0,
+                budgetSplit: [0, 0, 0, 0, 1],
+                autoCarrierSpecialist: false,
+            });
+            const strikeCar = b.game.galaxy.carriers.find(
+                (c) => c.name === "StrikeCar",
+            );
+            const pinCar = b.game.galaxy.carriers.find(
+                (c) => c.name === "PinCar",
+            );
+            if (
+                (strikeCar?.waypoints?.length ?? 0) > 0 ||
+                (pinCar?.waypoints?.length ?? 0) > 0
+            ) {
+                throw new Error(
+                    "Baseline failed: expected legacy (aiBlitzMeta: false) to hold back against AiReserve's 36 ships",
+                );
+            }
+        },
+        evaluate: (ctx) => {
+            const captured = owns(ctx.star("AiTarget"), ctx.p0);
+            const pinOutpostId = ctx.star("PinOutpost")._id.toString();
+            const pinCar = ctx.game.galaxy.carriers.find(
+                (c) => c.name === "PinCar",
+            );
+            // PinCar either already died on AiReserve or left PinOutpost on its pinning mission
+            const pinSent =
+                !pinCar || pinCar.orbiting?.toString() !== pinOutpostId;
+            const passed = captured && pinSent;
+            return {
+                passed,
+                summary: passed
+                    ? `Captured AiTarget while 1-ship PinCar pinned AiReserve`
+                    : `Failed: captured=${captured}, pinSent=${pinSent}`,
+                details: { captured, pinSent },
+            };
+        },
+    },
+    {
+        id: "s19-human-opponent-unaffected-by-ai-blitz",
+        title: "S19: Active human opponent is never discounted or 1-ship pinned by AI blitz meta",
+        category: "offensive-reinforcements",
+        description:
+            "S19 safety check: Identical geometry to the AI blitz scenario, except P1 is an active human (isAIControlled=false, expanded stats). With aiBlitzMeta=true, Admiral must still count full human reserves and must NOT launch an undersized attack or 1-ship suicide pin.",
+        setup: (speed) => ({
+            seed: 1903,
+            tick: 25,
+            opponentMode: "scripted",
+            ticks: 2,
+            players: {
+                0: { credits: 0, weapons: 2, hyperspace: 2, scanning: 4 },
+                1: {
+                    credits: 0,
+                    weapons: 2,
+                    hyperspace: 2,
+                    scanning: 4,
+                    isAIControlled: false,
+                    stats: {
+                        totalStars: 10,
+                        totalEconomy: 12,
+                        totalIndustry: 10,
+                        totalScience: 4,
+                        totalCarriers: 5,
+                    },
+                },
+            },
+            stars: [
+                {
+                    key: "StrikeHub",
+                    owner: 0,
+                    x: 0,
+                    y: 0,
+                    ships: 40,
+                    homeStar: true,
+                    infrastructure: { economy: 2, industry: 2, science: 0 },
+                },
+                {
+                    key: "PinOutpost",
+                    owner: 0,
+                    x: speed * 4,
+                    y: speed * 6.5,
+                    ships: 5,
+                    infrastructure: { economy: 1, industry: 0, science: 0 },
+                },
+                {
+                    key: "HumanTarget",
+                    owner: 1,
+                    x: speed * 6,
+                    y: 0,
+                    ships: 10,
+                    infrastructure: { economy: 2, industry: 0, science: 2 },
+                },
+                {
+                    key: "HumanReserve",
+                    owner: 1,
+                    x: speed * 6,
+                    y: speed * 2.5,
+                    ships: 36,
+                    homeStar: true,
+                    infrastructure: { economy: 3, industry: 0, science: 1 },
+                },
+            ],
+            carriers: [
+                { key: "StrikeCar", owner: 0, ships: 1, orbiting: "StrikeHub" },
+                { key: "PinCar", owner: 0, ships: 1, orbiting: "PinOutpost" },
+            ],
+            decision0: (ctx) => {
+                const desire = new Array(ctx.game.galaxy.stars.length).fill(0);
+                desire[ctx.starIndexByKey.get("HumanTarget")!] = 1.0;
+                return {
+                    attackDesire: desire,
+                    attackMargin: 2.0,
+                    budgetSplit: [0, 0, 0, 0, 1],
+                    autoCarrierSpecialist: false,
+                };
+            },
+        }),
+        evaluate: (ctx) => {
+            const p0Id = ctx.p0._id.toString();
+            const strikeCar = ctx.game.galaxy.carriers.find(
+                (c) =>
+                    c.ownedByPlayerId?.toString() === p0Id &&
+                    c.name === "StrikeCar",
+            );
+            const pinCar = ctx.game.galaxy.carriers.find(
+                (c) =>
+                    c.ownedByPlayerId?.toString() === p0Id &&
+                    c.name === "PinCar",
+            );
+            const strikeHeld =
+                strikeCar != null &&
+                strikeCar.orbiting?.toString() ===
+                    ctx.star("StrikeHub")._id.toString() &&
+                (!strikeCar.waypoints || strikeCar.waypoints.length === 0);
+            const pinHeld =
+                pinCar != null &&
+                pinCar.orbiting?.toString() ===
+                    ctx.star("PinOutpost")._id.toString() &&
+                (!pinCar.waypoints || pinCar.waypoints.length === 0);
+            const passed = strikeHeld && pinHeld;
+            return {
+                passed,
+                summary: passed
+                    ? `Respected full human reserves (held StrikeCar & PinCar)`
+                    : `Failed: strikeHeld=${strikeHeld}, pinHeld=${pinHeld}`,
+                details: { strikeHeld, pinHeld },
             };
         },
     },
