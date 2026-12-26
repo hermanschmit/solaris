@@ -111,6 +111,7 @@ class AdmiralEnv:
         pre_start_orders=False,
     ):
         self.cycle_only = cycle_only
+        self.pre_start_orders = bool(pre_start_orders)
         return self._call(
             "reset",
             admiralSeats=list(admiral_seats or []),

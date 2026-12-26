@@ -458,7 +458,13 @@ class AdmiralSearchPlanner:
         cycle = max(1, int(static.cycle))
         tick = int(obs["tick"])
 
-        if tick % cycle != 1:
+        pre_start = bool(getattr(env, "pre_start_orders", False))
+        is_search_tick = (
+            (tick == 0 or (tick > 1 and tick % cycle == 1))
+            if pre_start
+            else (tick % cycle == 1)
+        )
+        if not is_search_tick:
             return self.agent.decide(obs, seat, record_step=False)[0]
 
         tracker = self.agent.tracker_for(seat)

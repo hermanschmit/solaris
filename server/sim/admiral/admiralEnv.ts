@@ -766,6 +766,9 @@ export class AdmiralEnv extends AgentEnv {
                     this.engine.seed(seed + wi * 997, 0x61);
 
                     await this.actAdmiral(index, plan);
+                    if (this.preStartOrders && copy.state.tick === 0) {
+                        await this._runAdmiralSeat(seat, copy);
+                    }
                     const endTick = Math.min(
                         copy.state.tick + ticks,
                         this.maxTicks,

@@ -167,6 +167,8 @@ export class ExpansionTracker {
     readonly startTick: number;
     readonly capture = new Map<number, number>();
     readonly claimCarrierIds = new Set<string>();
+    readonly captureCarriers = new Map<number, string[]>();
+    private readonly knownCarrierIds = new Set<string>();
     private readonly pid: string;
 
     constructor(
@@ -177,6 +179,11 @@ export class ExpansionTracker {
         this.bound = expansionBound(container, game, player);
         this.startTick = game.state.tick;
         this.pid = player._id.toString();
+        for (const c of this.game.galaxy.carriers) {
+            if (c.ownedByPlayerId?.toString() === this.pid) {
+                this.knownCarrierIds.add(c._id.toString());
+            }
+        }
     }
 
     // Call once after every tick.
@@ -187,13 +194,28 @@ export class ExpansionTracker {
             if (stars[t].ownedByPlayerId?.toString() !== this.pid) continue;
             this.capture.set(t, this.game.state.tick - this.startTick);
             const id = stars[t]._id.toString();
-            for (const c of this.game.galaxy.carriers) {
-                if (
+            const orbiting = this.game.galaxy.carriers.filter(
+                (c) =>
                     c.ownedByPlayerId?.toString() === this.pid &&
-                    c.orbiting?.toString() === id
-                ) {
-                    this.claimCarrierIds.add(c._id.toString());
-                }
+                    c.orbiting?.toString() === id,
+            );
+            // A carrier bought on `stars[t]` on the capture tick (e.g. a
+            // deferred fork carrier for a branch beyond the horizon) cannot
+            // have captured `stars[t]`; prefer carriers that already existed
+            // before this tick.
+            const arrived = orbiting.filter((c) =>
+                this.knownCarrierIds.has(c._id.toString()),
+            );
+            const capturers = arrived.length > 0 ? arrived : orbiting;
+            const ids = capturers.map((c) => c._id.toString());
+            this.captureCarriers.set(t, ids);
+            for (const cid of ids) {
+                this.claimCarrierIds.add(cid);
+            }
+        }
+        for (const c of this.game.galaxy.carriers) {
+            if (c.ownedByPlayerId?.toString() === this.pid) {
+                this.knownCarrierIds.add(c._id.toString());
             }
         }
     }
@@ -227,6 +249,12 @@ export class ExpansionTracker {
         const lastCapture = R.length
             ? Math.max(...R.map(([i]) => this.capture.get(i) ?? Infinity))
             : 0;
+        const claimCarriersInR = new Set<string>();
+        for (const [i] of mine) {
+            for (const cid of this.captureCarriers.get(i) ?? []) {
+                claimCarriersInR.add(cid);
+            }
+        }
 
         return {
             reachable: R.length,
@@ -236,7 +264,7 @@ export class ExpansionTracker {
             coverageLateness: lastCapture - maxT,
             totalLateness,
             maxLateness,
-            claimCarriers: this.claimCarrierIds.size,
+            claimCarriers: claimCarriersInR.size,
             kStar: minCarriers(
                 this.bound,
                 mine.map(([i]) => i),
