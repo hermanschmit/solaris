@@ -218,8 +218,8 @@ const canvas = document.getElementById("map");
 const ctx = canvas.getContext("2d");
 const tickSelect = document.getElementById("tickSelect");
 
-const VIS_LABEL = ["HIDDEN", "VISIBLE_NO_SHIPS", "VISIBLE"];
-const VIS_SHORT = ["HID", "NEB?", "VIS"];
+const VIS_LABEL = ["HIDDEN", "VISIBLE", "VISIBLE_NO_SHIPS"];
+const VIS_SHORT = ["HID", "VIS", "NEB?"];
 
 function curRec() { return RECORDS[recIdx]; }
 
@@ -473,6 +473,18 @@ function draw() {
     }
   }
 
+  // Precompute orbiting carrier ship totals per star so visible star labels
+  // reflect both garrison and orbiting carrier strength (e.g. "1+17").
+  const orbitingShipsByStar = new Map();
+  for (const c of (rec.carriers || [])) {
+    if (c.orbitingIndex >= 0 && (c.ships || 0) > 0) {
+      orbitingShipsByStar.set(
+        c.orbitingIndex,
+        (orbitingShipsByStar.get(c.orbitingIndex) || 0) + Math.floor(c.ships),
+      );
+    }
+  }
+
   // Stars
   for (const s of rec.stars) {
     const [sx, sy] = w2s(s.x, s.y);
@@ -536,15 +548,18 @@ function draw() {
     }
 
     // Numeric label on star
+    const orbShips = orbitingShipsByStar.get(s.index) || 0;
     let topText = "";
     let topColor = "#f8fafc";
     if (mode === "belief") {
-      if (s.visibility === 2 && s.rawShips != null) {
-        topText = String(Math.floor(s.rawShips));
+      if (s.visibility === 1 && s.rawShips != null) {
+        topText = orbShips > 0
+          ? (Math.floor(s.rawShips) + "+" + orbShips)
+          : String(Math.floor(s.rawShips));
         topColor = isMe ? "#bae6fd" : "#ffffff";
       } else if (s.ownerIndex >= 0 && s.believedShips != null) {
-        topText = (s.visibility === 1 ? "?~" : "~") + Math.round(s.believedShips);
-        topColor = s.isNebula || s.visibility === 1 ? "#e9d5ff" : "#94a3b8";
+        topText = (s.visibility === 2 ? "?~" : "~") + Math.round(s.believedShips);
+        topColor = s.isNebula || s.visibility === 2 ? "#e9d5ff" : "#94a3b8";
       }
     } else if (mode === "desire") {
       if (s.attackDesire != null && !isMe && s.ownerIndex >= 0) {
@@ -557,7 +572,9 @@ function draw() {
         topText = e.req != null ? (e.cumAvailSurplus + "/" + e.req) : outcomeShort(e.outcome);
         topColor = e.outcome.startsWith("launched") ? "#6ee7b7" : "#fde68a";
       } else if (isMe && s.rawShips != null) {
-        topText = String(Math.floor(s.rawShips));
+        topText = orbShips > 0
+          ? (Math.floor(s.rawShips) + "+" + orbShips)
+          : String(Math.floor(s.rawShips));
         topColor = "#93c5fd";
       }
     }
@@ -616,6 +633,16 @@ function renderSidebar() {
     pt.appendChild(tr);
   }
 
+  // Precompute orbiting carriers per star for the offense table & star inspector
+  const orbitingByStar = new Map();
+  for (const c of (rec.carriers || [])) {
+    if (c.orbitingIndex >= 0) {
+      let arr = orbitingByStar.get(c.orbitingIndex);
+      if (!arr) { arr = []; orbitingByStar.set(c.orbitingIndex, arr); }
+      arr.push(c);
+    }
+  }
+
   // Offense sizing table
   const ot = document.getElementById("offenseTable");
   ot.innerHTML = "";
@@ -624,8 +651,13 @@ function renderSidebar() {
   for (const e of sortedOff) {
     const tr = document.createElement("tr");
     tr.className = "clickable" + (selectedStar === e.starIndex ? " selected-row" : "");
-    const visTag = e.isNebula ? "<span class='badge neb'>NEB</span>" : (VIS_SHORT[e.visibility ?? 2] || "?");
-    const belVal = e.believedShips != null ? "~" + Math.round(e.believedShips) : (e.starShipsInShadow != null ? Math.round(e.starShipsInShadow) : "?");
+    const visTag = e.isNebula ? "<span class='badge neb'>NEB</span>" : (VIS_SHORT[e.visibility ?? 1] || "?");
+    const orbTotal = (orbitingByStar.get(e.starIndex) || []).reduce((acc, c) => acc + Math.floor(c.ships || 0), 0);
+    const belVal = e.believedShips != null
+      ? "~" + Math.round(e.believedShips)
+      : (e.starShipsInShadow != null
+          ? (orbTotal > 0 ? Math.round(e.starShipsInShadow) + "+" + orbTotal : Math.round(e.starShipsInShadow))
+          : "?");
     tr.innerHTML =
       "<td>" + e.starName + "</td>" +
       "<td>" + visTag + "</td>" +
@@ -646,6 +678,8 @@ function renderSidebar() {
   const s = rec.stars[selectedStar];
   const owner = s.ownerIndex >= 0 ? rec.players[s.ownerIndex] : null;
   const off = oMap.get(s.index);
+  const orbCarriers = orbitingByStar.get(s.index) || [];
+  const orbShipsTotal = orbCarriers.reduce((acc, c) => acc + Math.floor(c.ships || 0), 0);
   let html = "<div style='margin-bottom:6px;display:flex;gap:6px;align-items:center;flex-wrap:wrap'>" +
     "<b style='font-size:14px'>" + s.name + "</b>" +
     (s.isNebula ? "<span class='badge neb'>NEBULA</span>" : "") +
@@ -655,11 +689,16 @@ function renderSidebar() {
     "</div>";
   html += "<div class='kv'>" +
     "<div class='k'>Owner</div><div>" + (owner ? ("<span class='swatch' style='background:" + owner.colour + "'></span>" + owner.alias + " (" + owner.tier + ")") : "Unowned") + "</div>" +
-    "<div class='k'>Raw / Believed Ships</div><div>" + (s.rawShips ?? "null") + " / <b style='color:#e9d5ff'>" + (s.believedShips ?? "—") + "</b> (mem=" + s.memShips + ", seenTick=" + s.seenTick + ")</div>" +
-    "<div class='k'>Infra (E/I/S)</div><div>" + s.economy + " / " + s.industry + " / " + s.science + (s.believedIndustry != null ? " (belInd=" + s.believedIndustry + ")" : "") + "</div>" +
+    "<div class='k'>Raw / Believed Ships</div><div>" + (s.rawShips ?? "null") + (orbShipsTotal > 0 && s.rawShips != null ? (" + " + orbShipsTotal + " orb = <b>" + (Math.floor(s.rawShips) + orbShipsTotal) + "</b>") : "") + " / <b style='color:#e9d5ff'>" + (s.believedShips ?? "—") + "</b> (mem=" + s.memShips + ", seenTick=" + s.seenTick + ")</div>";
+  if (orbCarriers.length > 0) {
+    html += "<div class='k'>Orbiting Carriers</div><div>" +
+      orbCarriers.map((c) => c.name + " (" + Math.floor(c.ships || 0) + ")").join(", ") +
+      "</div>";
+  }
+  html += "<div class='k'>Infra (E/I/S)</div><div>" + s.economy + " / " + s.industry + " / " + s.science + (s.believedIndustry != null ? " (belInd=" + s.believedIndustry + ")" : "") + "</div>" +
     "<div class='k'>Attack Desire</div><div>" + (s.attackDesire != null ? s.attackDesire.toFixed(3) : "—") + " &nbsp; GarrisonTarget=" + (s.garrisonTarget != null ? s.garrisonTarget.toFixed(1) : "—") + "</div>";
 
-  if (rec.lookaheadWorlds && rec.lookaheadWorlds.length > 0 && s.visibility !== 2 && s.ownerIndex >= 0 && s.ownerIndex !== rec.mySeatIndex) {
+  if (rec.lookaheadWorlds && rec.lookaheadWorlds.length > 0 && s.visibility !== 1 && s.ownerIndex >= 0 && s.ownerIndex !== rec.mySeatIndex) {
     const wVals = rec.lookaheadWorlds.map((w) => "W" + w.worldIndex + ":" + (w.starShips[s.index] ?? "—")).join(", ");
     html += "<div class='k'>Search Worlds</div><div>" + wVals + "</div>";
   }

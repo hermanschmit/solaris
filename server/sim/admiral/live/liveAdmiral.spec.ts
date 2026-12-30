@@ -3495,6 +3495,11 @@ describe("Live Diplomatic Admiral stack", () => {
             expect(html).toContain("NebClusterAlpha");
             expect(html).toContain("NebClusterBeta");
             expect(html).toContain("Enemy Unseen-Ship Conservation");
+            expect(html).toContain(
+                'const VIS_LABEL = ["HIDDEN", "VISIBLE", "VISIBLE_NO_SHIPS"];',
+            );
+            expect(html).toContain("orbitingShipsByStar");
+            expect(html).toContain("Orbiting Carriers");
         });
     });
 
