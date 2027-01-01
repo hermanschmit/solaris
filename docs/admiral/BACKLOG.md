@@ -67,6 +67,13 @@ Consolidated from empirical human `.sbd` comparisons (5 finished human games / 2
   1. **Per-star short-horizon arrival / flow channels (`O(S)`):** Extend `belief_head` with 1–2 channels predicting expected unseen arrivals or `ships(t + k)` (e.g., `t + 6`, `t + 12`) at each star, directly consumable by `TacticalExecutor` offense sizing and border defense.
   2. **Sparse directed edge-flow head `(u -> v)` + active `transit_ships` conservation:** Predict unseen in-transit ship flow over reachable hyperspace/warp-gate star-pair edges (activating `include_transit_share=True` in `constrain_beliefs`) so `sample_world` for `--search` lookahead can spawn realistic mid-flight enemy carriers instead of stationary garrisons.
 
+### 10. Chokepoint / Cut-Vertex Attack Desire & Staging (`tacticalExecutor.ts`, `admiral_net.py`)
+- **Current limitation:** `_executeCoordinatedInvasions` scores each reachable enemy star `t` using only `t`'s local `_starStrategicValue` (`score = value / (max(5, baseRequired) * sqrt(minEta))`), and `AdmiralNet`'s `frontier_head` has no explicit articulation-point or cut-component features. Because outlying enemy stars are usually cheaper to capture (`baseRequired` is smaller) than the bridge star connecting them to the enemy's core, Admiral tends to nibble outliers first instead of cutting off the bridge to starve and trap the pocket behind it.
+- **Design (gated behind a tunable `TacticalExecutorConfig` switch, e.g. `chokepointCutValueScale`):**
+  1. **Enemy hyperspace + wormhole cut value:** For each enemy empire `ePid`, build its 1-hop hyperspace + wormhole adjacency graph `G_e` at its current Hyperspace level and compute `cutOffValue(t)` = total `_starStrategicValue` (and/or trapped ship mass) of enemy stars disconnected from `ePid`'s largest/highest-value component if `t` is removed.
+  2. **Holdability & priority-only boost:** Add a capped bonus (`min(baseValue * cap, cutOffValue * chokepointCutValueScale)`) to target priority `value` in `_executeCoordinatedInvasions` — **never** reducing required attack sizing (`offenseReinforcementAware` + `holdExposureCutoff` still enforce that we can hold the bridge against pincer counter-attacks from both the core and the cut-off pocket, and discount the bonus if the enemy is 1 Hyperspace level from bypassing `t`).
+  3. **Staging propagation:** Propagate the boosted effective desire into `_executeLogistics` (`maxDesire`) so rear ships actually mass opposite high-value bridge stars rather than idling behind a well-defended chokepoint.
+
 ---
 
 ## Priority 2 — Live Hybrid Diplomatic Mode (Deferred Until Live Play / Separate Track)
