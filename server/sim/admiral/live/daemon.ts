@@ -1459,6 +1459,7 @@ export class LiveAdmiralDaemon {
                 rawStarShipsBeforeShadow: rawStarShipsBeforeShadow!,
                 preShadowCarriers: preShadowCarriers!,
                 offenseTrace: recorded.offenseTrace,
+                defenseTrace: recorded.defenseTrace,
                 plannedActions: recorded.actions,
                 sampledWorlds,
             });
@@ -1914,6 +1915,7 @@ export class LiveAdmiralDaemon {
             specialistId: number | null;
         }[];
         offenseTrace: import("../tacticalExecutor").TacticalOffenseTraceEntry[];
+        defenseTrace?: import("../tacticalExecutor").TacticalDefenseTraceEntry[];
         plannedActions: LiveAction[];
         sampledWorlds?: BeliefWorld[];
     }): void {
@@ -1928,9 +1930,13 @@ export class LiveAdmiralDaemon {
             rawStarShipsBeforeShadow,
             preShadowCarriers,
             offenseTrace,
+            defenseTrace,
             plannedActions,
             sampledWorlds,
         } = params;
+        const defenseByStar = new Map(
+            (defenseTrace ?? []).map((d) => [d.starIndex, d]),
+        );
         const game = hyd.shadowGame;
         const myId = hyd.myPlayer._id.toString();
         const starIdxById = new Map<string, number>();
@@ -1968,6 +1974,7 @@ export class LiveAdmiralDaemon {
                     nebulaStarsBySeat[ownerIndex]++;
                 }
             }
+            const def = defenseByStar.get(i);
             return {
                 index: i,
                 id: s._id.toString(),
@@ -1996,9 +2003,14 @@ export class LiveAdmiralDaemon {
                         ? Number(decision.attackDesire[i])
                         : null,
                 garrisonTarget:
-                    decision.garrisonTarget?.[i] != null
-                        ? Number(decision.garrisonTarget[i])
-                        : null,
+                    def != null
+                        ? def.garrisonTarget
+                        : decision.garrisonTarget?.[i] != null
+                          ? Number(decision.garrisonTarget[i])
+                          : null,
+                lockedShips: def != null ? def.lockedShips : null,
+                hostileBorder: def != null ? def.hostileBorder : undefined,
+                isDoomed: def != null ? def.isDoomed : undefined,
             };
         });
 

@@ -584,6 +584,14 @@ export interface TacticalOffenseTraceEntry {
     usedSiegeBreaker?: boolean;
 }
 
+export interface TacticalDefenseTraceEntry {
+    starIndex: number;
+    garrisonTarget: number;
+    lockedShips: number;
+    hostileBorder: boolean;
+    isDoomed: boolean;
+}
+
 export interface TacticalExecutionOptions {
     diplomacy?: TacticalDiplomacyHooks;
     pinnedCarrierIds?: ReadonlySet<string>;
@@ -604,6 +612,7 @@ export interface TacticalExecutionOptions {
     onCycleEcoDeficitChange?: (credits: number) => void;
     onAlert?: (alert: TacticalAlertEvent) => void;
     onOffenseTrace?: (entry: TacticalOffenseTraceEntry) => void;
+    onDefenseTrace?: (entry: TacticalDefenseTraceEntry) => void;
 }
 
 export class TacticalExecutor {
@@ -2443,6 +2452,18 @@ export class TacticalExecutor {
                     committedTargets,
                     committedArrivals,
                 );
+            }
+
+            if (options?.onDefenseTrace) {
+                for (const i of ownStarIndices) {
+                    options.onDefenseTrace({
+                        starIndex: i,
+                        garrisonTarget: Number(garrisonTarget[i] ?? 0),
+                        lockedShips: Number(lockedShips[i] ?? 0),
+                        hostileBorder: hostileBorder[i] === 1,
+                        isDoomed: doomedStars.has(i),
+                    });
+                }
             }
 
             if (

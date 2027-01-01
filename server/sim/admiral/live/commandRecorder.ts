@@ -5,6 +5,7 @@ import { SeatMemory, applyFog } from "../../fog";
 import { SeatView } from "../../beliefData";
 import {
     AdmiralDecision,
+    TacticalDefenseTraceEntry,
     TacticalExecutor,
     TacticalExecutorConfig,
     TacticalExecutionOptions,
@@ -26,6 +27,7 @@ export interface ShadowPlanOutput {
     postShadowGame: Game;
     alerts: LiveAlert[];
     offenseTrace: TacticalOffenseTraceEntry[];
+    defenseTrace: TacticalDefenseTraceEntry[];
     cycleEcoHoldCredits?: number;
     cycleEcoDeficitCredits?: number;
     postExecCredits: number;
@@ -216,6 +218,7 @@ export async function recordShadowTickActions(params: {
     const tick = shadowGame.state.tick;
     const alerts: LiveAlert[] = [];
     const offenseTrace: TacticalOffenseTraceEntry[] = [];
+    const defenseTrace: TacticalDefenseTraceEntry[] = [];
     let updatedCycleEcoHold: number | undefined = undefined;
     let updatedCycleEcoDeficit: number | undefined = undefined;
 
@@ -475,6 +478,9 @@ export async function recordShadowTickActions(params: {
         },
         onOffenseTrace: params.collectOffenseTrace
             ? (entry) => offenseTrace.push(entry)
+            : undefined,
+        onDefenseTrace: params.collectOffenseTrace
+            ? (entry) => defenseTrace.push(entry)
             : undefined,
         onAlert: (ev) => {
             if (ev.kind === "surprise_attack") {
@@ -773,6 +779,7 @@ export async function recordShadowTickActions(params: {
         postShadowGame: shadowGame,
         alerts,
         offenseTrace,
+        defenseTrace,
         cycleEcoHoldCredits: updatedCycleEcoHold,
         cycleEcoDeficitCredits: updatedCycleEcoDeficit,
         postExecCredits: Math.max(0, Math.floor(player.credits ?? 0)),
