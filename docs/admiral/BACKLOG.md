@@ -74,6 +74,14 @@ Consolidated from empirical human `.sbd` comparisons (5 finished human games / 2
   2. **Holdability & priority-only boost:** Add a capped bonus (`min(baseValue * cap, cutOffValue * chokepointCutValueScale)`) to target priority `value` in `_executeCoordinatedInvasions` — **never** reducing required attack sizing (`offenseReinforcementAware` + `holdExposureCutoff` still enforce that we can hold the bridge against pincer counter-attacks from both the core and the cut-off pocket, and discount the bonus if the enemy is 1 Hyperspace level from bypassing `t`).
   3. **Staging propagation:** Propagate the boosted effective desire into `_executeLogistics` (`maxDesire`) so rear ships actually mass opposite high-value bridge stars rather than idling behind a well-defended chokepoint.
 
+### 11. Opponent Specialist-Token Ledger & Ambush Sizing (`beliefTracker`, `admiral_net.py`, `tacticalExecutor.ts`)
+- **Current limitation:** Last-minute defensive specialist drops — especially a *General* (`5` tokens, `+3` Weapons), *Colonel* (`3` tokens, `+2` Weapons), *Lieutenant* (`2` tokens, `+1` Weapons), or *Orbital Cannon* (`2` tokens, `+1` Defender Bonus) — can flip an evenly sized invasion into a wipe. `AdmiralNet` already pre-trains `aux_opp_state_head` on `[log1p(credits)/8, log1p(spec_tokens)/4, researchingNow]` (`admiral_pretrain.py`), but that prediction is never exported to `TacticalExecutor` or surfaced in the belief map, and no deterministic token ledger is maintained across ticks.
+- **Exact public accounting (modulo private token gifts/trades):**
+  1. **Exact income:** `startingCreditsSpecialists`, per-cycle `research.specialists.level`, and `stats.totalStars` are all public (outside Ultra Dark out-of-scan), making cumulative earned tokens exact under both `simplified` and `dependsOnStarCount` (`playerCycleRewards.ts`).
+  2. **Spend tracking & bounds:** `stats.totalStarSpecialists` and `stats.totalCarrierSpecialists` are public on every tick. Tracking cumulative hires (positive deltas + newly-seen specialist IDs, never refunding killed/expired specialists) yields exact remaining tokens for zero-spend opponents and tight `(upperBound, expected)` balances once fog hires occur (combining exact costs of seen specialists with a cost prior / `aux_opp_state_head` for unseen fog hires).
+- **Tactical consumption (gated behind a tunable `TacticalExecutorConfig` weight):**
+  - Instead of a flat global `attackMargin` hike, feed each active human/Admiral opponent's estimated unspent tokens (skipping AFK / built-in AI seats) into `_requiredShipsForTarget` as a fractional weapons-ambush buffer (`+1` W at `>= 2` tokens, `+2` W at `>= 3`, `+3` W at `>= 5`), scaled to high-value/decisive targets so early/mid-game `W3 -> W6` swings are respected without stalling cheap frontier skirmishes — and tighten immediately once a rival spends tokens elsewhere.
+
 ---
 
 ## Priority 2 — Live Hybrid Diplomatic Mode (Deferred Until Live Play / Separate Track)
