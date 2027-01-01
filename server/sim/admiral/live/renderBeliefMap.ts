@@ -150,6 +150,7 @@ export function renderBeliefMapHtml(records: LiveDebugTraceRecord[]): string {
       <button data-mode="belief" class="active">Belief Ships</button>
       <button data-mode="desire">Attack Desire</button>
       <button data-mode="offense">Offense Sizing</button>
+      <button data-mode="garrison">Garrison</button>
     </div>
     <div class="group">
       <input id="searchStar" type="text" placeholder="Jump to star..." style="width:130px" />
@@ -170,9 +171,10 @@ export function renderBeliefMapHtml(records: LiveDebugTraceRecord[]): string {
         <div><span class="dot" style="background:#fff"></span>Visible exact ships &nbsp;
              <span class="dot" style="background:#c084fc"></span>Nebula (?~believed) &nbsp;
              <span class="dot" style="background:#64748b"></span>Hidden (~believed)</div>
-        <div><span class="dot" style="background:#34d399"></span>Launched attack &nbsp;
-             <span class="dot" style="background:#fbbf24"></span>Insufficient surplus (avail/req) &nbsp;
-             <span class="dot" style="background:#f87171"></span>Reserve neighbor link (red) / Launcher (cyan)</div>
+        <div><span class="dot" style="background:#34d399"></span>Launched / Garrison met &nbsp;
+             <span class="dot" style="background:#fbbf24"></span>Insufficient surplus / Garrison deficit &nbsp;
+             <span class="dot" style="background:#60a5fa"></span>Defense lock (L) &nbsp;
+             <span class="dot" style="background:#f87171"></span>Reserve link / Doomed</div>
       </div>
     </div>
     <div class="sidebar">
@@ -522,6 +524,26 @@ function draw() {
       ctx.arc(sx, sy, radius + 5, 0, Math.PI * 2);
       ctx.stroke();
     }
+    if (mode === "garrison" && isMe) {
+      const orbShipsRing = orbitingShipsByStar.get(s.index) || 0;
+      const curShipsRing = Math.floor(s.rawShips || 0) + orbShipsRing;
+      const minGarRing = Math.max(Math.round(s.garrisonTarget || 0), Math.round(s.lockedShips || 0));
+      let ringCol = null;
+      if (s.isDoomed) {
+        ringCol = "#f87171";
+      } else if ((s.lockedShips || 0) > 0) {
+        ringCol = "#60a5fa";
+      } else if (minGarRing > 0) {
+        ringCol = curShipsRing < minGarRing ? "#fbbf24" : "#34d399";
+      }
+      if (ringCol) {
+        ctx.strokeStyle = ringCol;
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.arc(sx, sy, radius + 5, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
 
     // Star body
     ctx.fillStyle = col;
@@ -576,6 +598,24 @@ function draw() {
           ? (Math.floor(s.rawShips) + "+" + orbShips)
           : String(Math.floor(s.rawShips));
         topColor = "#93c5fd";
+      }
+    } else if (mode === "garrison") {
+      if (isMe) {
+        const curShips = Math.floor(s.rawShips || 0) + orbShips;
+        const minGar = Math.max(Math.round(s.garrisonTarget || 0), Math.round(s.lockedShips || 0));
+        if (s.isDoomed) {
+          topText = "DOOM (" + curShips + ")";
+          topColor = "#f87171";
+        } else if ((s.lockedShips || 0) > 0) {
+          topText = curShips + "/" + minGar + "L";
+          topColor = "#93c5fd";
+        } else if (minGar > 0) {
+          topText = curShips + "/" + minGar;
+          topColor = curShips < minGar ? "#fde68a" : "#6ee7b7";
+        } else {
+          topText = curShips + "/0";
+          topColor = "#94a3b8";
+        }
       }
     }
 
@@ -685,6 +725,8 @@ function renderSidebar() {
     (s.isNebula ? "<span class='badge neb'>NEBULA</span>" : "") +
     (s.isAsteroidField ? "<span class='badge warn'>ASTEROID +1</span>" : "") +
     (s.warpGate ? "<span class='badge good'>WARP GATE</span>" : "") +
+    (s.hostileBorder ? "<span class='badge warn'>HOSTILE BORDER</span>" : "") +
+    (s.isDoomed ? "<span class='badge bad'>DOOMED</span>" : "") +
     "<span class='badge'>" + (VIS_LABEL[s.visibility] || s.visibility) + "</span>" +
     "</div>";
   html += "<div class='kv'>" +
@@ -695,8 +737,21 @@ function renderSidebar() {
       orbCarriers.map((c) => c.name + " (" + Math.floor(c.ships || 0) + ")").join(", ") +
       "</div>";
   }
+  if (s.ownerIndex === rec.mySeatIndex) {
+    const baseGar = s.garrisonTarget != null ? Math.round(s.garrisonTarget) : null;
+    const lockSh = s.lockedShips != null ? Math.round(s.lockedShips) : null;
+    const effMin = (baseGar != null || lockSh != null) ? Math.max(baseGar || 0, lockSh || 0) : null;
+    const curTotal = s.rawShips != null ? (Math.floor(s.rawShips) + orbShipsTotal) : null;
+    const delta = (effMin != null && curTotal != null) ? (curTotal - effMin) : null;
+    const deltaHtml = delta == null ? "" : (delta >= 0
+      ? (" (<span style='color:#6ee7b7'>+" + delta + " surplus</span>)")
+      : (" (<span style='color:#fbbf24'>" + delta + " deficit</span>)"));
+    html += "<div class='k'>Garrison / Lock</div><div>" +
+      (effMin != null ? ("<b>min=" + effMin + "</b> (base=" + (baseGar ?? 0) + ", lock=" + (lockSh ?? 0) + ")" + deltaHtml) : "—") +
+      "</div>";
+  }
   html += "<div class='k'>Infra (E/I/S)</div><div>" + s.economy + " / " + s.industry + " / " + s.science + (s.believedIndustry != null ? " (belInd=" + s.believedIndustry + ")" : "") + "</div>" +
-    "<div class='k'>Attack Desire</div><div>" + (s.attackDesire != null ? s.attackDesire.toFixed(3) : "—") + " &nbsp; GarrisonTarget=" + (s.garrisonTarget != null ? s.garrisonTarget.toFixed(1) : "—") + "</div>";
+    "<div class='k'>Attack Desire</div><div>" + (s.attackDesire != null ? s.attackDesire.toFixed(3) : "—") + "</div>";
 
   if (rec.lookaheadWorlds && rec.lookaheadWorlds.length > 0 && s.visibility !== 1 && s.ownerIndex >= 0 && s.ownerIndex !== rec.mySeatIndex) {
     const wVals = rec.lookaheadWorlds.map((w) => "W" + w.worldIndex + ":" + (w.starShips[s.index] ?? "—")).join(", ");

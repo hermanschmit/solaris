@@ -354,6 +354,9 @@ export interface LiveDebugTraceStar {
     believedIndustry: number | null;
     attackDesire: number | null;
     garrisonTarget: number | null;
+    lockedShips?: number | null;
+    hostileBorder?: boolean;
+    isDoomed?: boolean;
 }
 
 export interface LiveDebugTraceCarrier {

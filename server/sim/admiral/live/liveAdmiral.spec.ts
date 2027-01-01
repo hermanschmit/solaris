@@ -3490,6 +3490,8 @@ describe("Live Diplomatic Admiral stack", () => {
                 recorded.offenseTrace.length,
             );
 
+            expect(recorded.defenseTrace.length).toBeGreaterThan(0);
+
             const html = renderBeliefMapHtml(parsed);
             expect(html).toContain("<!DOCTYPE html>");
             expect(html).toContain("NebClusterAlpha");
@@ -3500,6 +3502,8 @@ describe("Live Diplomatic Admiral stack", () => {
             );
             expect(html).toContain("orbitingShipsByStar");
             expect(html).toContain("Orbiting Carriers");
+            expect(html).toContain('data-mode="garrison"');
+            expect(html).toContain("Garrison / Lock");
         });
     });
 
